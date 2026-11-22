@@ -1574,6 +1574,8 @@ pub struct App {
     /// connect, bake, then disconnect what it opened.
     region_sweep: crate::world::region_sweep::RegionSweep,
     sweep_ui: crate::ui::region_sweep::RegionSweepUi,
+    /// A hand-started bake of the current region, polled to report it.
+    pending_region_bake: Option<std::thread::JoinHandle<std::io::Result<crate::world::region_impostors::BakedRegion>>>,
     /// The cache and transcript folders being chosen (app/folders.rs).
     folders: folders::Folders,
     chat_import: chat_import::ChatImport,
@@ -2865,6 +2867,7 @@ impl App {
             neighbours_refused: false,
             region_sweep: Default::default(),
             sweep_ui: Default::default(),
+            pending_region_bake: None,
             folders: Default::default(),
             settings_backup: Default::default(),
             stream_list: Default::default(),
@@ -3948,12 +3951,60 @@ impl App {
                 .is_some_and(|age| age <= crate::world::region_sweep::FRESH_AGE)
     }
 
+    /// Bake the current region right now, for testing and after building:
+    /// full detail, whatever the sweep would choose. The worker reports
+    /// back through the poll below.
+    fn bake_current_region(&mut self) {
+        use crate::world::region_impostors::{BakeParams, lod_params, spawn_bake_and_save};
+        let Some(main) = self.world.main_region else {
+            self.world.system_notice(
+                aurora_i18n::tr!("region-sweep-nothing-to-bake"),
+                crate::world::notice_topics::Topic::Info,
+            );
+            return;
+        };
+        let params: BakeParams = lod_params(0.0);
+        let Some(req) = self.world.impostor_bake_request(main, params.ground_band) else {
+            self.world.system_notice(
+                aurora_i18n::tr!("region-sweep-nothing-to-bake"),
+                crate::world::notice_topics::Topic::Info,
+            );
+            return;
+        };
+        let Some(store) = self.world.cache_dir.clone() else { return };
+        self.pending_region_bake = Some(spawn_bake_and_save(store, req, params));
+        log::info!("region bake: baking the current region");
+    }
+
+    /// Report a hand-started bake once its worker lands it.
+    fn poll_region_bake(&mut self) {
+        if self.pending_region_bake.as_ref().is_none_or(|h| !h.is_finished()) {
+            return;
+        }
+        let result = self.pending_region_bake.take().expect("polled bake").join();
+        match result {
+            Ok(Ok(region)) => {
+                self.world.system_notice(
+                    aurora_i18n::tr!("region-sweep-baked", triangles = region.triangles),
+                    crate::world::notice_topics::Topic::Info,
+                );
+            }
+            _ => {
+                self.world.system_notice(
+                    aurora_i18n::tr!("region-sweep-nothing-to-bake"),
+                    crate::world::notice_topics::Topic::Info,
+                );
+            }
+        }
+    }
+
     /// One frame of an active sweep: track the newcomers in radius, count
     /// the fresh files, and tear down on completion, timeout or cancel.
     /// Freshness is checked every two seconds, not every frame: each check
     /// reads the disk.
     fn tick_region_sweep(&mut self) {
         use crate::world::region_sweep::SweepStatus;
+        self.poll_region_bake();
         if !self.region_sweep.is_active() {
             return;
         }
@@ -12236,6 +12287,10 @@ impl App {
             crate::demo::region_sweep_step(&mut self.world, self.frame_count);
             if std::env::var_os("AURORA_DEMO_REGION_SWEEP").is_some() && self.frame_count == 60 {
                 self.start_region_sweep(1024.0);
+            }
+            // A hand-started bake of the demo plaza, reported like a click.
+            if std::env::var_os("AURORA_DEMO_BAKE_CURRENT").is_some() && self.frame_count == 60 {
+                self.bake_current_region();
             }
         }
         // a border crossing changed what positions are relative to: the
@@ -23549,6 +23604,7 @@ impl App {
                     match self.sweep_ui.show(&ctx, &p, &self.region_sweep, &mut open, Instant::now()) {
                         Some(crate::ui::region_sweep::SweepUiAction::Start(radius_m)) => self.start_region_sweep(radius_m),
                         Some(crate::ui::region_sweep::SweepUiAction::Cancel) => self.region_sweep.cancel(),
+                        Some(crate::ui::region_sweep::SweepUiAction::BakeCurrent) => self.bake_current_region(),
                         None => {}
                     }
                     self.panels.region_sweep = open;

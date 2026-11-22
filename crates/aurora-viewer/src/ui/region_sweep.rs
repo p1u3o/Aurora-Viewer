@@ -15,6 +15,7 @@ pub const RADII: [f32; 2] = [512.0, 1024.0];
 pub enum SweepUiAction {
     Start(f32),
     Cancel,
+    BakeCurrent,
 }
 
 #[derive(Default)]
@@ -68,6 +69,19 @@ impl RegionSweepUi {
                 .clicked()
                 {
                     action = Some(SweepUiAction::Start(self.radius_m));
+                }
+                widgets::divider(ui, p);
+                if widgets::action_button(
+                    ui,
+                    p,
+                    "database-filled",
+                    aurora_i18n::tr!("region-sweep-bake-current"),
+                    ActionKind::Flat,
+                    Vec2::new(0.0, 28.0),
+                )
+                .clicked()
+                {
+                    action = Some(SweepUiAction::BakeCurrent);
                 }
                 return;
             }
