@@ -457,9 +457,14 @@ fn terrain_normal(hm: &Heightmap, x: i32, y: i32) -> [f32; 3] {
     Vec3::new(-dx, -dy, 1.0).normalize_or_zero().to_array()
 }
 
+/// How far the edge skirt hangs below the ground: it hides the cracks
+/// where the coarse edge meets the live ground next door.
+pub const SKIRT_DEPTH: f32 = 5.0;
+
 /// The terrain on a coarse grid: `step` metres between samples, the far edge
 /// pinned to the region's last height so no strip is left out when the step
-/// does not divide the size.
+/// does not divide the size, and a skirt below every boundary edge so the
+/// cracks against the live ground next door read as ground, not sky.
 pub fn bake_terrain(hm: &Heightmap, comp: &Composition, water: f32, step: u32) -> BakedMesh {
     if hm.size_x == 0 || hm.size_y == 0 {
         return BakedMesh::default();
@@ -503,6 +508,38 @@ pub fn bake_terrain(hm: &Heightmap, comp: &Composition, water: f32, step: u32) -
             let c = a + nx;
             let d = c + 1;
             mesh.indices.extend_from_slice(&[a, b, d, a, d, c]);
+        }
+    }
+    if nx >= 2 && ny >= 2 {
+        // Each border walked with the inside on the left, so (edge, skirt,
+        // edge) winds outward.
+        let borders: Vec<(Vec<(u32, u32)>, [f32; 3])> = vec![
+            ((0..nx).map(|gx| (gx, 0)).collect(), [0.0, -1.0, 0.0]),
+            ((0..nx).map(|gx| (nx - 1 - gx, ny - 1)).collect(), [0.0, 1.0, 0.0]),
+            ((0..ny).map(|gy| (0, ny - 1 - gy)).collect(), [-1.0, 0.0, 0.0]),
+            ((0..ny).map(|gy| (nx - 1, gy)).collect(), [1.0, 0.0, 0.0]),
+        ];
+        let mut skirt_of: Vec<Option<u32>> = vec![None; mesh.verts.len()];
+        let mut skirt = |mesh: &mut BakedMesh, at: u32, normal: [f32; 3]| -> u32 {
+            if let Some(s) = skirt_of[at as usize] {
+                return s;
+            }
+            let edge = mesh.verts[at as usize];
+            let s = mesh.verts.len() as u32;
+            mesh.verts.push(BakedVert {
+                pos: [edge.pos[0], edge.pos[1], edge.pos[2] - SKIRT_DEPTH],
+                normal,
+                color: edge.color,
+            });
+            skirt_of[at as usize] = Some(s);
+            s
+        };
+        for (line, normal) in borders {
+            for pair in line.windows(2) {
+                let (e0, e1) = (pair[0].1 * nx + pair[0].0, pair[1].1 * nx + pair[1].0);
+                let (s0, s1) = (skirt(&mut mesh, e0, normal), skirt(&mut mesh, e1, normal));
+                mesh.indices.extend_from_slice(&[e0, s1, e1, e0, s0, s1]);
+            }
         }
     }
     mesh
@@ -842,17 +879,33 @@ mod baker_tests {
     fn the_terrain_grid_matches_the_step_and_pins_its_far_edge() {
         let hm = flat_heights(256, 21.0);
         let mesh = bake_terrain(&hm, &test_comp(), 20.0, 4);
-        // 0, 4, …, 252 pinned with 255: 65 samples a side.
-        assert_eq!(mesh.verts.len(), 65 * 65);
-        assert_eq!(mesh.indices.len(), 64 * 64 * 6);
+        // 0, 4, …, 252 pinned with 255: 65 samples a side, plus the skirt
+        // around its 256 boundary verts.
+        assert_eq!(mesh.verts.len(), 65 * 65 + 256);
+        assert_eq!(mesh.indices.len(), 64 * 64 * 6 + 256 * 6);
         assert!(mesh.indices.iter().all(|&i| (i as usize) < mesh.verts.len()));
-        assert_eq!(mesh.verts.last().expect("a last vertex").pos[0], 255.0);
+        assert_eq!(mesh.verts[65 * 65 - 1].pos[0], 255.0);
 
         let odd = flat_heights(100, 21.0);
         let mesh = bake_terrain(&odd, &test_comp(), 20.0, 32);
         // 0, 32, 64, 96 pinned with 99: the strip is kept.
-        assert_eq!(mesh.verts.len(), 5 * 5);
-        assert_eq!(mesh.verts.last().expect("a last vertex").pos[0], 99.0);
+        assert_eq!(mesh.verts.len(), 5 * 5 + 16);
+        assert_eq!(mesh.verts[5 * 5 - 1].pos[0], 99.0);
+    }
+
+    #[test]
+    fn the_skirt_hangs_below_every_boundary_edge_and_faces_out() {
+        let hm = flat_heights(16, 21.0);
+        let mesh = bake_terrain(&hm, &test_comp(), 20.0, 8);
+        // 0, 8, 15: 9 ground verts, 8 skirt verts.
+        assert_eq!(mesh.verts.len(), 9 + 8);
+        assert_eq!(mesh.indices.len(), 2 * 2 * 6 + 8 * 6);
+        for v in &mesh.verts[9..] {
+            assert!((v.pos[2] - (21.0 - SKIRT_DEPTH)).abs() < 1e-5, "below: {v:?}");
+            assert_eq!(v.normal[2], 0.0, "sideways: {v:?}");
+            assert!(v.normal[0].abs() + v.normal[1].abs() == 1.0, "outward: {v:?}");
+        }
+        assert!(mesh.indices.iter().all(|&i| (i as usize) < mesh.verts.len()));
     }
 
     #[test]
@@ -861,8 +914,13 @@ mod baker_tests {
         let mesh = bake_terrain(&hm, &test_comp(), 20.0, 8);
         assert!(!mesh.verts.is_empty());
         for v in &mesh.verts {
-            assert_eq!(v.pos[2], 21.0);
-            assert!((v.normal[2] - 1.0).abs() < 1e-5, "up: {:?}", v.normal);
+            if v.normal == [0.0, 0.0, 1.0] {
+                assert_eq!(v.pos[2], 21.0);
+            } else {
+                // the skirt hangs below and faces sideways
+                assert_eq!(v.normal[2], 0.0);
+                assert_eq!(v.pos[2], 21.0 - SKIRT_DEPTH);
+            }
         }
     }
 
@@ -1001,8 +1059,9 @@ mod baker_tests {
 
     #[test]
     fn the_budget_keeps_the_biggest_boxes() {
-        // Terrain on a 3 x 3 grid is 8 triangles, so a budget of 100 keeps 4
-        // boxes of 12: the biggest and the three biggest small ones.
+        // Terrain on a 3 x 3 grid is 8 triangles plus its 16-triangle skirt,
+        // so a budget of 100 keeps 4 boxes of 12: the biggest and the three
+        // biggest small ones.
         let biggest = test_box(8.0, [1.0, 0.0, 1.0, 1.0]);
         let mut boxes = vec![biggest];
         for i in 0..9 {
@@ -1020,8 +1079,8 @@ mod baker_tests {
         assert!(region.triangles <= 100, "within budget: {}", region.triangles);
         let mesh = decode_mesh(&region.payload).expect("the payload decodes");
         assert_eq!(mesh.triangles(), region.triangles);
-        // 9 terrain verts, 4 boxes of 24 verts.
-        assert_eq!(mesh.verts.len(), 9 + 4 * 24);
+        // 9 terrain verts, 8 skirt verts, 4 boxes of 24 verts.
+        assert_eq!(mesh.verts.len(), 9 + 8 + 4 * 24);
         assert!(mesh.verts.iter().any(|v| v.color == [255, 0, 255, 255]), "the biggest box stays");
         let third_small = [to_u8_channel(0.7), 0, 0, 255];
         assert!(

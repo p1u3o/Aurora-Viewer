@@ -8683,20 +8683,27 @@ pub fn region_impostor_step(world: &mut crate::world::World, frame: u64) {
     }
 }
 
-/// The neighbour east of the plaza: the demo's ground and two crates (a red
-/// hut and a blue tower), as the grid would send them.
+/// The neighbour east of the plaza: the demo's ground continued eastward
+/// and two crates (a red hut and a blue tower), as the grid would send
+/// them. The ground continues the plaza's height function past the border:
+/// copying the heightmap would stack the plaza's west edge against its east
+/// one and open a cliff where they meet.
 fn join_neighbour(world: &mut crate::world::World, neighbour: u64) {
     let Some(region) = world.regions.get(&HANDLE) else { return };
     let Some(info) = &region.info else { return };
     let mut info = (**info).clone();
-    let heightmap = region.heightmap.clone();
+    let (size_x, size_y) = (region.heightmap.size_x, region.heightmap.size_y);
     info.handle = neighbour;
     info.is_main = false;
     info.name = "Aurora Demo Neighbour".into();
     info.region_id = Uuid::from_u128(0xded00000_0000_0000_0000_000000002336);
     world.apply(NetEvent::RegionHandshake(Arc::new(info)));
     if let Some(region) = world.regions.get_mut(&neighbour) {
-        region.heightmap = heightmap;
+        for y in 0..size_y {
+            for x in 0..size_x {
+                region.heightmap.heights[(y * size_x + x) as usize] = height(256.0 + x as f32, y as f32);
+            }
+        }
         region.dirty_chunks.extend(0..region.heightmap.chunk_count());
     }
     let boxp = shape(LL_PCODE_PATH_LINE, LL_PCODE_PROFILE_SQUARE, 100, 0, 0);
@@ -8704,7 +8711,7 @@ fn join_neighbour(world: &mut crate::world::World, neighbour: u64) {
     // hide them.
     let hut = prim(
         61_001,
-        Vec3::new(60.0, 110.0, height(60.0, 110.0) + 1.5),
+        Vec3::new(60.0, 110.0, height(316.0, 110.0) + 1.5),
         Quat::IDENTITY,
         Vec3::new(6.0, 5.0, 3.0),
         boxp,
@@ -8714,7 +8721,7 @@ fn join_neighbour(world: &mut crate::world::World, neighbour: u64) {
     );
     let tower = prim(
         61_002,
-        Vec3::new(75.0, 140.0, height(75.0, 140.0) + 4.0),
+        Vec3::new(75.0, 140.0, height(331.0, 140.0) + 4.0),
         Quat::from_rotation_z(0.6),
         Vec3::new(3.0, 3.0, 8.0),
         boxp,
