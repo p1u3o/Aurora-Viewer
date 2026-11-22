@@ -23,6 +23,17 @@ use std::time::{Duration, Instant, SystemTime};
 /// How often a connected region is baked again: ground and objects move on
 /// the grid, and a stale impostor would show what is no longer there.
 const BAKE_INTERVAL: Duration = Duration::from_secs(10 * 60);
+/// How far a cached impostor is drawn. The draw distance has no say in it: an
+/// impostor is what shows a region once that distance no longer streams it,
+/// so it stands out to the sweep's kilometre and a half, and the cache is what
+/// bounds the list.
+const FAR: f32 = 1536.0;
+
+/// Whether an impostor of this centre and radius is drawn from `eye`: the
+/// cache's own range, whatever the draw distance is.
+fn in_range(center: Vec3, eye: Vec3, radius: f32) -> bool {
+    (center - eye).length() - radius <= FAR
+}
 /// How long a missing or damaged file is left alone before it is tried
 /// again: the sweep of the next task writes it while the region is down.
 const RETRY_INTERVAL: Duration = Duration::from_secs(30);
@@ -282,11 +293,16 @@ impl RegionImpostors {
 
     /// The impostors in view, after the terrain: lit, opaque, and nothing
     /// else (no shadow, reflection, probe or pick list takes them).
-    pub fn append_visible(&self, view: &CullView, eye: Vec3, dd: f32, out: &mut Vec<DrawCmd>) {
+    ///
+    /// Their distance has nothing to do with the draw distance: a region's
+    /// impostor is what shows it once that distance no longer streams it, so
+    /// the cache is the bound, out to `FAR` (the sweep reaches a kilometre,
+    /// and the far plane is infinite).
+    pub fn append_visible(&self, view: &CullView, eye: Vec3, out: &mut Vec<DrawCmd>) {
         for impostor in self.gpu.values() {
             let Some(offset) = impostor.offset else { continue };
             let center = impostor.center + offset;
-            if (center - eye).length() - impostor.radius > dd * 1.5 {
+            if !in_range(center, eye, impostor.radius) {
                 continue;
             }
             if !view.sphere_visible(center, impostor.radius) {
@@ -317,6 +333,16 @@ impl RegionImpostors {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An impostor stands out past the draw distance: its range is the
+    /// cache's own, a kilometre and a half.
+    #[test]
+    fn an_impostor_is_drawn_past_the_draw_distance() {
+        let eye = Vec3::ZERO;
+        assert!(in_range(Vec3::new(900.0, 0.0, 0.0), eye, 128.0));
+        assert!(in_range(Vec3::new(1500.0, 0.0, 0.0), eye, 128.0));
+        assert!(!in_range(Vec3::new(1700.0, 0.0, 0.0), eye, 128.0));
+    }
     use crate::world::region_impostors::{BakeBox, BakedMesh, BakedVert, encode_mesh};
 
     fn sample_mesh() -> BakedMesh {

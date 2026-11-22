@@ -6084,10 +6084,10 @@ impl Scene {
         // Baked impostors of the dropped neighbouring regions: lit and
         // opaque like any matte face, but in no other list (no shadow, no
         // reflection, no probe, and nothing to pick).
-        // (none while the terrain hiding hides the impostors with it)
+        // (none while the terrain hiding hides the impostors with it; their
+        // range is the cache's own, not the draw distance)
         if !self.hidden_types.terrain {
-            let dd = self.draw_distance;
-            self.region_impostor.append_visible(view, view.eye, dd, &mut self.lists.opaque);
+            self.region_impostor.append_visible(view, view.eye, &mut self.lists.opaque);
         }
         self.lists.water_exclusion = result.water_exclusion;
         self.lists.opaque_two_sided = result.opaque2;
