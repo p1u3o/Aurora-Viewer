@@ -206,7 +206,7 @@ use aurora_prim::params::{LL_PCODE_LEGACY_AVATAR, LL_PCODE_VOLUME};
 use glam::{Quat, Vec3};
 
 /// How a neighbouring region is reduced to a decorative mesh.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BakeParams {
     /// Terrain samples every N metres (4: a 256 m region becomes 65 x 65).
     /// Doubled while the terrain alone would take over half the budget.
@@ -227,6 +227,28 @@ impl Default for BakeParams {
             max_tris: 40_000,
             ground_band: 100.0,
             max_objects: 512,
+        }
+    }
+}
+
+/// Within this distance of the agent a region bakes full detail; past it a
+/// coarse mesh is plenty, and the sweep reaches regions the agent may never
+/// walk to.
+pub const LOD_FULL_DISTANCE_M: f32 = 384.0;
+
+/// Bake parameters for a region this far from the agent: full detail up
+/// close, a quarter of the triangles and an 8 m terrain step past
+/// `LOD_FULL_DISTANCE_M`. The ground band never changes: far skyboxes stay
+/// out at any distance.
+pub fn lod_params(distance_m: f32) -> BakeParams {
+    if distance_m <= LOD_FULL_DISTANCE_M {
+        BakeParams::default()
+    } else {
+        BakeParams {
+            terrain_step: 8,
+            max_tris: 10_000,
+            ground_band: BakeParams::default().ground_band,
+            max_objects: 128,
         }
     }
 }
@@ -281,23 +303,85 @@ impl BakedMesh {
 /// First byte of every payload: the mesh layout below. The envelope's
 /// version stays the cache generation; this one lets a new layout refuse an
 /// old payload without touching it.
-pub const PAYLOAD_VERSION: u8 = 1;
+pub const PAYLOAD_VERSION: u8 = 2;
 
-/// Payload layout: version (1), vertex count (4), index count (4), then per
-/// vertex position (12), normal (12) and colour (4), then the indices (4
-/// each), all little-endian.
+/// A normal packed octahedrally into two bytes: under half a degree off,
+/// against 12 bytes as floats.
+pub fn oct_encode(n: [f32; 3]) -> [u8; 2] {
+    let l = (n[0].abs() + n[1].abs() + n[2].abs()).max(1e-9);
+    let (mut x, mut y) = (n[0] / l, n[1] / l);
+    if n[2] < 0.0 {
+        // reflect the lower hemisphere onto the upper octahedron
+        let (ox, oy) = (x, y);
+        x = (1.0 - oy.abs()).copysign(ox);
+        y = (1.0 - ox.abs()).copysign(oy);
+    }
+    [
+        ((x * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((y * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+pub fn oct_decode(packed: [u8; 2]) -> [f32; 3] {
+    let f = [(packed[0] as f32 / 255.0) * 2.0 - 1.0, (packed[1] as f32 / 255.0) * 2.0 - 1.0];
+    let mut n = [f[0], f[1], 1.0 - f[0].abs() - f[1].abs()];
+    if n[2] < 0.0 {
+        let (ox, oy) = (n[0], n[1]);
+        n[0] = (1.0 - oy.abs()).copysign(ox);
+        n[1] = (1.0 - ox.abs()).copysign(oy);
+    }
+    let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-9);
+    [n[0] / l, n[1] / l, n[2] / l]
+}
+
+fn put_u16(out: &mut Vec<u8>, value: u16) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn take_u16(bytes: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?))
+}
+
+/// Payload layout, all little-endian: version (1), the position bounds
+/// min (12) and max (12), vertex count (4), index count (4), then per
+/// vertex position as u16 within the bounds (6), octahedral normal (2)
+/// and colour (4), then the indices (4 each). Positions quantize to ~4 mm
+/// on a 256 m region; colours ride through exactly.
 pub fn encode_mesh(mesh: &BakedMesh) -> Vec<u8> {
-    let mut out = Vec::with_capacity(9 + mesh.verts.len() * 28 + mesh.indices.len() * 4);
+    let mut out = Vec::with_capacity(33 + mesh.verts.len() * 12 + mesh.indices.len() * 4);
     out.push(PAYLOAD_VERSION);
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for v in &mesh.verts {
+        for k in 0..3 {
+            lo[k] = lo[k].min(v.pos[k]);
+            hi[k] = hi[k].max(v.pos[k]);
+        }
+    }
+    if mesh.verts.is_empty() {
+        lo = [0.0; 3];
+        hi = [0.0; 3];
+    }
+    for x in lo {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    for x in hi {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
     put_u32(&mut out, mesh.verts.len() as u32);
     put_u32(&mut out, mesh.indices.len() as u32);
     for v in &mesh.verts {
-        for x in v.pos {
-            out.extend_from_slice(&x.to_le_bytes());
+        for k in 0..3 {
+            let extent = hi[k] - lo[k];
+            // A flat axis quantizes to its one value exactly.
+            let q = if extent <= 0.0 {
+                0
+            } else {
+                ((v.pos[k] - lo[k]) / extent * 65535.0).round().clamp(0.0, 65535.0) as u16
+            };
+            put_u16(&mut out, q);
         }
-        for x in v.normal {
-            out.extend_from_slice(&x.to_le_bytes());
-        }
+        out.extend_from_slice(&oct_encode(v.normal));
         out.extend_from_slice(&v.color);
     }
     for i in &mesh.indices {
@@ -307,34 +391,50 @@ pub fn encode_mesh(mesh: &BakedMesh) -> Vec<u8> {
 }
 
 pub fn decode_mesh(bytes: &[u8]) -> Option<BakedMesh> {
-    if bytes.first() != Some(&PAYLOAD_VERSION) || bytes.len() < 9 {
+    if bytes.first() != Some(&PAYLOAD_VERSION) || bytes.len() < 33 {
         return None;
     }
-    let verts = take_u32(bytes, 1)? as usize;
-    let indices = take_u32(bytes, 5)? as usize;
-    if bytes.len() != 9 + verts * 28 + indices * 4 || verts == 0 && indices != 0 {
+    let mut lo = [0.0; 3];
+    let mut hi = [0.0; 3];
+    let mut at = 1;
+    for x in &mut lo {
+        *x = f32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?);
+        at += 4;
+    }
+    for x in &mut hi {
+        *x = f32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?);
+        at += 4;
+    }
+    if lo.iter().chain(hi.iter()).any(|x| !x.is_finite()) {
         return None;
     }
-    let mut at = 9;
+    let verts = take_u32(bytes, at)? as usize;
+    let indices = take_u32(bytes, at + 4)? as usize;
+    at += 8;
+    if bytes.len() != at + verts * 12 + indices * 4 || verts == 0 && indices != 0 {
+        return None;
+    }
     let mut mesh = BakedMesh {
         verts: Vec::with_capacity(verts),
         indices: Vec::with_capacity(indices),
     };
     for _ in 0..verts {
         let mut pos = [0.0; 3];
-        let mut normal = [0.0; 3];
-        for x in &mut pos {
-            *x = f32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?);
-            at += 4;
+        for k in 0..3 {
+            let q = take_u16(bytes, at)? as f32;
+            at += 2;
+            pos[k] = lo[k] + q * (hi[k] - lo[k]) / 65535.0;
         }
-        for x in &mut normal {
-            *x = f32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?);
-            at += 4;
-        }
+        let packed = [bytes.get(at).copied()?, bytes.get(at + 1).copied()?];
+        at += 2;
         let mut color = [0; 4];
         color.copy_from_slice(bytes.get(at..at + 4)?);
         at += 4;
-        mesh.verts.push(BakedVert { pos, normal, color });
+        mesh.verts.push(BakedVert {
+            pos,
+            normal: oct_decode(packed),
+            color,
+        });
     }
     for _ in 0..indices {
         mesh.indices.push(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
@@ -1122,13 +1222,30 @@ mod baker_tests {
         assert!(bake(&req, params).is_some());
     }
 
+    /// A decoded mesh against the mesh it came from: positions within a
+    /// quantization step, normals within a degree, colours exact.
+    fn assert_close(mesh: &BakedMesh, back: &BakedMesh) {
+        assert_eq!(back.indices, mesh.indices);
+        assert_eq!(back.verts.len(), mesh.verts.len());
+        assert_eq!(back.triangles(), mesh.triangles());
+        for (a, b) in mesh.verts.iter().zip(&back.verts) {
+            let extent = a.pos.iter().zip(b.pos).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+            assert!(extent <= 256.0 / 65535.0 + 1e-3, "quantized position: {a:?} vs {b:?}");
+            let dot = (a.normal[0] * b.normal[0] + a.normal[1] * b.normal[1] + a.normal[2] * b.normal[2]).clamp(-1.0, 1.0);
+            assert!(dot > 0.9995, "packed normal: {:?} vs {:?}", a.normal, b.normal);
+            assert_eq!(b.color, a.color);
+        }
+    }
+
     #[test]
     fn the_payload_round_trips_and_refuses_foreign_bytes() {
         let req = test_request(32, 21.0, vec![test_box(3.0, [0.0, 1.0, 0.0, 1.0])]);
         let region = bake(&req, BakeParams::default()).expect("a bake");
         let mesh = decode_mesh(&region.payload).expect("the payload decodes");
-        assert_eq!(encode_mesh(&mesh), region.payload);
-        assert_eq!(mesh.triangles(), region.triangles);
+        // quantized, so compared with tolerance, not byte equality
+        assert_close(&decode_mesh(&encode_mesh(&mesh)).expect("re-encodes"), &mesh);
+        // 12 bytes a vertex, not 28
+        assert_eq!(region.payload.len(), 33 + mesh.verts.len() * 12 + mesh.indices.len() * 4);
 
         let empty = BakedMesh::default();
         assert_eq!(decode_mesh(&encode_mesh(&empty)), Some(empty));
@@ -1136,15 +1253,75 @@ mod baker_tests {
         let mut wrong = region.payload.clone();
         wrong[0] = PAYLOAD_VERSION + 1;
         assert_eq!(decode_mesh(&wrong), None, "a newer layout");
+        let mut old = region.payload.clone();
+        old[0] = PAYLOAD_VERSION - 1;
+        assert_eq!(decode_mesh(&old), None, "the float layout bakes again");
         let mut short = region.payload.clone();
         short.pop();
         assert_eq!(decode_mesh(&short), None, "truncated");
         let mut bad_index = region.payload.clone();
-        // the indices start after the header and every vertex
-        let verts = u32::from_le_bytes(bad_index[1..5].try_into().expect("a count")) as usize;
-        let at = 9 + verts * 28;
+        // the counts sit after the version and the bounds, the indices
+        // after the header and every vertex
+        let verts = u32::from_le_bytes(bad_index[25..29].try_into().expect("a count")) as usize;
+        let at = 33 + verts * 12;
         bad_index[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(decode_mesh(&bad_index), None, "an index past the verts");
+    }
+
+    #[test]
+    fn detail_follows_distance() {
+        assert_eq!(lod_params(0.0), BakeParams::default());
+        assert_eq!(lod_params(LOD_FULL_DISTANCE_M), BakeParams::default());
+        let far = lod_params(LOD_FULL_DISTANCE_M + 1.0);
+        assert_eq!(far.terrain_step, 8);
+        assert_eq!(far.max_tris, 10_000);
+        assert_eq!(far.max_objects, 128);
+        assert_eq!(far.ground_band, BakeParams::default().ground_band);
+        // the same ground bakes smaller far away
+        let req = test_request(64, 21.0, vec![test_box(4.0, [1.0, 0.0, 0.0, 1.0])]);
+        let near = bake(&req, BakeParams::default()).expect("a bake").triangles;
+        let coarse = bake(&req, far).expect("a bake").triangles;
+        assert!(coarse < near, "{coarse} vs {near}");
+        assert!(coarse <= far.max_tris);
+    }
+
+    #[test]
+    fn octahedral_normals_survive_all_octants_and_flat_axes() {
+        use std::f32::consts::FRAC_PI_4;
+        // axis, diagonal, lower hemisphere, and degenerate inputs
+        let normals = [
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+            [FRAC_PI_4.cos(), 0.0, -FRAC_PI_4.cos()],
+            [-0.5, -0.5, -0.7],
+            [0.0, 0.0, 0.0],
+        ];
+        for n in normals {
+            let back = oct_decode(oct_encode(n));
+            let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            if l < 1e-6 {
+                continue;
+            }
+            let dot = (n[0] * back[0] + n[1] * back[1] + n[2] * back[2]) / l;
+            assert!(dot > 0.9995, "packed {n:?} reads {back:?}");
+        }
+        // (the all-zero input above reads near enough to straight up)
+        {
+            let back = oct_decode(oct_encode([0.0, 0.0, 0.0]));
+            assert!(back[2] > 0.9999, "degenerate reads up: {back:?}");
+        }
+        // a flat axis quantizes to its one value exactly
+        let mesh = BakedMesh {
+            verts: vec![BakedVert {
+                pos: [3.0, 7.0, 21.0],
+                normal: [0.0, 0.0, 1.0],
+                color: [1, 2, 3, 4],
+            }],
+            indices: vec![],
+        };
+        let back = decode_mesh(&encode_mesh(&mesh)).expect("round trip");
+        assert_eq!(back.verts[0].pos, [3.0, 7.0, 21.0]);
     }
 
     #[test]

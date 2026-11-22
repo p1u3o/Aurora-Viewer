@@ -241,7 +241,17 @@ impl RegionImpostors {
             .copied()
             .next();
         if let Some(handle) = due {
-            let params = BakeParams::default();
+            // Detail follows distance: the sweep reaches regions the agent
+            // may never walk to, and they bake coarse.
+            let params = world
+                .regions
+                .get(&handle)
+                .and_then(|r| {
+                    let offset = world.region_offset(handle)?;
+                    let center = offset + Vec3::new(r.heightmap.size_x as f32 / 2.0, r.heightmap.size_y as f32 / 2.0, 0.0);
+                    Some((center - world.agent.position).length())
+                })
+                .map_or(BakeParams::default(), crate::world::region_impostors::lod_params);
             if let Some(req) = world.impostor_bake_request(handle, params.ground_band) {
                 // Detached: the worker seals the file on its own; the next
                 // sync draws it once the region drops.
