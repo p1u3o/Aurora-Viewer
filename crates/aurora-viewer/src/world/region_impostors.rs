@@ -190,6 +190,464 @@ pub fn save(store: &Path, region: &BakedRegion) -> std::io::Result<()> {
     crate::cache::write(file, &encode(region))
 }
 
+// ── Baker: terrain and static objects into a low-poly mesh payload ──
+//
+// The baker reduces a connected region to a decorative mesh: the terrain
+// sampled on a coarse grid, coloured by its composition value, plus one box
+// per static object near the ground, coloured by its face colour. Boxes keep
+// no texture, mesh or sculpt: the impostor only needs a recognizable mass,
+// and no asset id ever enters the payload (a sealed render cache needs no
+// export permission check). All inputs are owned snapshots, so the bake runs
+// on a worker thread and only touches the disk once it is done.
+
+use super::objects::{ObjKey, Object, ObjectStore};
+use super::terrain::{Composition, Heightmap};
+use aurora_prim::params::{LL_PCODE_LEGACY_AVATAR, LL_PCODE_VOLUME};
+use glam::{Quat, Vec3};
+
+/// How a neighbouring region is reduced to a decorative mesh.
+#[derive(Clone, Copy, Debug)]
+pub struct BakeParams {
+    /// Terrain samples every N metres (4: a 256 m region becomes 65 x 65).
+    /// Doubled while the terrain alone would take over half the budget.
+    pub terrain_step: u32,
+    /// Never more triangles than this in the finished mesh.
+    pub max_tris: u32,
+    /// Objects further than this above or below the ground are left out:
+    /// skyboxes and deep pits are not the ground's neighbourhood.
+    pub ground_band: f32,
+    /// Never more object boxes than this; the biggest stay.
+    pub max_objects: usize,
+}
+
+impl Default for BakeParams {
+    fn default() -> Self {
+        Self {
+            terrain_step: 4,
+            max_tris: 40_000,
+            ground_band: 100.0,
+            max_objects: 512,
+        }
+    }
+}
+
+/// One static object as the baker sees it: an owned snapshot, so the bake
+/// can run on a worker after the scene moved on. The colour is the prim's
+/// face colour, never a texture or material id.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BakeBox {
+    pub position: [f32; 3],
+    /// glam order (x, y, z, w).
+    pub rotation: [f32; 4],
+    pub scale: [f32; 3],
+    pub color: [f32; 4],
+}
+
+/// Everything a bake needs, owned: heights row by row, the composition of
+/// the RegionHandshake, and the object snapshots of `snapshot_object`.
+#[derive(Clone, Debug)]
+pub struct BakeRequest {
+    pub region_id: Uuid,
+    pub handle: RegionHandle,
+    pub grid_hash: u64,
+    pub size: (u32, u32),
+    pub heights: Vec<f32>,
+    pub comp_start: [f32; 4],
+    pub comp_range: [f32; 4],
+    pub origin: (f64, f64),
+    pub water_height: f32,
+    pub boxes: Vec<BakeBox>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BakedVert {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub color: [u8; 4],
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BakedMesh {
+    pub verts: Vec<BakedVert>,
+    pub indices: Vec<u32>,
+}
+
+impl BakedMesh {
+    pub fn triangles(&self) -> u32 {
+        (self.indices.len() / 3) as u32
+    }
+}
+
+/// First byte of every payload: the mesh layout below. The envelope's
+/// version stays the cache generation; this one lets a new layout refuse an
+/// old payload without touching it.
+pub const PAYLOAD_VERSION: u8 = 1;
+
+/// Payload layout: version (1), vertex count (4), index count (4), then per
+/// vertex position (12), normal (12) and colour (4), then the indices (4
+/// each), all little-endian.
+pub fn encode_mesh(mesh: &BakedMesh) -> Vec<u8> {
+    let mut out = Vec::with_capacity(9 + mesh.verts.len() * 28 + mesh.indices.len() * 4);
+    out.push(PAYLOAD_VERSION);
+    put_u32(&mut out, mesh.verts.len() as u32);
+    put_u32(&mut out, mesh.indices.len() as u32);
+    for v in &mesh.verts {
+        for x in v.pos {
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        for x in v.normal {
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        out.extend_from_slice(&v.color);
+    }
+    for i in &mesh.indices {
+        out.extend_from_slice(&i.to_le_bytes());
+    }
+    out
+}
+
+pub fn decode_mesh(bytes: &[u8]) -> Option<BakedMesh> {
+    if bytes.first() != Some(&PAYLOAD_VERSION) || bytes.len() < 9 {
+        return None;
+    }
+    let verts = take_u32(bytes, 1)? as usize;
+    let indices = take_u32(bytes, 5)? as usize;
+    if bytes.len() != 9 + verts * 28 + indices * 4 || verts == 0 && indices != 0 {
+        return None;
+    }
+    let mut at = 9;
+    let mut mesh = BakedMesh {
+        verts: Vec::with_capacity(verts),
+        indices: Vec::with_capacity(indices),
+    };
+    for _ in 0..verts {
+        let mut pos = [0.0; 3];
+        let mut normal = [0.0; 3];
+        for x in &mut pos {
+            *x = f32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?);
+            at += 4;
+        }
+        for x in &mut normal {
+            *x = f32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?);
+            at += 4;
+        }
+        let mut color = [0; 4];
+        color.copy_from_slice(bytes.get(at..at + 4)?);
+        at += 4;
+        mesh.verts.push(BakedVert { pos, normal, color });
+    }
+    for _ in 0..indices {
+        mesh.indices.push(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+        at += 4;
+    }
+    if !mesh.indices.len().is_multiple_of(3) || mesh.indices.iter().any(|&i| i as usize >= verts) {
+        return None;
+    }
+    Some(mesh)
+}
+
+/// Whether this object bakes to a box at all: a volume or tree the simulator
+/// holds still, not an avatar, an attachment, a flexi, a client preview or
+/// anything with a degenerate or absurd size. Moving objects would freeze
+/// mid-air in a static snapshot, so they stay out.
+fn bakeable_shape(o: &Object) -> bool {
+    o.pcode != LL_PCODE_LEGACY_AVATAR
+        && !o.is_attachment()
+        && !o.is_flexible()
+        && !o.is_client_preview()
+        && !o.extrapolates()
+        && o.rotation.is_finite()
+        && o.position.is_finite()
+        && o.scale.is_finite()
+        && o.scale.min_element() > 0.0
+        && o.scale.max_element() <= 1024.0
+}
+
+/// The world transform of an object, following its parent chain (children
+/// arrive parent-relative). A broken chain bakes nothing rather than a box
+/// in the wrong place.
+fn world_transform(store: &ObjectStore, idx: usize) -> Option<(Vec3, Quat)> {
+    let first = store.get(idx)?;
+    let mut pos = first.position;
+    let mut rot = first.rotation;
+    let mut cur = first;
+    for _ in 0..32 {
+        if cur.parent_id == 0 {
+            return Some((pos, rot));
+        }
+        let key = ObjKey {
+            region: cur.parent_region,
+            local_id: cur.parent_id,
+        };
+        let parent = store.get(store.index_of(&key)?)?;
+        pos = parent.position + parent.rotation * pos;
+        rot = (parent.rotation * rot).normalize();
+        cur = parent;
+    }
+    None
+}
+
+/// The snapshot of one object for the baker, or `None` when it bakes to
+/// nothing: filtered out, misplaced, or further than `band` above or below
+/// the ground it stands on.
+pub fn snapshot_object(store: &ObjectStore, idx: usize, hm: &Heightmap, band: f32) -> Option<BakeBox> {
+    let o = store.get(idx)?;
+    if !bakeable_shape(o) {
+        return None;
+    }
+    let (pos, rot) = world_transform(store, idx)?;
+    if !pos.is_finite() {
+        return None;
+    }
+    if (pos.z - hm.sample(pos.x, pos.y)).abs() > band {
+        return None;
+    }
+    // Trees carry no texture entry: a fixed leaf green reads as vegetation.
+    // Anything else keeps its face colour, which is a plain colour, not an
+    // asset id.
+    let color = if o.pcode == LL_PCODE_VOLUME {
+        o.visual_texture_face(0).color
+    } else if o.is_tree() {
+        [0.25, 0.4, 0.18, 1.0]
+    } else {
+        return None;
+    };
+    Some(BakeBox {
+        position: pos.to_array(),
+        rotation: rot.to_array(),
+        scale: o.scale.to_array(),
+        color,
+    })
+}
+
+fn to_u8_channel(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// Approximate bands of the composition's four detail layers. The impostor
+/// carries no textures, so these stand in for them; close enough to read the
+/// ground, deliberately not a copy of any texture.
+const BAND_COLORS: [[f32; 3]; 4] = [[0.55, 0.50, 0.32], [0.32, 0.46, 0.20], [0.38, 0.30, 0.22], [0.45, 0.45, 0.47]];
+
+/// Drowned ground turns murky blue-green with depth.
+const WATER_COLOR: [f32; 3] = [0.10, 0.23, 0.30];
+
+fn terrain_color(comp: &Composition, hm: &Heightmap, water: f32, x: f32, y: f32, h: f32) -> [u8; 4] {
+    let c = comp.value(hm, x, y, h).clamp(0.0, 3.0);
+    let i = (c.floor() as usize).min(2);
+    let f = c - i as f32;
+    let mut rgb = [0.0; 3];
+    for k in 0..3 {
+        rgb[k] = BAND_COLORS[i][k] + (BAND_COLORS[i + 1][k] - BAND_COLORS[i][k]) * f;
+    }
+    if h < water {
+        let t = ((water - h) / 4.0).clamp(0.0, 0.8);
+        for k in 0..3 {
+            rgb[k] += (WATER_COLOR[k] - rgb[k]) * t;
+        }
+    }
+    [to_u8_channel(rgb[0]), to_u8_channel(rgb[1]), to_u8_channel(rgb[2]), 255]
+}
+
+/// One-metre axial stencil through the clamped heightmap: coarser than the
+/// scene's four-metre diagonal stencil, fine for a distant impostor.
+fn terrain_normal(hm: &Heightmap, x: i32, y: i32) -> [f32; 3] {
+    let dx = (hm.height(x + 1, y) - hm.height(x - 1, y)) * 0.5;
+    let dy = (hm.height(x, y + 1) - hm.height(x, y - 1)) * 0.5;
+    Vec3::new(-dx, -dy, 1.0).normalize_or_zero().to_array()
+}
+
+/// The terrain on a coarse grid: `step` metres between samples, the far edge
+/// pinned to the region's last height so no strip is left out when the step
+/// does not divide the size.
+pub fn bake_terrain(hm: &Heightmap, comp: &Composition, water: f32, step: u32) -> BakedMesh {
+    if hm.size_x == 0 || hm.size_y == 0 {
+        return BakedMesh::default();
+    }
+    let step = step.max(1);
+    let mut xs = Vec::new();
+    let mut x = 0;
+    while x < hm.size_x - 1 {
+        xs.push(x);
+        x += step;
+    }
+    xs.push(hm.size_x - 1);
+    let mut ys = Vec::new();
+    let mut y = 0;
+    while y < hm.size_y - 1 {
+        ys.push(y);
+        y += step;
+    }
+    ys.push(hm.size_y - 1);
+    let (nx, ny) = (xs.len() as u32, ys.len() as u32);
+    let mut mesh = BakedMesh {
+        verts: Vec::with_capacity((nx * ny) as usize),
+        indices: Vec::with_capacity((nx.saturating_sub(1) * ny.saturating_sub(1) * 6) as usize),
+    };
+    for gy in 0..ny {
+        for gx in 0..nx {
+            let x = xs[gx as usize] as f32;
+            let y = ys[gy as usize] as f32;
+            let h = hm.sample(x, y);
+            mesh.verts.push(BakedVert {
+                pos: [x, y, h],
+                normal: terrain_normal(hm, x as i32, y as i32),
+                color: terrain_color(comp, hm, water, x, y, h),
+            });
+        }
+    }
+    for gy in 0..ny.saturating_sub(1) {
+        for gx in 0..nx.saturating_sub(1) {
+            let a = gy * nx + gx;
+            let b = a + 1;
+            let c = a + nx;
+            let d = c + 1;
+            mesh.indices.extend_from_slice(&[a, b, d, a, d, c]);
+        }
+    }
+    mesh
+}
+
+const BOX_CORNERS: [[f32; 3]; 8] = [
+    [-0.5, -0.5, -0.5],
+    [0.5, -0.5, -0.5],
+    [0.5, 0.5, -0.5],
+    [-0.5, 0.5, -0.5],
+    [-0.5, -0.5, 0.5],
+    [0.5, -0.5, 0.5],
+    [0.5, 0.5, 0.5],
+    [-0.5, 0.5, 0.5],
+];
+
+/// Each face with its corners wound counter-clockwise from outside, so the
+/// triangle normal agrees with the face normal.
+const BOX_FACES: [([usize; 4], [f32; 3]); 6] = [
+    ([1, 2, 6, 5], [1.0, 0.0, 0.0]),
+    ([0, 4, 7, 3], [-1.0, 0.0, 0.0]),
+    ([3, 7, 6, 2], [0.0, 1.0, 0.0]),
+    ([0, 1, 5, 4], [0.0, -1.0, 0.0]),
+    ([4, 5, 6, 7], [0.0, 0.0, 1.0]),
+    ([0, 3, 2, 1], [0.0, 0.0, -1.0]),
+];
+
+fn push_box(mesh: &mut BakedMesh, b: &BakeBox) {
+    let pos = Vec3::from_array(b.position);
+    let rot = Quat::from_array(b.rotation).normalize();
+    let scale = Vec3::from_array(b.scale);
+    let color = [
+        to_u8_channel(b.color[0]),
+        to_u8_channel(b.color[1]),
+        to_u8_channel(b.color[2]),
+        to_u8_channel(b.color[3]),
+    ];
+    for (corners, n) in BOX_FACES {
+        let base = mesh.verts.len() as u32;
+        let normal = (rot * Vec3::from_array(n)).to_array();
+        for c in corners {
+            let p = pos + rot * (Vec3::from_array(BOX_CORNERS[c]) * scale);
+            mesh.verts.push(BakedVert {
+                pos: p.to_array(),
+                normal,
+                color,
+            });
+        }
+        mesh.indices
+            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+}
+
+fn box_volume(b: &BakeBox) -> f32 {
+    (b.scale[0] * b.scale[1] * b.scale[2]).abs()
+}
+
+/// Reduce a region to its impostor mesh, or `None` when the request itself
+/// is unusable (no size, heights that do not fill it, a bad water level).
+/// The mesh never holds more than `params.max_tris` triangles: boxes keep up
+/// to half the budget, biggest first, and the terrain step doubles until the
+/// rest fits.
+pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<BakedRegion> {
+    if req.size.0 == 0 || req.size.1 == 0 {
+        return None;
+    }
+    if req.heights.len() != (req.size.0 * req.size.1) as usize || !req.water_height.is_finite() {
+        return None;
+    }
+    let hm = Heightmap {
+        size_x: req.size.0,
+        size_y: req.size.1,
+        heights: req.heights.clone(),
+        patch_received: vec![true; (req.size.0 / 16 * req.size.1 / 16).max(1) as usize],
+        patches_x: req.size.0 / 16,
+    };
+    let comp = Composition {
+        start_height: req.comp_start,
+        height_range: req.comp_range,
+        origin_x: req.origin.0,
+        origin_y: req.origin.1,
+    };
+    let mut boxes: Vec<BakeBox> = req
+        .boxes
+        .iter()
+        .copied()
+        .filter(|b| {
+            Vec3::from_array(b.position).is_finite()
+                && Quat::from_array(b.rotation).is_finite()
+                && Vec3::from_array(b.scale).is_finite()
+                && Vec3::from_array(b.scale).min_element() > 0.0
+                && Vec3::from_array(b.scale).max_element() <= 1024.0
+        })
+        .collect();
+    boxes.sort_by(|a, b| box_volume(b).partial_cmp(&box_volume(a)).unwrap_or(std::cmp::Ordering::Equal));
+    boxes.truncate(params.max_objects);
+    let box_budget = params.max_tris / 2;
+    let mut kept = Vec::new();
+    let mut kept_tris = 0;
+    for b in boxes {
+        if kept_tris + 12 > box_budget {
+            break;
+        }
+        kept.push(b);
+        kept_tris += 12;
+    }
+    let mut step = params.terrain_step.max(1);
+    let mesh = loop {
+        let mut mesh = bake_terrain(&hm, &comp, req.water_height, step);
+        for b in &kept {
+            push_box(&mut mesh, b);
+        }
+        if mesh.triangles() <= params.max_tris || step >= req.size.0.max(req.size.1).max(1) {
+            break mesh;
+        }
+        step *= 2;
+    };
+    let triangles = mesh.triangles();
+    let payload = encode_mesh(&mesh);
+    Some(BakedRegion::new(
+        req.region_id,
+        req.handle,
+        req.grid_hash,
+        req.size,
+        triangles,
+        payload,
+    ))
+}
+
+/// Bake on a worker and seal the result into the store: the caller hands over
+/// owned snapshots and gets the baked region back. Pure logic so far: the
+/// scene path that feeds it live regions arrives next.
+pub fn spawn_bake_and_save(store: PathBuf, req: BakeRequest, params: BakeParams) -> std::thread::JoinHandle<std::io::Result<BakedRegion>> {
+    std::thread::Builder::new()
+        .name("region-bake".to_owned())
+        .spawn(move || {
+            let Some(region) = bake(&req, params) else {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "unusable bake request"));
+            };
+            save(&store, &region)?;
+            Ok(region)
+        })
+        .expect("a bake worker")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,5 +760,357 @@ mod tests {
         assert_eq!(load(&dir, key), Some(region));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod baker_tests {
+    use super::*;
+    use aurora_net::objects::{ObjectUpdate, ParticleUpdate};
+    use aurora_prim::{ExtraParams, TextureEntry, VolumeParams};
+    use glam::{Quat, Vec3};
+    use std::sync::Arc;
+
+    fn test_update(local_id: u32) -> ObjectUpdate {
+        ObjectUpdate {
+            local_id,
+            full_id: Uuid::new_v4(),
+            parent_id: 0,
+            pcode: LL_PCODE_VOLUME,
+            state: 0,
+            crc: 0,
+            material: 0,
+            click_action: 0,
+            scale: Vec3::new(2.0, 3.0, 4.0),
+            position: Vec3::new(10.0, 20.0, 22.0),
+            rotation: Quat::IDENTITY,
+            velocity: Vec3::ZERO,
+            acceleration: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+            update_flags: 0,
+            owner_id: Uuid::new_v4(),
+            volume: VolumeParams::default(),
+            texture_entry: None,
+            extra: ExtraParams::default(),
+            name_values: String::new(),
+            text: String::new(),
+            text_color: [0, 0, 0, 0],
+            media_url: String::new(),
+            tree_species: None,
+            texture_anim: None,
+            foot_plane: None,
+            particles: ParticleUpdate::Keep,
+            sound: Default::default(),
+        }
+    }
+
+    fn flat_heights(size: u32, h: f32) -> Heightmap {
+        Heightmap {
+            size_x: size,
+            size_y: size,
+            heights: vec![h; (size * size) as usize],
+            patch_received: vec![true; (size / 16 * size / 16).max(1) as usize],
+            patches_x: size / 16,
+        }
+    }
+
+    fn test_comp() -> Composition {
+        Composition {
+            start_height: [10.0; 4],
+            height_range: [60.0; 4],
+            origin_x: 0.0,
+            origin_y: 0.0,
+        }
+    }
+
+    fn test_request(size: u32, h: f32, boxes: Vec<BakeBox>) -> BakeRequest {
+        BakeRequest {
+            region_id: Uuid::new_v4(),
+            handle: 0x0100_0000_0002_0000,
+            grid_hash: grid_hash("https://grid.example/"),
+            size: (size, size),
+            heights: vec![h; (size * size) as usize],
+            comp_start: [10.0; 4],
+            comp_range: [60.0; 4],
+            origin: (256000.0, 256000.0),
+            water_height: 20.0,
+            boxes,
+        }
+    }
+
+    #[test]
+    fn the_terrain_grid_matches_the_step_and_pins_its_far_edge() {
+        let hm = flat_heights(256, 21.0);
+        let mesh = bake_terrain(&hm, &test_comp(), 20.0, 4);
+        // 0, 4, …, 252 pinned with 255: 65 samples a side.
+        assert_eq!(mesh.verts.len(), 65 * 65);
+        assert_eq!(mesh.indices.len(), 64 * 64 * 6);
+        assert!(mesh.indices.iter().all(|&i| (i as usize) < mesh.verts.len()));
+        assert_eq!(mesh.verts.last().expect("a last vertex").pos[0], 255.0);
+
+        let odd = flat_heights(100, 21.0);
+        let mesh = bake_terrain(&odd, &test_comp(), 20.0, 32);
+        // 0, 32, 64, 96 pinned with 99: the strip is kept.
+        assert_eq!(mesh.verts.len(), 5 * 5);
+        assert_eq!(mesh.verts.last().expect("a last vertex").pos[0], 99.0);
+    }
+
+    #[test]
+    fn flat_ground_points_up() {
+        let hm = flat_heights(32, 21.0);
+        let mesh = bake_terrain(&hm, &test_comp(), 20.0, 8);
+        assert!(!mesh.verts.is_empty());
+        for v in &mesh.verts {
+            assert_eq!(v.pos[2], 21.0);
+            assert!((v.normal[2] - 1.0).abs() < 1e-5, "up: {:?}", v.normal);
+        }
+    }
+
+    #[test]
+    fn drowned_ground_turns_blue() {
+        // Whatever band the noise picks, a drowned vertex keeps at most a
+        // fifth of it and takes four fifths of murky blue: its red always
+        // stays under any dry red, and its blue always tops its own red.
+        let dry = flat_heights(16, 30.0);
+        let wet = flat_heights(16, -5.0);
+        let dry = bake_terrain(&dry, &test_comp(), 20.0, 8);
+        let wet = bake_terrain(&wet, &test_comp(), 20.0, 8);
+        let dry = &dry.verts[0].color;
+        let wet = &wet.verts[0].color;
+        assert!(dry[0] > wet[0], "dry ground is not drowned: {dry:?} vs {wet:?}");
+        assert!(wet[2] > wet[0], "drowned ground reads blue: {wet:?}");
+    }
+
+    #[test]
+    fn only_still_ground_level_volumes_snapshot() {
+        let mut store = ObjectStore::default();
+        let plain = store.upsert(7, test_update(101));
+        let mut avatar = test_update(102);
+        avatar.pcode = LL_PCODE_LEGACY_AVATAR;
+        let avatar = store.upsert(7, avatar);
+        let mut worn = test_update(103);
+        worn.state = 1;
+        let worn = store.upsert(7, worn);
+        let mut moving = test_update(104);
+        moving.velocity = Vec3::X;
+        let moving = store.upsert(7, moving);
+        let mut flexi = test_update(105);
+        flexi.volume.path.curve_type = aurora_prim::params::LL_PCODE_PATH_FLEXIBLE;
+        let flexi = store.upsert(7, flexi);
+        let mut skybox = test_update(106);
+        skybox.position.z = 200.0;
+        let skybox = store.upsert(7, skybox);
+        let mut flat = test_update(107);
+        flat.scale = Vec3::ZERO;
+        let flat = store.upsert(7, flat);
+        let hm = flat_heights(256, 21.0);
+        let params = BakeParams::default();
+
+        assert!(snapshot_object(&store, plain, &hm, params.ground_band).is_some());
+        for (idx, why) in [
+            (avatar, "an avatar"),
+            (worn, "a worn attachment"),
+            (moving, "a moving object"),
+            (flexi, "a flexi"),
+            (skybox, "a skybox above the band"),
+            (flat, "a degenerate size"),
+        ] {
+            assert_eq!(snapshot_object(&store, idx, &hm, params.ground_band), None, "{why}");
+        }
+    }
+
+    #[test]
+    fn a_child_follows_its_parent_and_a_broken_chain_bakes_nothing() {
+        let mut store = ObjectStore::default();
+        let mut root = test_update(201);
+        root.position = Vec3::new(100.0, 100.0, 22.0);
+        root.rotation = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let _root = store.upsert(7, root);
+        let mut child = test_update(202);
+        child.parent_id = 201;
+        child.position = Vec3::new(5.0, 0.0, 0.0);
+        let child = store.upsert(7, child);
+        let hm = flat_heights(256, 21.0);
+        let params = BakeParams::default();
+
+        let shot = snapshot_object(&store, child, &hm, params.ground_band).expect("the child bakes");
+        // a quarter turn about Z sends +X to +Y.
+        assert!((shot.position[0] - 100.0).abs() < 1e-4, "{:?}", shot.position);
+        assert!((shot.position[1] - 105.0).abs() < 1e-4, "{:?}", shot.position);
+
+        let mut orphan = test_update(203);
+        orphan.parent_id = 999;
+        let orphan = store.upsert(7, orphan);
+        assert_eq!(snapshot_object(&store, orphan, &hm, params.ground_band), None, "no misplaced box");
+    }
+
+    #[test]
+    fn boxes_keep_their_face_colour_and_no_asset_id() {
+        let texture = Uuid::new_v4();
+        let mut faces = TextureEntry::default();
+        faces.faces[0].texture = texture;
+        faces.faces[0].color = [1.0, 0.0, 0.0, 1.0];
+        let mut store = ObjectStore::default();
+        let mut update = test_update(301);
+        update.texture_entry = Some(Arc::new(faces));
+        let idx = store.upsert(7, update);
+        let hm = flat_heights(256, 21.0);
+        let params = BakeParams::default();
+
+        let shot = snapshot_object(&store, idx, &hm, params.ground_band).expect("the prim bakes");
+        assert_eq!(shot.color, [1.0, 0.0, 0.0, 1.0]);
+        let mut mesh = BakedMesh::default();
+        push_box(&mut mesh, &shot);
+        assert_eq!(mesh.verts.len(), 24);
+        assert_eq!(mesh.indices.len(), 36);
+        assert!(mesh.verts.iter().all(|v| v.color == [255, 0, 0, 255]));
+
+        let payload = encode_mesh(&mesh);
+        let id: &[u8] = texture.as_bytes();
+        assert!(payload.windows(id.len()).all(|w| w != id), "no asset id in the payload");
+    }
+
+    #[test]
+    fn box_faces_point_outward() {
+        let shot = BakeBox {
+            position: [0.0, 0.0, 30.0],
+            rotation: Quat::IDENTITY.to_array(),
+            scale: [2.0, 4.0, 6.0],
+            color: [1.0; 4],
+        };
+        let mut mesh = BakedMesh::default();
+        push_box(&mut mesh, &shot);
+        for tri in mesh.indices.as_chunks::<3>().0 {
+            let a = Vec3::from_array(mesh.verts[tri[0] as usize].pos);
+            let b = Vec3::from_array(mesh.verts[tri[1] as usize].pos);
+            let c = Vec3::from_array(mesh.verts[tri[2] as usize].pos);
+            let geometric = (b - a).cross(c - a).normalize_or_zero();
+            let stored = Vec3::from_array(mesh.verts[tri[0] as usize].normal);
+            assert!(geometric.dot(stored) > 0.99, "outward: {geometric} vs {stored}");
+        }
+    }
+
+    fn test_box(scale: f32, color: [f32; 4]) -> BakeBox {
+        BakeBox {
+            position: [10.0, 10.0, 22.0],
+            rotation: Quat::IDENTITY.to_array(),
+            scale: [scale, scale, scale],
+            color,
+        }
+    }
+
+    #[test]
+    fn the_budget_keeps_the_biggest_boxes() {
+        // Terrain on a 3 x 3 grid is 8 triangles, so a budget of 100 keeps 4
+        // boxes of 12: the biggest and the three biggest small ones.
+        let biggest = test_box(8.0, [1.0, 0.0, 1.0, 1.0]);
+        let mut boxes = vec![biggest];
+        for i in 0..9 {
+            // a distinct red per rank: the smallest stays the darkest.
+            boxes.push(test_box(1.0 + i as f32 * 0.1, [(i + 1) as f32 / 10.0, 0.0, 0.0, 1.0]));
+        }
+        let req = test_request(64, 21.0, boxes);
+        let params = BakeParams {
+            terrain_step: 32,
+            max_tris: 100,
+            ground_band: 100.0,
+            max_objects: 64,
+        };
+        let region = bake(&req, params).expect("a bake");
+        assert!(region.triangles <= 100, "within budget: {}", region.triangles);
+        let mesh = decode_mesh(&region.payload).expect("the payload decodes");
+        assert_eq!(mesh.triangles(), region.triangles);
+        // 9 terrain verts, 4 boxes of 24 verts.
+        assert_eq!(mesh.verts.len(), 9 + 4 * 24);
+        assert!(mesh.verts.iter().any(|v| v.color == [255, 0, 255, 255]), "the biggest box stays");
+        let third_small = [to_u8_channel(0.7), 0, 0, 255];
+        assert!(
+            mesh.verts.iter().any(|v| v.color == third_small),
+            "the third biggest small box stays"
+        );
+        let smallest = [to_u8_channel(0.1), 0, 0, 255];
+        assert!(mesh.verts.iter().all(|v| v.color != smallest), "the smallest box goes first");
+    }
+
+    #[test]
+    fn a_tiny_budget_still_bakes_ground_but_no_boxes() {
+        let req = test_request(64, 21.0, vec![test_box(4.0, [1.0, 0.0, 0.0, 1.0])]);
+        let params = BakeParams {
+            max_tris: 10,
+            ..BakeParams::default()
+        };
+        let region = bake(&req, params).expect("a bake");
+        assert!(region.triangles <= 10);
+        let mesh = decode_mesh(&region.payload).expect("the payload decodes");
+        assert!(!mesh.verts.is_empty(), "the ground stays");
+        assert!(mesh.verts.iter().all(|v| v.color != [255, 0, 0, 255]), "no room for the box");
+    }
+
+    #[test]
+    fn bad_requests_bake_nothing() {
+        let params = BakeParams::default();
+        let mut req = test_request(16, 21.0, Vec::new());
+        req.size = (0, 16);
+        assert_eq!(bake(&req, params), None, "no size");
+        let mut req = test_request(16, 21.0, Vec::new());
+        req.heights.pop();
+        assert_eq!(bake(&req, params), None, "heights must fill the region");
+        let mut req = test_request(16, 21.0, Vec::new());
+        req.water_height = f32::NAN;
+        assert_eq!(bake(&req, params), None, "a usable water level");
+        // a degenerate box never sinks the bake, it is just left out
+        let req = test_request(16, 21.0, vec![test_box(0.0, [1.0, 0.0, 0.0, 1.0])]);
+        assert!(bake(&req, params).is_some());
+    }
+
+    #[test]
+    fn the_payload_round_trips_and_refuses_foreign_bytes() {
+        let req = test_request(32, 21.0, vec![test_box(3.0, [0.0, 1.0, 0.0, 1.0])]);
+        let region = bake(&req, BakeParams::default()).expect("a bake");
+        let mesh = decode_mesh(&region.payload).expect("the payload decodes");
+        assert_eq!(encode_mesh(&mesh), region.payload);
+        assert_eq!(mesh.triangles(), region.triangles);
+
+        let empty = BakedMesh::default();
+        assert_eq!(decode_mesh(&encode_mesh(&empty)), Some(empty));
+
+        let mut wrong = region.payload.clone();
+        wrong[0] = PAYLOAD_VERSION + 1;
+        assert_eq!(decode_mesh(&wrong), None, "a newer layout");
+        let mut short = region.payload.clone();
+        short.pop();
+        assert_eq!(decode_mesh(&short), None, "truncated");
+        let mut bad_index = region.payload.clone();
+        // the indices start after the header and every vertex
+        let verts = u32::from_le_bytes(bad_index[1..5].try_into().expect("a count")) as usize;
+        let at = 9 + verts * 28;
+        bad_index[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(decode_mesh(&bad_index), None, "an index past the verts");
+    }
+
+    #[test]
+    fn a_worker_bake_lands_in_the_sealed_store() {
+        let dir = std::env::temp_dir().join(format!("aurora-region-bake-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("a temporary store");
+        let req = test_request(32, 21.0, vec![test_box(3.0, [0.0, 0.0, 1.0, 1.0])]);
+        let key = cache_key(req.region_id, req.handle, req.grid_hash);
+        let region = spawn_bake_and_save(dir.clone(), req, BakeParams::default())
+            .join()
+            .expect("the worker")
+            .expect("the bake");
+        assert_eq!(load(&dir, key), Some(region));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_worker_bake_reports_an_unusable_request() {
+        let dir = std::env::temp_dir().join(format!("aurora-region-bake-{}", Uuid::new_v4()));
+        let mut req = test_request(16, 21.0, Vec::new());
+        req.heights.clear();
+        let err = spawn_bake_and_save(dir, req, BakeParams::default())
+            .join()
+            .expect("the worker")
+            .expect_err("an unusable request");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 }
