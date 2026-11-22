@@ -8646,6 +8646,88 @@ pub fn away_teleport(frame: u64, world: &crate::world::World, kept: &mut Vec<(Uu
     ])
 }
 
+/// Whether the region impostor scenario runs.
+fn region_impostor_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("AURORA_DEMO_REGION_IMPOSTOR").is_some())
+}
+
+/// The neighbour in view: look east from the plaza's edge, once, when the
+/// neighbour joins: the captures see the live neighbour, then its impostor
+/// (and the live region back). One shot: repeating it would restart the
+/// camera's flight every frame and it would never arrive.
+pub fn region_impostor_view(frame: u64) -> Option<(Vec3, Vec3)> {
+    if !region_impostor_enabled() || frame != 61 {
+        return None;
+    }
+    // Within the camera's reach of the avatar: the hill at the border hides
+    // anything lower, so this looks over it at the crates past it.
+    Some((Vec3::new(190.0, 124.0, 50.0), Vec3::new(323.0, 125.0, 24.0)))
+}
+
+/// AURORA_DEMO_REGION_IMPOSTOR: a neighbour east of the plaza bakes its
+/// ground and its two crates once it is complete, drops at frame 400 and
+/// comes back at frame 800: the baked impostor shows in between, then the
+/// live region again. Capture with `AURORA_CAPTURE_FRAMES=620` to see it.
+pub fn region_impostor_step(world: &mut crate::world::World, frame: u64) {
+    if !region_impostor_enabled() {
+        return;
+    }
+    let neighbour = HANDLE + (256_u64 << 32);
+    if frame == 60 || frame == 800 {
+        join_neighbour(world, neighbour);
+    }
+    if frame == 400 {
+        world.apply(NetEvent::RegionRemoved { handle: neighbour });
+        log::info!("region impostor demo: neighbour dropped at frame {frame}");
+    }
+}
+
+/// The neighbour east of the plaza: the demo's ground and two crates (a red
+/// hut and a blue tower), as the grid would send them.
+fn join_neighbour(world: &mut crate::world::World, neighbour: u64) {
+    let Some(region) = world.regions.get(&HANDLE) else { return };
+    let Some(info) = &region.info else { return };
+    let mut info = (**info).clone();
+    let heightmap = region.heightmap.clone();
+    info.handle = neighbour;
+    info.is_main = false;
+    info.name = "Aurora Demo Neighbour".into();
+    info.region_id = Uuid::from_u128(0xded00000_0000_0000_0000_000000002336);
+    world.apply(NetEvent::RegionHandshake(Arc::new(info)));
+    if let Some(region) = world.regions.get_mut(&neighbour) {
+        region.heightmap = heightmap;
+        region.dirty_chunks.extend(0..region.heightmap.chunk_count());
+    }
+    let boxp = shape(LL_PCODE_PATH_LINE, LL_PCODE_PROFILE_SQUARE, 100, 0, 0);
+    // On the high ground past the border, where the plaza's edge does not
+    // hide them.
+    let hut = prim(
+        61_001,
+        Vec3::new(60.0, 110.0, height(60.0, 110.0) + 1.5),
+        Quat::IDENTITY,
+        Vec3::new(6.0, 5.0, 3.0),
+        boxp,
+        te([0.8, 0.15, 0.1, 1.0], 0, false, 0.0),
+        ExtraParams::default(),
+        "",
+    );
+    let tower = prim(
+        61_002,
+        Vec3::new(75.0, 140.0, height(75.0, 140.0) + 4.0),
+        Quat::from_rotation_z(0.6),
+        Vec3::new(3.0, 3.0, 8.0),
+        boxp,
+        te([0.1, 0.25, 0.8, 1.0], 0, false, 0.0),
+        ExtraParams::default(),
+        "",
+    );
+    world.apply(NetEvent::ObjectUpdates {
+        handle: neighbour,
+        objects: vec![hut, tower],
+    });
+}
+
 /// AURORA_DEMO_TP_AWAY=snow (#3664): the same trip over lying snow. The
 /// ground fills with snow at frame 300 in calm weather (the Weather window's
 /// snow-fill button), and the arrivals go through the app as from the

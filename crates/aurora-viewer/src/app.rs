@@ -3905,6 +3905,10 @@ impl App {
         self.world.chat_service.enabled = s.chat_service_history;
         // AURORA_DEMO_CHATLOG=service: every run fetches the same history
         self.world.chat_service.fresh_folder = self.demo && crate::demo::chatlog::mode() == Some(crate::demo::chatlog::Mode::Service);
+        // The sealed caches are keyed by grid: one grid's snapshots never
+        // show on another. The transcripts have their own switch below; the
+        // cache identity stays whatever the demo does.
+        self.world.grid_name = crate::world::chat_log::grid_name(&s.grid, &s.custom_login_uri, self.demo);
         let log = &mut self.world.chat_log;
         log.cfg = crate::world::chat_log::Config {
             log_im: s.log_im,
@@ -12097,6 +12101,7 @@ impl App {
         self.net_profile.lead(self.world.agent.prediction.take_lead_max());
         if self.demo {
             crate::demo::terrain_crossing_step(&mut self.world, self.frame_count);
+            crate::demo::region_impostor_step(&mut self.world, self.frame_count);
         }
         // a border crossing changed what positions are relative to: the
         // camera moves with the agent, in the same frame
@@ -12147,6 +12152,9 @@ impl App {
                 self.camera.set_view(eye, at, &mut self.world.agent, &self.settings.camera);
             }
             if let Some((eye, at)) = crate::demo::alpha_sort::view(self.frame_count) {
+                self.camera.set_view(eye, at, &mut self.world.agent, &self.settings.camera);
+            }
+            if let Some((eye, at)) = crate::demo::region_impostor_view(self.frame_count) {
                 self.camera.set_view(eye, at, &mut self.world.agent, &self.settings.camera);
             }
             let view = (self.camera.position, self.camera.forward());

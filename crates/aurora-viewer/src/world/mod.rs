@@ -216,9 +216,7 @@ pub mod radar;
 pub mod received_items;
 pub mod recent;
 pub mod region_alerts;
-// The cache format and its baker are pure logic; the scene path that draws
-// them comes next, so they are only compiled into the tests for now.
-#[cfg(test)]
+// The cache format, its baker and the scene path that draws them.
 pub mod region_impostors;
 pub mod region_messages;
 pub mod region_restart;
@@ -1161,6 +1159,20 @@ pub struct World {
     pub reopen_ims: Vec<open_ims::Conversation>,
     /// Disk cache root (inventory cache).
     pub cache_dir: Option<std::path::PathBuf>,
+    /// Grid identity for the sealed caches ("agni", "aditi", "custom_…",
+    /// "demo"): the region impostors are keyed by it, so one grid's
+    /// snapshot never shows on another. Set by the app with the settings.
+    pub grid_name: String,
+    /// Regions whose simulator went away: the scene shows their baked
+    /// impostor until the handshake comes back.
+    pub dropped_regions: HashMap<RegionHandle, DroppedRegion>,
+}
+
+/// A region whose simulator went away: enough to find its baked impostor.
+#[derive(Clone, Copy, Debug)]
+pub struct DroppedRegion {
+    pub region_id: Uuid,
+    pub size: (u32, u32),
 }
 
 /// Lines kept in memory for one conversation (the nearby chat is one). The
@@ -1504,6 +1516,8 @@ impl World {
             social_grid: String::new(),
             reopen_ims: Vec::new(),
             cache_dir: None,
+            grid_name: String::new(),
+            dropped_regions: HashMap::new(),
         }
     }
 
@@ -1997,6 +2011,44 @@ impl World {
     pub fn awaiting_own_animations(&self, now: Instant) -> bool {
         self.own_animations_awaited
             .is_some_and(|since| now.saturating_duration_since(since) < OWN_ANIMATIONS_WAIT)
+    }
+
+    /// Whether this region has enough ground to bake into an impostor: a
+    /// complete terrain, or any ground at all (the demo injects its
+    /// heightmap without patches).
+    pub fn impostor_bake_ready(&self, handle: RegionHandle) -> bool {
+        self.regions
+            .get(&handle)
+            .is_some_and(|r| r.info.is_some() && (r.heightmap.received_fraction() >= 1.0 || r.heightmap.heights.iter().any(|&h| h != 0.0)))
+    }
+
+    /// Everything the baker needs, owned for its worker: the ground, the
+    /// composition of the handshake, and the static objects near it. None
+    /// without a grid name (no cache identity), a handshake, or ground.
+    pub fn impostor_bake_request(&self, handle: RegionHandle, band: f32) -> Option<region_impostors::BakeRequest> {
+        let region = self.regions.get(&handle)?;
+        let info = region.info.as_ref()?;
+        if self.grid_name.is_empty() || !self.impostor_bake_ready(handle) {
+            return None;
+        }
+        let mut boxes = Vec::new();
+        for (idx, _) in self.objects.iter().filter(|(_, o)| o.key.region == handle) {
+            if let Some(one) = region_impostors::snapshot_object(&self.objects, idx, &region.heightmap, band) {
+                boxes.push(one);
+            }
+        }
+        Some(region_impostors::BakeRequest {
+            region_id: info.region_id,
+            handle,
+            grid_hash: region_impostors::grid_hash(&self.grid_name),
+            size: (region.heightmap.size_x, region.heightmap.size_y),
+            heights: region.heightmap.heights.clone(),
+            comp_start: info.terrain_start_height,
+            comp_range: info.terrain_height_range,
+            origin: ((handle >> 32) as f64, (handle & 0xffff_ffff) as f64),
+            water_height: info.water_height,
+            boxes,
+        })
     }
 
     /// Offset of a region's origin relative to the render origin (main region).
@@ -3766,8 +3818,12 @@ impl World {
                 }) {
                     r.dirty_chunks.extend(0..r.heightmap.chunk_count());
                 }
+                // Back on its simulator: the live region replaces the baked
+                // impostor, when one was shown (`info` is done by then).
+                let handle = info.handle;
                 r.terrain_surface.applied = None;
                 r.info = Some(info);
+                self.dropped_regions.remove(&handle);
                 None
             }
             NetEvent::Capabilities { handle, caps } => {
@@ -4324,6 +4380,17 @@ impl World {
                 self.parked.remove(&handle);
                 self.remove_region_objects(handle);
                 self.dirty_terrain_dependents(handle);
+                // Remember the region before it goes: the scene shows its
+                // baked impostor, when one was kept, until it comes back.
+                if let Some(region) = self.regions.get(&handle) {
+                    self.dropped_regions.insert(
+                        handle,
+                        DroppedRegion {
+                            region_id: region.info.as_ref().map(|info| info.region_id).unwrap_or(Uuid::nil()),
+                            size: (region.heightmap.size_x, region.heightmap.size_y),
+                        },
+                    );
+                }
                 self.regions.remove(&handle);
                 self.coarse.remove(&handle);
                 None

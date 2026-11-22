@@ -1,0 +1,412 @@
+//! Decorative impostors of disconnected neighbouring regions
+//! (`world::region_impostors`): the baked ground and ground-level boxes of a
+//! region whose simulator went away, drawn in its place until the handshake
+//! comes back.
+//!
+//! The mesh is region-local (the record carries the region's offset, as the
+//! terrain chunks do), lit like any matte face so that it takes the sun, the
+//! haze and the night with it, and opaque: it casts no shadow, shows in no
+//! reflection, probe or water pass, and is never picked (the picking tables
+//! only know objects). Its colours ride a small texture, one texel per
+//! vertex, because the mesh arena carries no vertex colours.
+
+use super::CullView;
+use crate::world::World;
+use crate::world::region_impostors::{BakeParams, BakedMesh, decode_mesh};
+use aurora_net::RegionHandle;
+use aurora_render::types::flags;
+use aurora_render::{DrawCmd, DrawRecord, MeshAlloc, MipLevel, Renderer, Vertex, build_mips};
+use glam::{Mat4, Vec3};
+use std::collections::HashMap;
+use std::time::{Duration, Instant, SystemTime};
+
+/// How often a connected region is baked again: ground and objects move on
+/// the grid, and a stale impostor would show what is no longer there.
+const BAKE_INTERVAL: Duration = Duration::from_secs(10 * 60);
+/// How long a missing or damaged file is left alone before it is tried
+/// again: the sweep of the next task writes it while the region is down.
+const RETRY_INTERVAL: Duration = Duration::from_secs(30);
+/// The colour texture stays small: one texel per vertex, mipmapped.
+const MAX_TEXTURE_SIDE: u32 = 512;
+
+struct ImpostorGpu {
+    alloc: MeshAlloc,
+    tex: u32,
+    record: u32,
+    offset: Option<Vec3>,
+    center: Vec3,
+    radius: f32,
+}
+
+#[derive(Default)]
+pub struct RegionImpostors {
+    gpu: HashMap<RegionHandle, ImpostorGpu>,
+    last_bake: HashMap<RegionHandle, Instant>,
+    skipped: HashMap<RegionHandle, Instant>,
+}
+
+/// The mesh as the renderer takes it: converted vertices and 16-bit
+/// indices, or `None` when there is nothing to draw or it does not fit the
+/// arena's index range. The V is pre-flipped: the legacy diffuse path reads
+/// `ll_uv` (`1 - v`, as Second Life textures are stored upside down).
+pub fn convert_mesh(mesh: &BakedMesh, side: u32) -> Option<(Vec<Vertex>, Vec<u16>)> {
+    if mesh.verts.is_empty() || mesh.indices.is_empty() || mesh.verts.len() > u16::MAX as usize {
+        return None;
+    }
+    let side = side.max(1) as f32;
+    let vertices = mesh
+        .verts
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let n = Vec3::from_array(v.normal).normalize_or_zero();
+            Vertex::new(
+                v.pos,
+                n.to_array(),
+                [
+                    ((i as u32 % side as u32) as f32 + 0.5) / side,
+                    1.0 - ((i as u32 / side as u32) as f32 + 0.5) / side,
+                ],
+            )
+        })
+        .collect::<Vec<_>>();
+    let indices = mesh.indices.iter().map(|&i| i as u16).collect::<Vec<_>>();
+    Some((vertices, indices))
+}
+
+/// The side of the colour texture for `n` vertices: the smallest square
+/// that holds them all, so the last vertex always has its texel.
+pub fn texture_side(n: usize) -> u32 {
+    let root = n.isqrt();
+    (root + usize::from(root * root < n)).max(1) as u32
+}
+
+/// The colours as a texture, one texel per vertex in the same order: the
+/// shader reads texel `i` for vertex `i`.
+pub fn color_texture(mesh: &BakedMesh) -> Option<(u32, Vec<u8>)> {
+    if mesh.verts.is_empty() {
+        return None;
+    }
+    let side = texture_side(mesh.verts.len());
+    if side > MAX_TEXTURE_SIDE {
+        return None;
+    }
+    let mut rgba = vec![0u8; (side * side) as usize * 4];
+    for (i, v) in mesh.verts.iter().enumerate() {
+        rgba[i * 4..i * 4 + 4].copy_from_slice(&v.color);
+    }
+    Some((side, rgba))
+}
+
+/// The mesh's sphere, region-local like the terrain chunks'.
+pub fn mesh_bounds(mesh: &BakedMesh) -> Option<(Vec3, f32)> {
+    if mesh.verts.is_empty() {
+        return None;
+    }
+    let mut min = Vec3::splat(f32::MAX);
+    let mut max = Vec3::splat(f32::MIN);
+    for v in &mesh.verts {
+        let p = Vec3::from_array(v.pos);
+        min = min.min(p);
+        max = max.max(p);
+    }
+    let center = (min + max) * 0.5;
+    let radius = mesh
+        .verts
+        .iter()
+        .map(|v| (Vec3::from_array(v.pos) - center).length())
+        .fold(0.0f32, f32::max);
+    (center.is_finite() && radius.is_finite()).then_some((center, radius))
+}
+
+fn mip_levels(side: u32) -> u32 {
+    let mut levels = 1;
+    let mut s = side;
+    while s > 1 {
+        s = (s / 2).max(1);
+        levels += 1;
+    }
+    levels
+}
+
+fn make_record(tex: u32, offset: Vec3, handle: RegionHandle) -> DrawRecord {
+    DrawRecord {
+        model: Mat4::from_translation(offset).to_cols_array_2d(),
+        base_color: [1.0; 4],
+        tex: [
+            tex,
+            aurora_render::textures::FLAT_NORMAL,
+            aurora_render::textures::WHITE,
+            aurora_render::textures::WHITE,
+        ],
+        flags: [flags::LEGACY_MAT, 0, 0, 0],
+        identity: [
+            aurora_render::oit_tie(*b"auroraregionimp!", (handle ^ (handle >> 32)) as u32),
+            0,
+            0,
+            0,
+        ],
+        ..Default::default()
+    }
+}
+
+impl RegionImpostors {
+    fn free_gpu(renderer: &mut Renderer, impostor: ImpostorGpu) {
+        renderer.free_mesh(impostor.alloc);
+        renderer.free_texture(impostor.tex);
+        renderer.records.free(impostor.record);
+    }
+
+    fn upload(renderer: &mut Renderer, handle: RegionHandle, mesh: &BakedMesh, offset: Vec3) -> Option<ImpostorGpu> {
+        let side = texture_side(mesh.verts.len());
+        let (vertices, indices) = convert_mesh(mesh, side)?;
+        let (tex_side, rgba) = color_texture(mesh)?;
+        let (center, radius) = mesh_bounds(mesh)?;
+        let mips = build_mips(tex_side, tex_side, rgba, mip_levels(tex_side));
+        let levels = mips
+            .iter()
+            .map(|(w, h, d)| MipLevel {
+                width: *w,
+                height: *h,
+                data: d,
+            })
+            .collect::<Vec<_>>();
+        let tex = renderer.create_texture(&levels)?;
+        let alloc = match renderer.upload_mesh(&vertices, &indices) {
+            Some(alloc) => alloc,
+            None => {
+                renderer.free_texture(tex);
+                return None;
+            }
+        };
+        let record = renderer.records.alloc(make_record(tex, offset, handle));
+        Some(ImpostorGpu {
+            alloc,
+            tex,
+            record,
+            offset: Some(offset),
+            center,
+            radius,
+        })
+    }
+
+    /// Bake the connected regions that are due, load the dropped ones, and
+    /// forget what went away for good. A bake runs on the baker's worker;
+    /// only one region is sent per sync.
+    pub fn sync(&mut self, renderer: &mut Renderer, world: &mut World) {
+        let stale: Vec<RegionHandle> = self
+            .gpu
+            .keys()
+            .filter(|h| !world.regions.contains_key(*h) && !world.dropped_regions.contains_key(*h))
+            .copied()
+            .collect();
+        for handle in stale {
+            if let Some(impostor) = self.gpu.remove(&handle) {
+                Self::free_gpu(renderer, impostor);
+            }
+        }
+        self.last_bake.retain(|handle, _| world.regions.contains_key(handle));
+        self.skipped.retain(|handle, _| world.dropped_regions.contains_key(handle));
+        for (handle, impostor) in &mut self.gpu {
+            let offset = world.region_offset(*handle);
+            if offset != impostor.offset {
+                impostor.offset = offset;
+                if let Some(offset) = offset {
+                    renderer.records.set(impostor.record, make_record(impostor.tex, offset, *handle));
+                }
+            }
+        }
+        let Some(store) = world.cache_dir.clone() else { return };
+        if world.grid_name.is_empty() {
+            return;
+        }
+        let grid_hash = crate::world::region_impostors::grid_hash(&world.grid_name);
+        let now = Instant::now();
+        let due = world
+            .regions
+            .keys()
+            .filter(|h| self.last_bake.get(*h).is_none_or(|at| now.duration_since(*at) >= BAKE_INTERVAL))
+            .filter(|h| world.impostor_bake_ready(**h))
+            .copied()
+            .next();
+        if let Some(handle) = due {
+            let params = BakeParams::default();
+            if let Some(req) = world.impostor_bake_request(handle, params.ground_band) {
+                // Detached: the worker seals the file on its own; the next
+                // sync draws it once the region drops.
+                let _bake = crate::world::region_impostors::spawn_bake_and_save(store.clone(), req, params);
+            }
+            self.last_bake.insert(handle, now);
+        }
+        for (&handle, dropped) in &world.dropped_regions {
+            if self.gpu.contains_key(&handle) {
+                continue;
+            }
+            if self.skipped.get(&handle).is_some_and(|at| now.duration_since(*at) < RETRY_INTERVAL) {
+                continue;
+            }
+            let Some(offset) = world.region_offset(handle) else { continue };
+            let key = crate::world::region_impostors::cache_key(dropped.region_id, handle, grid_hash);
+            let Some(loaded) = crate::world::region_impostors::load(&store, key) else {
+                self.skipped.insert(handle, now);
+                continue;
+            };
+            // A file from another id, handle, grid or size is not this
+            // region: never draw a neighbour in the wrong place.
+            if !loaded.is_for(dropped.region_id, handle, grid_hash, dropped.size) {
+                log::warn!("region impostor: cached region {handle:#x} is not the dropped one");
+                self.skipped.insert(handle, now);
+                continue;
+            }
+            let Some(mesh) = decode_mesh(&loaded.payload) else {
+                self.skipped.insert(handle, now);
+                continue;
+            };
+            match Self::upload(renderer, handle, &mesh, offset) {
+                Some(impostor) => {
+                    let age = loaded.age_at(SystemTime::now()).map(|d| d.as_secs()).unwrap_or(u64::MAX);
+                    log::info!("region impostor: showing {handle:#x} ({} triangles, {age} s old)", loaded.triangles);
+                    self.gpu.insert(handle, impostor);
+                }
+                None => {
+                    log::warn!("region impostor: cannot upload the baked mesh of region {handle:#x}");
+                    self.skipped.insert(handle, now);
+                }
+            }
+        }
+    }
+
+    /// The impostors in view, after the terrain: lit, opaque, and nothing
+    /// else (no shadow, reflection, probe or pick list takes them).
+    pub fn append_visible(&self, view: &CullView, eye: Vec3, dd: f32, out: &mut Vec<DrawCmd>) {
+        for impostor in self.gpu.values() {
+            let Some(offset) = impostor.offset else { continue };
+            let center = impostor.center + offset;
+            if (center - eye).length() - impostor.radius > dd * 1.5 {
+                continue;
+            }
+            if !view.sphere_visible(center, impostor.radius) {
+                continue;
+            }
+            out.push(
+                DrawCmd {
+                    index_count: impostor.alloc.index_count,
+                    first_index: impostor.alloc.index_offset,
+                    base_vertex: impostor.alloc.vertex_offset as i32,
+                    record: impostor.record,
+                    bounds: [0.0; 4],
+                }
+                .with_bounds(center, impostor.radius),
+            );
+        }
+    }
+
+    pub fn clear(&mut self, renderer: &mut Renderer) {
+        for (_, impostor) in self.gpu.drain() {
+            Self::free_gpu(renderer, impostor);
+        }
+        self.last_bake.clear();
+        self.skipped.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::region_impostors::{BakeBox, BakedMesh, BakedVert, encode_mesh};
+
+    fn sample_mesh() -> BakedMesh {
+        BakedMesh {
+            verts: vec![
+                BakedVert {
+                    pos: [0.0, 0.0, 21.0],
+                    normal: [0.0, 0.0, 1.0],
+                    color: [255, 0, 0, 255],
+                },
+                BakedVert {
+                    pos: [4.0, 0.0, 21.0],
+                    normal: [0.0, 0.0, 1.0],
+                    color: [0, 255, 0, 255],
+                },
+                BakedVert {
+                    pos: [0.0, 4.0, 22.0],
+                    normal: [0.0, 0.0, 1.0],
+                    color: [0, 0, 255, 255],
+                },
+            ],
+            indices: vec![0, 1, 2],
+        }
+    }
+
+    #[test]
+    fn conversion_keeps_every_vertex_and_its_texel() {
+        let mesh = sample_mesh();
+        let (vertices, indices) = convert_mesh(&mesh, 2).expect("a small mesh converts");
+        assert_eq!(vertices.len(), 3);
+        assert_eq!(indices, vec![0, 1, 2]);
+        assert_eq!(vertices[0].pos, [0.0, 0.0, 21.0]);
+        // vertex 1 is the second texel of the first row (V pre-flipped for
+        // the legacy diffuse path)
+        assert_eq!(vertices[1].uv, [0.75, 0.75]);
+        let (side, rgba) = color_texture(&mesh).expect("colours become a texture");
+        assert_eq!(side, 2);
+        assert_eq!(rgba.len(), 2 * 2 * 4);
+        assert_eq!(&rgba[4..8], &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn nothing_to_draw_or_too_big_converts_to_nothing() {
+        assert!(convert_mesh(&BakedMesh::default(), 1).is_none());
+        assert_eq!(color_texture(&BakedMesh::default()), None);
+        assert_eq!(mesh_bounds(&BakedMesh::default()), None);
+        let mut huge = sample_mesh();
+        huge.verts = vec![huge.verts[0]; u16::MAX as usize + 1];
+        huge.indices = vec![0, 1, 2];
+        assert!(convert_mesh(&huge, 256).is_none(), "past the 16-bit indices");
+        let (side, _) = color_texture(&huge).expect("65536 texels fit exactly");
+        assert_eq!(side, 256);
+        let mut vast = sample_mesh();
+        vast.verts = vec![vast.verts[0]; (MAX_TEXTURE_SIDE * MAX_TEXTURE_SIDE + 1) as usize];
+        vast.indices = vec![0, 1, 2];
+        assert_eq!(color_texture(&vast), None, "past the texture cap");
+    }
+
+    #[test]
+    fn the_payload_decodes_into_a_drawable_mesh() {
+        let req = crate::world::region_impostors::BakeRequest {
+            region_id: uuid::Uuid::new_v4(),
+            handle: 0x0100_0000_0002_0000,
+            grid_hash: crate::world::region_impostors::grid_hash("demo"),
+            size: (16, 16),
+            heights: vec![21.0; 256],
+            comp_start: [10.0; 4],
+            comp_range: [60.0; 4],
+            origin: (256000.0, 256000.0),
+            water_height: 20.0,
+            boxes: vec![BakeBox {
+                position: [8.0, 8.0, 22.0],
+                rotation: glam::Quat::IDENTITY.to_array(),
+                scale: [2.0, 2.0, 2.0],
+                color: [1.0, 0.0, 0.0, 1.0],
+            }],
+        };
+        let region = crate::world::region_impostors::bake(&req, BakeParams::default()).expect("a bake");
+        let mesh = decode_mesh(&region.payload).expect("the payload decodes");
+        let (vertices, indices) = convert_mesh(&mesh, texture_side(mesh.verts.len())).expect("it converts");
+        assert_eq!(vertices.len(), mesh.verts.len());
+        assert_eq!(indices.len(), mesh.indices.len());
+        let (center, radius) = mesh_bounds(&mesh).expect("it has bounds");
+        assert!(center.is_finite() && radius > 0.0);
+        for v in &mesh.verts {
+            assert!((Vec3::from_array(v.pos) - center).length() <= radius + 1e-3);
+        }
+        assert_eq!(encode_mesh(&mesh), region.payload, "still the baker's payload");
+    }
+
+    #[test]
+    fn mip_levels_reach_one_texel() {
+        assert_eq!(mip_levels(1), 1);
+        assert_eq!(mip_levels(2), 2);
+        assert_eq!(mip_levels(128), 8);
+    }
+}

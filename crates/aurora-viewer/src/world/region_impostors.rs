@@ -245,7 +245,7 @@ pub struct BakeBox {
 
 /// Everything a bake needs, owned: heights row by row, the composition of
 /// the RegionHandshake, and the object snapshots of `snapshot_object`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BakeRequest {
     pub region_id: Uuid,
     pub handle: RegionHandle,
@@ -1112,5 +1112,76 @@ mod baker_tests {
             .expect("the worker")
             .expect_err("an unusable request");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+}
+
+#[cfg(test)]
+mod flow_tests {
+    use super::*;
+    use crate::scene::avatar::AvatarLibrary;
+    use aurora_net::NetEvent;
+    use std::sync::Arc;
+
+    fn demo_world() -> (super::super::World, RegionHandle, aurora_net::RegionInfo) {
+        let mut world = super::super::World::new(Arc::new(AvatarLibrary::load()));
+        let info = crate::demo::events()
+            .into_iter()
+            .find_map(|e| match e {
+                NetEvent::RegionHandshake(info) => Some((*info).clone()),
+                _ => None,
+            })
+            .expect("a demo handshake");
+        let handle = info.handle;
+        world.main_region = Some(handle);
+        world.grid_name = "demo".to_owned();
+        for event in crate::demo::events() {
+            world.apply(event);
+        }
+        (world, handle, info)
+    }
+
+    #[test]
+    fn a_removed_region_is_remembered_until_its_handshake() {
+        let (mut world, handle, info) = demo_world();
+        assert!(world.dropped_regions.is_empty());
+        world.apply(NetEvent::RegionRemoved { handle });
+        let dropped = world.dropped_regions.get(&handle).expect("the drop is remembered");
+        assert_eq!(dropped.region_id, info.region_id);
+        assert!(!world.regions.contains_key(&handle));
+        world.apply(NetEvent::RegionHandshake(Arc::new(info)));
+        assert!(world.dropped_regions.is_empty(), "the live region replaces it");
+    }
+
+    #[test]
+    fn bake_requests_need_a_grid_and_ground() {
+        let (mut world, handle, _) = demo_world();
+        assert!(world.impostor_bake_request(handle, 100.0).is_some(), "demo ground bakes");
+        world.grid_name.clear();
+        assert_eq!(world.impostor_bake_request(handle, 100.0), None, "no cache identity");
+        let fresh = super::super::World::new(Arc::new(AvatarLibrary::load()));
+        assert_eq!(fresh.impostor_bake_request(handle, 100.0), None, "no region");
+    }
+
+    #[test]
+    fn a_baked_region_loads_back_by_its_drop_key() {
+        let (mut world, handle, info) = demo_world();
+        // The demo's heightmap arrives without patches: give it ground.
+        if let Some(region) = world.regions.get_mut(&handle) {
+            region.heightmap.heights.fill(21.0);
+        }
+        let req = world.impostor_bake_request(handle, 100.0).expect("demo ground bakes");
+        let region = bake(&req, BakeParams::default()).expect("a bake");
+        assert!(region.triangles > 0);
+        let dir = std::env::temp_dir().join(format!("aurora-region-flow-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("a temporary store");
+        save(&dir, &region).expect("save the snapshot");
+        world.apply(NetEvent::RegionRemoved { handle });
+        let dropped = world.dropped_regions.get(&handle).expect("the drop is remembered");
+        assert_eq!((dropped.region_id, handle), (info.region_id, handle));
+        let key = cache_key(dropped.region_id, handle, grid_hash(&world.grid_name));
+        let back = load(&dir, key).expect("the file is there");
+        assert!(back.is_for(back.region_id, handle, back.grid_hash, back.size));
+        decode_mesh(&back.payload).expect("the mesh decodes");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

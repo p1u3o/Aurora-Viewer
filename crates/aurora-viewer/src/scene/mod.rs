@@ -97,6 +97,7 @@ pub mod portals;
 pub mod probes;
 mod rain_ground;
 pub mod rain_sound;
+pub mod region_impostor;
 pub mod render_types;
 pub mod rez;
 mod sculpt_watch;
@@ -990,6 +991,9 @@ pub struct Scene {
     water_effects: water_effects::Effects,
     /// Ban lines of the parcel we may not enter.
     pub banlines: banlines::BanLines,
+    /// Baked impostors of the neighbouring regions whose simulator went
+    /// away (`world::region_impostors`).
+    pub region_impostor: region_impostor::RegionImpostors,
     /// The easter egg's cat and its circle (`crate::oiia`).
     pub spinning_cat: spinning_cat::SpinningCat,
     pub portals: portals::Portals,
@@ -1937,6 +1941,7 @@ impl Scene {
             water: water::WaterGpu::default(),
             water_effects: Default::default(),
             banlines: banlines::BanLines::default(),
+            region_impostor: region_impostor::RegionImpostors::default(),
             spinning_cat: Default::default(),
             portals: portals::Portals::default(),
             particles: particles::ParticleManager::default(),
@@ -2739,6 +2744,7 @@ impl Scene {
         self.water.clear(renderer);
         self.studio_stage.clear(renderer);
         self.banlines.clear(renderer);
+        self.region_impostor.clear(renderer);
         self.spinning_cat.clear(renderer);
         self.portals.clear(renderer);
         self.creation_preview.clear(renderer);
@@ -3430,6 +3436,7 @@ impl Scene {
 
         step(&mut slow, "origin");
         self.sync_terrain(renderer, world, view.eye);
+        self.region_impostor.sync(renderer, world);
         self.water.sync(renderer, world, view.eye, self.planet_radius);
         step(&mut slow, "terrain");
 
@@ -6074,6 +6081,14 @@ impl Scene {
         .unwrap_or_else(new_local);
         self.visit_tmp = visit;
         self.lists.opaque = result.opaque;
+        // Baked impostors of the dropped neighbouring regions: lit and
+        // opaque like any matte face, but in no other list (no shadow, no
+        // reflection, no probe, and nothing to pick).
+        // (none while the terrain hiding hides the impostors with it)
+        if !self.hidden_types.terrain {
+            let dd = self.draw_distance;
+            self.region_impostor.append_visible(view, view.eye, dd, &mut self.lists.opaque);
+        }
         self.lists.water_exclusion = result.water_exclusion;
         self.lists.opaque_two_sided = result.opaque2;
         self.lists.mask = result.mask;
