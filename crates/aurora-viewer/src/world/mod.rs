@@ -216,6 +216,10 @@ pub mod radar;
 pub mod received_items;
 pub mod recent;
 pub mod region_alerts;
+// The cache format is pure logic; the baker and scene path that use it come
+// in the next changes, so it is only compiled into the tests for now.
+#[cfg(test)]
+pub mod region_impostors;
 pub mod region_messages;
 pub mod region_restart;
 pub mod region_titles;
