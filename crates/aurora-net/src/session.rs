@@ -2072,6 +2072,17 @@ impl Session<'_> {
                 self.send_main(&m, true);
             }
             NetCommand::RefuseNeighbourRegions(on) => self.refuse_neighbours = on,
+            NetCommand::CloseNeighbourCircuits(handles) => {
+                let main = self.main;
+                let addrs: Vec<SocketAddr> = handles
+                    .into_iter()
+                    .filter_map(|handle| self.sims.iter().find(|(_, sim)| sim.handle == handle).map(|(addr, _)| *addr))
+                    .filter(|addr| Some(*addr) != main)
+                    .collect();
+                for addr in addrs {
+                    self.remove_sim(addr);
+                }
+            }
             NetCommand::SetFov(angle) => {
                 if angle.is_finite() && angle > 0.0 && angle != self.fov {
                     self.fov = angle;
@@ -7665,6 +7676,32 @@ mod event_queue_tests {
             inventory_merchant_pending: false,
             next_inventory_callback: 0,
         }
+    }
+
+    #[tokio::test]
+    async fn closing_neighbour_circuits_keeps_the_main_region() {
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("viewer socket"));
+        let main = "127.0.0.1:13001".parse().unwrap();
+        let other = "127.0.0.1:13002".parse().unwrap();
+        let (events, received) = crossbeam_channel::unbounded();
+        let sh = shared(crate::EventSender(events));
+        let mut session = two_regions(&sh, sock, main, other);
+        // main on handle 10, its neighbour on 20 (`two_regions`)
+        session.on_command(NetCommand::CloseNeighbourCircuits(vec![10, 20, 999]));
+        assert!(session.sims.contains_key(&main), "the agent's region stays");
+        assert!(!session.sims.contains_key(&other), "the neighbour closes");
+        assert!(
+            received
+                .try_iter()
+                .any(|(_, e)| matches!(e, NetEvent::RegionRemoved { handle: 20 })),
+            "its removal is announced"
+        );
+        assert!(
+            !received
+                .try_iter()
+                .any(|(_, e)| matches!(e, NetEvent::RegionRemoved { handle: 10 })),
+            "never the main region"
+        );
     }
 
     #[tokio::test]

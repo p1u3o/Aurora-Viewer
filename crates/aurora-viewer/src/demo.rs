@@ -3632,6 +3632,13 @@ pub fn demo_reply(cmd: &aurora_net::NetCommand) -> Vec<NetEvent> {
         return events;
     }
     match cmd {
+        // The region sweep's disconnect, answered like the grid's closed
+        // circuits: each region goes away with a removal, and its baked
+        // impostor shows where it was.
+        aurora_net::NetCommand::CloseNeighbourCircuits(handles) => {
+            log::info!("demo server: CloseNeighbourCircuits {handles:X?}");
+            handles.iter().map(|handle| NetEvent::RegionRemoved { handle: *handle }).collect()
+        }
         // a lure accepted offline: the teleport starts, then has nowhere to go
         aurora_net::NetCommand::AcceptLure { .. } => vec![
             NetEvent::TeleportStarted { flags: 0 },
@@ -8673,14 +8680,37 @@ pub fn region_impostor_step(world: &mut crate::world::World, frame: u64) {
     if !region_impostor_enabled() {
         return;
     }
-    let neighbour = HANDLE + (256_u64 << 32);
     if frame == 60 || frame == 800 {
-        join_neighbour(world, neighbour);
+        join_east_neighbour(world);
     }
     if frame == 400 {
-        world.apply(NetEvent::RegionRemoved { handle: neighbour });
+        world.apply(NetEvent::RegionRemoved {
+            handle: HANDLE + (256_u64 << 32),
+        });
         log::info!("region impostor demo: neighbour dropped at frame {frame}");
     }
+}
+
+/// AURORA_DEMO_REGION_SWEEP: the app starts a sweep at frame 60 and the
+/// east neighbour joins at frame 120. It bakes, the sweep sees its fresh
+/// file go quiet and disconnects what it opened (answered below like the
+/// grid's closed circuits), and the impostor shows where it was. Capture
+/// past frame 400 for the impostor.
+pub fn region_sweep_step(world: &mut crate::world::World, frame: u64) {
+    if std::env::var_os("AURORA_DEMO_REGION_SWEEP").is_none() {
+        return;
+    }
+    if frame == 120 {
+        join_east_neighbour(world);
+    }
+}
+
+/// The east neighbour in view for the sweep, like the impostor scenario's.
+pub fn region_sweep_view(frame: u64) -> Option<(Vec3, Vec3)> {
+    if std::env::var_os("AURORA_DEMO_REGION_SWEEP").is_none() || frame != 61 {
+        return None;
+    }
+    Some((Vec3::new(190.0, 124.0, 50.0), Vec3::new(323.0, 125.0, 24.0)))
 }
 
 /// The neighbour east of the plaza: the demo's ground continued eastward
@@ -8688,6 +8718,10 @@ pub fn region_impostor_step(world: &mut crate::world::World, frame: u64) {
 /// them. The ground continues the plaza's height function past the border:
 /// copying the heightmap would stack the plaza's west edge against its east
 /// one and open a cliff where they meet.
+fn join_east_neighbour(world: &mut crate::world::World) {
+    join_neighbour(world, HANDLE + (256_u64 << 32));
+}
+
 fn join_neighbour(world: &mut crate::world::World, neighbour: u64) {
     let Some(region) = world.regions.get(&HANDLE) else { return };
     let Some(info) = &region.info else { return };

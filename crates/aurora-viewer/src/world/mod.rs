@@ -218,8 +218,11 @@ pub mod recent;
 pub mod region_alerts;
 // The cache format, its baker and the scene path that draws them.
 pub mod region_impostors;
+// The explicit sweep over the neighbouring regions (connect, bake,
+// disconnect the circuits it opened).
 pub mod region_messages;
 pub mod region_restart;
+pub mod region_sweep;
 pub mod region_titles;
 pub mod region_tracker;
 pub mod rlva;

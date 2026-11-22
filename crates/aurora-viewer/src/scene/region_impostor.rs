@@ -248,6 +248,9 @@ impl RegionImpostors {
             let Some(offset) = world.region_offset(handle) else { continue };
             let key = crate::world::region_impostors::cache_key(dropped.region_id, handle, grid_hash);
             let Some(loaded) = crate::world::region_impostors::load(&store, key) else {
+                // Rate-limited by the retry below: a drop with no file yet
+                // means the bake has not landed (or was swept away).
+                log::warn!("region impostor: no baked file for dropped region {handle:#x}");
                 self.skipped.insert(handle, now);
                 continue;
             };
@@ -259,6 +262,7 @@ impl RegionImpostors {
                 continue;
             }
             let Some(mesh) = decode_mesh(&loaded.payload) else {
+                log::warn!("region impostor: baked file of region {handle:#x} does not decode");
                 self.skipped.insert(handle, now);
                 continue;
             };

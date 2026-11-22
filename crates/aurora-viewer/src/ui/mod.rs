@@ -155,6 +155,7 @@ pub mod quick_prefs;
 pub mod region;
 pub mod region_message_prompt;
 pub mod region_restart;
+pub mod region_sweep;
 pub mod region_tracker;
 pub mod remote_object;
 pub mod report_abuse;
@@ -228,6 +229,8 @@ pub struct Panels {
     /// World map (Ctrl+M).
     pub world_map: bool,
     pub region_tracker: bool,
+    /// The region sweep window (World › Cache neighbouring regions).
+    pub region_sweep: bool,
     pub beacons: bool,
     pub owned_land: bool,
     pub settings: bool,
@@ -350,6 +353,7 @@ impl Panels {
             minimap: settings.show_minimap,
             world_map: false,
             region_tracker: false,
+            region_sweep: false,
             beacons: false,
             owned_land: false,
             settings: false,

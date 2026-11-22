@@ -1444,6 +1444,15 @@ fn main_menus(ui: &mut egui::Ui, p: &Palette, panels: &mut Panels, st: &StatusIn
         if menu::command(ui, p, "world-set-home-here").item_if("home-check", aurora_i18n::tr!("world-set-home-here"), st.can_set_home) {
             *action = BarAction::SetHome;
         }
+        // Aurora addition: bake the neighbouring regions into impostors
+        flip_window(
+            ui,
+            p,
+            "download-filled",
+            aurora_i18n::tr!("region-sweep-menu"),
+            super::region_sweep::WINDOW,
+            &mut panels.region_sweep,
+        );
         // menu_viewer.xml: Search (Ctrl+F)
         let search = crate::keybinds::chord_label("KeyF", true, false, false);
         if menu::command(ui, p, "search-title").item_keys("search-filled", aurora_i18n::tr!("search-title"), &search) {

@@ -1570,6 +1570,10 @@ pub struct App {
     auto_away: bool,
     /// What the network was last told about the neighbouring regions.
     neighbours_refused: bool,
+    /// The explicit sweep over the neighbouring regions (World › Cache…):
+    /// connect, bake, then disconnect what it opened.
+    region_sweep: crate::world::region_sweep::RegionSweep,
+    sweep_ui: crate::ui::region_sweep::RegionSweepUi,
     /// The cache and transcript folders being chosen (app/folders.rs).
     folders: folders::Folders,
     chat_import: chat_import::ChatImport,
@@ -2859,6 +2863,8 @@ impl App {
             last_input: Instant::now(),
             auto_away: false,
             neighbours_refused: false,
+            region_sweep: Default::default(),
+            sweep_ui: Default::default(),
             folders: Default::default(),
             settings_backup: Default::default(),
             stream_list: Default::default(),
@@ -3890,6 +3896,131 @@ impl App {
 
     /// The conversation transcripts follow the preferences, and know before
     /// the login which grid it is made on (the demo is a grid of its own).
+    /// Start a sweep: unrefuse the neighbours (the per-frame sync sends
+    /// it), raise `Far` to the radius (the controls carry it), and bake
+    /// every region once it is in.
+    fn start_region_sweep(&mut self, radius_m: f32) {
+        // The agent's own region is never tracked nor disconnected.
+        let connected: HashSet<aurora_net::RegionHandle> = self
+            .world
+            .regions
+            .keys()
+            .copied()
+            .filter(|h| Some(*h) != self.world.main_region)
+            .collect();
+        self.region_sweep
+            .start(crate::world::region_sweep::SweepParams { radius_m }, &connected, Instant::now());
+        self.panels.region_sweep = true;
+        log::info!("region sweep: connecting neighbours within {radius_m} m");
+    }
+
+    /// Whether this region is worth the sweep's wait: a neighbour within
+    /// its radius, by region origins.
+    fn sweep_tracks(&self, handle: aurora_net::RegionHandle, radius_m: f32) -> bool {
+        if Some(handle) == self.world.main_region {
+            return false;
+        }
+        let (Some(main), (x, y)) = (self.world.main_region, aurora_net::handle_to_origin(handle)) else {
+            return false;
+        };
+        let (mx, my) = aurora_net::handle_to_origin(main);
+        let (dx, dy) = (x as f64 - mx as f64, y as f64 - my as f64);
+        dx * dx + dy * dy <= (radius_m as f64) * (radius_m as f64)
+    }
+
+    /// This region has a file baked recently enough to count: the sweep
+    /// never re-bakes what the scene already keeps fresh.
+    fn sweep_file_fresh(&self, handle: aurora_net::RegionHandle) -> bool {
+        use crate::world::region_impostors::{cache_key, grid_hash, load};
+        let Some(region) = self.world.regions.get(&handle) else {
+            return false;
+        };
+        let Some(info) = region.info.as_ref() else { return false };
+        if self.world.grid_name.is_empty() {
+            return false;
+        }
+        let Some(store) = self.world.cache_dir.clone() else { return false };
+        let key = cache_key(info.region_id, handle, grid_hash(&self.world.grid_name));
+        let Some(baked) = load(&store, key) else { return false };
+        baked.is_for(info.region_id, handle, baked.grid_hash, baked.size)
+            && baked
+                .age_at(std::time::SystemTime::now())
+                .is_some_and(|age| age <= crate::world::region_sweep::FRESH_AGE)
+    }
+
+    /// One frame of an active sweep: track the newcomers in radius, count
+    /// the fresh files, and tear down on completion, timeout or cancel.
+    /// Freshness is checked every two seconds, not every frame: each check
+    /// reads the disk.
+    fn tick_region_sweep(&mut self) {
+        use crate::world::region_sweep::SweepStatus;
+        if !self.region_sweep.is_active() {
+            return;
+        }
+        let now = Instant::now();
+        let radius_m = self.region_sweep.radius_m().unwrap_or(512.0);
+        let in_radius: Vec<aurora_net::RegionHandle> = self
+            .world
+            .regions
+            .keys()
+            .copied()
+            .filter(|h| self.sweep_tracks(*h, radius_m))
+            .collect();
+        for handle in in_radius {
+            self.region_sweep.note_connected(handle, now);
+        }
+        if self.frame_count.is_multiple_of(120) {
+            let tracked: Vec<aurora_net::RegionHandle> = self.world.regions.keys().copied().collect();
+            for handle in tracked {
+                if self.sweep_file_fresh(handle) {
+                    self.region_sweep.note_baked(handle);
+                }
+            }
+        }
+        let Some(status) = self.region_sweep.status(now) else { return };
+        if !status.finished() {
+            return;
+        }
+        match status {
+            SweepStatus::Done { baked } => {
+                self.world.system_notice(
+                    aurora_i18n::tr!("region-sweep-done", baked = baked),
+                    crate::world::notice_topics::Topic::Info,
+                );
+                self.end_region_sweep();
+            }
+            SweepStatus::TimedOut { baked, tracked } => {
+                self.world.system_notice(
+                    aurora_i18n::tr!("region-sweep-timed-out", baked = baked, tracked = tracked),
+                    crate::world::notice_topics::Topic::Info,
+                );
+                self.end_region_sweep();
+            }
+            SweepStatus::Cancelled { baked, tracked } => {
+                self.world.system_notice(
+                    aurora_i18n::tr!("region-sweep-cancelled", baked = baked, tracked = tracked),
+                    crate::world::notice_topics::Topic::Info,
+                );
+                self.end_region_sweep();
+            }
+            SweepStatus::Running { .. } => {}
+        }
+    }
+
+    /// Stop the sweep and disconnect what it opened: preexisting regions
+    /// stay connected. The per-frame sync re-arms the neighbour refusal.
+    fn end_region_sweep(&mut self) {
+        let opened = self.region_sweep.opened_handles();
+        if !opened.is_empty() {
+            log::info!("region sweep: disconnecting {} regions it opened: {opened:X?}", opened.len());
+            // Through the app's send: the demo answers it like the grid's
+            // closed circuits, on the grid the session closes them.
+            self.send(aurora_net::NetCommand::CloseNeighbourCircuits(opened));
+        }
+        self.region_sweep.stop();
+        self.panels.region_sweep = false;
+    }
+
     fn sync_chat_log(&mut self) {
         let s = &self.settings;
         if self.world.agent_id.is_nil() {
@@ -12102,6 +12233,10 @@ impl App {
         if self.demo {
             crate::demo::terrain_crossing_step(&mut self.world, self.frame_count);
             crate::demo::region_impostor_step(&mut self.world, self.frame_count);
+            crate::demo::region_sweep_step(&mut self.world, self.frame_count);
+            if std::env::var_os("AURORA_DEMO_REGION_SWEEP").is_some() && self.frame_count == 60 {
+                self.start_region_sweep(1024.0);
+            }
         }
         // a border crossing changed what positions are relative to: the
         // camera moves with the agent, in the same frame
@@ -12155,6 +12290,9 @@ impl App {
                 self.camera.set_view(eye, at, &mut self.world.agent, &self.settings.camera);
             }
             if let Some((eye, at)) = crate::demo::region_impostor_view(self.frame_count) {
+                self.camera.set_view(eye, at, &mut self.world.agent, &self.settings.camera);
+            }
+            if let Some((eye, at)) = crate::demo::region_sweep_view(self.frame_count) {
                 self.camera.set_view(eye, at, &mut self.world.agent, &self.settings.camera);
             }
             let view = (self.camera.position, self.camera.forward());
@@ -12289,8 +12427,11 @@ impl App {
             } else {
                 self.settings.collisions
             };
+            self.tick_region_sweep();
             // FSDisableNeighbourRegionConnections, lifted while crossing
-            let refuse = self.settings.no_neighbour_regions && self.world.agent_inside_main_region();
+            // and while a sweep connects the neighbours it bakes (the
+            // teardown re-arms it on the next frame).
+            let refuse = !self.region_sweep.is_active() && self.settings.no_neighbour_regions && self.world.agent_inside_main_region();
             if self.neighbours_refused != refuse {
                 self.neighbours_refused = refuse;
                 self.net.send(NetCommand::RefuseNeighbourRegions(refuse));
@@ -23402,6 +23543,15 @@ impl App {
                 );
                 if self.settings.region_tracker_sort != tracker_sort {
                     self.settings.save();
+                }
+                if self.panels.region_sweep {
+                    let mut open = true;
+                    match self.sweep_ui.show(&ctx, &p, &self.region_sweep, &mut open, Instant::now()) {
+                        Some(crate::ui::region_sweep::SweepUiAction::Start(radius_m)) => self.start_region_sweep(radius_m),
+                        Some(crate::ui::region_sweep::SweepUiAction::Cancel) => self.region_sweep.cancel(),
+                        None => {}
+                    }
+                    self.panels.region_sweep = open;
                 }
                 for wa in wm {
                     match wa {

@@ -200,9 +200,16 @@ impl App {
     }
 
     pub(super) fn studio_agent_controls(&self) -> aurora_net::AgentControls {
+        // A sweep asks as far as its radius, so the simulators connect that
+        // far out; the saved draw distance never changes. Never below it:
+        // shrinking `Far` would drop the regions already there.
+        let far = self
+            .region_sweep
+            .far_override()
+            .map_or(self.settings.draw_distance, |radius_m| radius_m.max(self.settings.draw_distance));
         self.studio_photo_session.as_ref().map_or_else(
-            || self.world.agent.controls(&self.input, &self.camera, self.settings.draw_distance),
-            |session| session.controls(&self.world.agent, &self.input, self.settings.draw_distance),
+            || self.world.agent.controls(&self.input, &self.camera, far),
+            |session| session.controls(&self.world.agent, &self.input, far),
         )
     }
 
