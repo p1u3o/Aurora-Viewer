@@ -316,7 +316,9 @@ impl Default for BakeParams {
             ground_band: 100.0,
             max_objects: 512,
             mesh_tris_per_object: 150,
-            max_textured_faces: 64,
+            // A textured city wears hundreds of faces: white base colours
+            // read blank past this, and the overflow demotes gracefully.
+            max_textured_faces: 256,
             atlas_side: 1024,
         }
     }
@@ -341,7 +343,7 @@ pub fn lod_params(distance_m: f32) -> BakeParams {
             ground_band: BakeParams::default().ground_band,
             max_objects: 128,
             mesh_tris_per_object: 40,
-            max_textured_faces: 32,
+            max_textured_faces: 128,
             atlas_side: 1024,
         }
     }
@@ -846,7 +848,8 @@ pub fn snapshot_object(
 const MAX_MESH_FILE_BYTES: u64 = 1024 * 1024;
 /// Most unique textures decoded per bake request: the cell budget picks
 /// which faces keep pixels, this one bounds the main thread's decodes.
-pub const MAX_IMAGES_PER_BAKE: usize = 256;
+/// Raised for textured cities; watch the bake hitch with `AURORA_PROFILE=1`.
+pub const MAX_IMAGES_PER_BAKE: usize = 512;
 /// Most mesh snapshots per bake request, biggest objects first: bounds the
 /// snapshot thread's reads, and the triangle budget keeps about this many
 /// anyway. The rest fall back to their boxes.
@@ -2862,6 +2865,8 @@ mod baker_tests {
         assert_eq!(far.max_tris, 10_000);
         assert_eq!(far.max_objects, 128);
         assert_eq!(far.ground_band, BakeParams::default().ground_band);
+        assert_eq!(BakeParams::default().max_textured_faces, 256, "cities wear hundreds of faces");
+        assert_eq!(far.max_textured_faces, 128);
         // the same ground bakes smaller far away
         let req = test_request(64, 21.0, vec![test_box(4.0, [1.0, 0.0, 0.0, 1.0])]);
         let near = bake(&req, BakeParams::default()).expect("a bake").0.triangles;
