@@ -1577,6 +1577,10 @@ pub struct App {
     /// visit, settle, bake, move on. Never runs with the sweep.
     region_tour: crate::world::region_tour::RegionTour,
     sweep_ui: crate::ui::region_sweep::RegionSweepUi,
+    /// The cached regions window's rows, refreshed on open and delete.
+    cached_regions: Vec<crate::ui::cached_regions::CachedRegionRow>,
+    /// Whether those rows are loaded: set on open, cleared on close.
+    cached_regions_ready: bool,
     /// A hand-started bake of the current region, polled to report it.
     pending_region_bake: Option<
         std::thread::JoinHandle<std::io::Result<(crate::world::region_impostors::BakedRegion, crate::world::region_impostors::BakeStats)>>,
@@ -2887,6 +2891,8 @@ impl App {
             neighbours_refused: false,
             region_sweep: Default::default(),
             region_tour: Default::default(),
+            cached_regions: Default::default(),
+            cached_regions_ready: false,
             sweep_ui: Default::default(),
             pending_region_bake: None,
             pending_sweep_bake: None,
@@ -4397,6 +4403,35 @@ impl App {
     fn end_region_tour(&mut self) {
         self.region_tour.stop();
         self.panels.region_sweep = false;
+    }
+
+    /// Reload the Cached Regions window from the store: this grid's baked
+    /// impostors only, newest first, named from the world map when it knows
+    /// them and by grid coordinates otherwise.
+    fn refresh_cached_regions(&mut self) {
+        use crate::world::region_impostors::{grid_hash, list};
+        self.cached_regions.clear();
+        let grid = grid_hash(&self.world.grid_name);
+        let Some(store) = self.world.cache_dir.clone() else { return };
+        for entry in list(&store) {
+            if entry.grid_hash != grid {
+                continue;
+            }
+            self.cached_regions.push(crate::ui::cached_regions::CachedRegionRow {
+                name: self.cached_region_name(entry.handle),
+                entry,
+            });
+        }
+    }
+
+    fn cached_region_name(&self, handle: aurora_net::RegionHandle) -> String {
+        let (x, y) = aurora_net::handle_to_origin(handle);
+        if let Some((_, sim)) = self.world.map.sim_at(x / 256, y / 256)
+            && !sim.name.is_empty()
+        {
+            return sim.name.clone();
+        }
+        format!("({}, {})", x / 256, y / 256)
     }
 
     fn sync_chat_log(&mut self) {
@@ -23958,6 +23993,35 @@ impl App {
                         None => {}
                     }
                     self.panels.region_sweep = open;
+                }
+                if self.panels.cached_regions {
+                    let mut open = true;
+                    if !self.cached_regions_ready {
+                        self.refresh_cached_regions();
+                        self.cached_regions_ready = true;
+                    }
+                    match crate::ui::cached_regions::show(&ctx, &p, &self.cached_regions, &mut open, std::time::SystemTime::now()) {
+                        Some(crate::ui::cached_regions::CachedRegionsAction::Delete(file)) => {
+                            match crate::world::region_impostors::remove(&file) {
+                                Ok(()) => {
+                                    log::info!("cached regions: deleted {}", file.display());
+                                    self.world.system_notice(
+                                        aurora_i18n::tr!("cached-regions-deleted"),
+                                        crate::world::notice_topics::Topic::Info,
+                                    );
+                                }
+                                Err(e) => {
+                                    log::warn!("cached regions: delete of {} failed: {e}", file.display());
+                                }
+                            }
+                            self.refresh_cached_regions();
+                        }
+                        None => {}
+                    }
+                    self.panels.cached_regions = open;
+                    if !open {
+                        self.cached_regions_ready = false;
+                    }
                 }
                 for wa in wm {
                     match wa {

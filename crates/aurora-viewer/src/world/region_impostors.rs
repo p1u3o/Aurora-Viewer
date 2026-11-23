@@ -178,6 +178,79 @@ pub fn path(store: &Path, key: Uuid) -> PathBuf {
     crate::cache::path(store, FOLDER, &key, EXT)
 }
 
+/// One cached impostor for the manager window: the envelope header plus the
+/// sealed file's size. The payload is never copied: the files hold
+/// multi-megabyte atlases the list never draws.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedEntry {
+    pub region_id: Uuid,
+    pub handle: RegionHandle,
+    pub grid_hash: u64,
+    pub size: (u32, u32),
+    pub captured_ms: u64,
+    pub triangles: u32,
+    /// The sealed file's bytes on disk.
+    pub bytes: u64,
+    /// Where it lives, for the delete button.
+    pub file: PathBuf,
+}
+
+/// The header of a decoded envelope, without its payload.
+fn header_of(bytes: &[u8]) -> Option<(Uuid, RegionHandle, u64, (u32, u32), u64, u32)> {
+    if bytes.len() < HEADER || bytes.get(..4) != Some(MAGIC.as_slice()) || take_u32(bytes, 4)? != VERSION {
+        return None;
+    }
+    Some((
+        Uuid::from_slice(bytes.get(8..24)?).ok()?,
+        take_u64(bytes, 24)?,
+        take_u64(bytes, 32)?,
+        (take_u32(bytes, 40)?, take_u32(bytes, 44)?),
+        take_u64(bytes, 48)?,
+        take_u32(bytes, 56)?,
+    ))
+}
+
+/// Every cached impostor in the store, newest first. Damaged files and
+/// other folders' files are skipped: the next bake overwrites the damaged
+/// ones.
+pub fn list(store: &Path) -> Vec<CachedEntry> {
+    let mut entries = Vec::new();
+    let Ok(dir) = std::fs::read_dir(store.join(FOLDER)) else {
+        return entries;
+    };
+    for entry in dir.flatten() {
+        let file = entry.path();
+        if file.extension().and_then(|extension| extension.to_str()) != Some(EXT) {
+            continue;
+        }
+        let bytes = match std::fs::metadata(&file) {
+            Ok(meta) if meta.is_file() => meta.len(),
+            _ => continue,
+        };
+        let Ok(opened) = crate::cache::read(&file) else { continue };
+        let Some((region_id, handle, grid_hash, size, captured_ms, triangles)) = header_of(&opened) else {
+            continue
+        };
+        entries.push(CachedEntry {
+            region_id,
+            handle,
+            grid_hash,
+            size,
+            captured_ms,
+            triangles,
+            bytes,
+            file,
+        });
+    }
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.captured_ms));
+    entries
+}
+
+/// Delete one cached impostor by the path [`list`] reported.
+pub fn remove(file: &Path) -> std::io::Result<()> {
+    std::fs::remove_file(file)
+}
+
 pub fn load(store: &Path, key: Uuid) -> Option<BakedRegion> {
     decode(&crate::cache::read(path(store, key)).ok()?)
 }
@@ -2512,6 +2585,29 @@ mod baker_tests {
             .expect("the bake");
         assert_eq!(stats.faces, 6, "one box bakes six faces");
         assert_eq!(load(&dir, key), Some(region));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_manager_lists_and_deletes_cached_regions() {
+        let dir = std::env::temp_dir().join(format!("aurora-region-list-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("a temporary store");
+        assert!(list(&dir).is_empty(), "nothing cached yet");
+        let region = BakedRegion::new(Uuid::new_v4(), 0x0100_0000_0002_0000, grid_hash("https://grid.example/"), (256, 256), 42, vec![1, 2, 3]);
+        save(&dir, &region).expect("seal the snapshot");
+        std::fs::write(dir.join(FOLDER).join("damaged.ric"), b"not a sealed file").expect("a damaged file");
+        std::fs::write(dir.join(FOLDER).join("note.txt"), b"not a cache file").expect("another extension");
+        let listed = list(&dir);
+        assert_eq!(listed.len(), 1, "only the sealed region lists");
+        assert_eq!(listed[0].region_id, region.region_id);
+        assert_eq!(listed[0].handle, region.handle);
+        assert_eq!(listed[0].grid_hash, region.grid_hash);
+        assert_eq!(listed[0].size, region.size);
+        assert_eq!(listed[0].triangles, 42);
+        assert!(listed[0].bytes > 0);
+        assert_eq!(listed[0].captured_ms, region.captured_ms);
+        remove(&listed[0].file).expect("delete the file");
+        assert!(list(&dir).is_empty(), "deleted files never list");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1453,6 +1453,14 @@ fn main_menus(ui: &mut egui::Ui, p: &Palette, panels: &mut Panels, st: &StatusIn
             super::region_sweep::WINDOW,
             &mut panels.region_sweep,
         );
+        flip_window(
+            ui,
+            p,
+            "database-filled",
+            aurora_i18n::tr!("cached-regions-menu"),
+            super::cached_regions::WINDOW,
+            &mut panels.cached_regions,
+        );
         // menu_viewer.xml: Search (Ctrl+F)
         let search = crate::keybinds::chord_label("KeyF", true, false, false);
         if menu::command(ui, p, "search-title").item_keys("search-filled", aurora_i18n::tr!("search-title"), &search) {

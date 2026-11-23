@@ -49,6 +49,7 @@ pub mod beams;
 pub mod buy_currency;
 pub mod buy_land;
 pub mod call_invite;
+pub mod cached_regions;
 pub mod camera_position;
 pub mod chat;
 pub mod chat_bubbles;
@@ -231,6 +232,8 @@ pub struct Panels {
     pub region_tracker: bool,
     /// The region sweep window (World › Cache neighbouring regions).
     pub region_sweep: bool,
+    /// The cached regions window (World › Cached regions).
+    pub cached_regions: bool,
     pub beacons: bool,
     pub owned_land: bool,
     pub settings: bool,
@@ -354,6 +357,7 @@ impl Panels {
             world_map: false,
             region_tracker: false,
             region_sweep: false,
+            cached_regions: false,
             beacons: false,
             owned_land: false,
             settings: false,
