@@ -196,12 +196,15 @@ pub fn save(store: &Path, region: &BakedRegion) -> std::io::Result<()> {
 // sampled on a coarse grid, coloured by its composition value, plus one box
 // per static object near the ground, coloured by its face colour — and the
 // decimated low LOD of mesh objects whose asset sits in the local cache,
-// coloured per submesh by its face colour. Meshes keep no texture, UV,
-// material or id: the asset id only fetches, the payload only holds vertex
-// colours, so the 2026-11-22 no-export-filter decision covers decimated mesh
-// vertices under these exact constraints (lossy, non-reconstructible, never a
-// user-facing file). All inputs are owned snapshots, so the bake runs on a
-// worker thread and only touches the disk once it is done.
+// coloured per submesh by its face colour. One texture atlas rides along
+// (a procedural ground splat plus resampled diffuse texels per textured
+// face, solid-colour cells past the face budget): asset ids only fetch on
+// the main thread and only owned pixels cross into the request, so the
+// 2026-11-22 no-export-filter decision covers decimated mesh vertices and
+// resampled texels under these exact constraints (lossy,
+// non-reconstructible, never a user-facing file). All inputs are owned
+// snapshots, so the bake runs on a worker thread and only touches the disk
+// once it is done.
 
 use super::objects::{ObjKey, Object, ObjectStore};
 use super::terrain::{Composition, Heightmap};
@@ -329,6 +332,25 @@ pub struct BakeRequest {
     /// Deduplicated texture pixels, indexed by the objects' `texture`
     /// fields. Transient: encoded never, composited into the atlas.
     pub images: Vec<BakeImage>,
+    /// Texture ids the snapshot asked for that gave no pixels (uncached,
+    /// undecodable, or past the image cap): their faces bake solid.
+    /// Diagnostics only, never encoded.
+    pub images_missed: usize,
+}
+
+/// How much of a bake wore texture pixels: reported with the bake so a
+/// grey impostor reads as a face-budget cap (many images, few textured
+/// faces) or a pixel-lookup miss (few images, many misses).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BakeStats {
+    /// Faces emitted (meshes biggest first, then six per box).
+    pub faces: usize,
+    /// Faces that kept a textured atlas cell.
+    pub textured: usize,
+    /// Unique images resolved into the request.
+    pub images: usize,
+    /// Texture ids asked for that gave no pixels.
+    pub missed: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1317,7 +1339,7 @@ fn paint_splat(rgba: &mut [u8], side: u16, splat: u16, hm: &Heightmap, comp: &Co
 /// with whatever remains — and the terrain step doubles until the rest fits.
 /// The packed atlas always accompanies the mesh (payload v3); version 2
 /// files still decode colour-only.
-pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<BakedRegion> {
+pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeStats)> {
     if req.size.0 == 0 || req.size.1 == 0 {
         return None;
     }
@@ -1399,6 +1421,12 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<BakedRegion> {
             }
         }
     }
+    let stats = BakeStats {
+        faces: faces.len(),
+        textured: faces.iter().filter(|f| f.image.is_some()).count(),
+        images: req.images.len(),
+        missed: req.images_missed,
+    };
     let side = params.atlas_side.max(64);
     let splat = (side / 2).max(1);
     let (splat_rect, rects) = pack_faces(side, splat, &mut faces);
@@ -1479,28 +1507,35 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<BakedRegion> {
     mesh.atlas = Some(atlas);
     let triangles = mesh.triangles();
     let payload = encode_mesh(&mesh);
-    Some(BakedRegion::new(
-        req.region_id,
-        req.handle,
-        req.grid_hash,
-        req.size,
-        triangles,
-        payload,
+    Some((
+        BakedRegion::new(
+            req.region_id,
+            req.handle,
+            req.grid_hash,
+            req.size,
+            triangles,
+            payload,
+        ),
+        stats,
     ))
 }
 
 /// Bake on a worker and seal the result into the store: the caller hands over
 /// owned snapshots and gets the baked region back. Pure logic so far: the
 /// scene path that feeds it live regions arrives next.
-pub fn spawn_bake_and_save(store: PathBuf, req: BakeRequest, params: BakeParams) -> std::thread::JoinHandle<std::io::Result<BakedRegion>> {
+pub fn spawn_bake_and_save(
+    store: PathBuf,
+    req: BakeRequest,
+    params: BakeParams,
+) -> std::thread::JoinHandle<std::io::Result<(BakedRegion, BakeStats)>> {
     std::thread::Builder::new()
         .name("region-bake".to_owned())
         .spawn(move || {
-            let Some(region) = bake(&req, params) else {
+            let Some((region, stats)) = bake(&req, params) else {
                 return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "unusable bake request"));
             };
             save(&store, &region)?;
-            Ok(region)
+            Ok((region, stats))
         })
         .expect("a bake worker")
 }
@@ -1694,6 +1729,7 @@ mod baker_tests {
             boxes,
             meshes: Vec::new(),
             images: Vec::new(),
+            images_missed: 0,
         }
     }
 
@@ -1946,7 +1982,7 @@ mod baker_tests {
             max_textured_faces: 64,
             atlas_side: 1024,
         };
-        let region = bake(&req, params).expect("a bake");
+        let (region, _) = bake(&req, params).expect("a bake");
         assert_eq!(region.triangles, 24 + 3, "terrain plus the mesh, no box");
         let mesh = decode_mesh(&region.payload).expect("the payload still decodes");
         assert!(mesh.verts.iter().any(|v| v.color == [255, 0, 255, 255]), "the mesh stays");
@@ -2000,7 +2036,7 @@ mod baker_tests {
             max_textured_faces: 64,
             atlas_side: 1024,
         };
-        let region = bake(&req, params).expect("a bake");
+        let (region, _) = bake(&req, params).expect("a bake");
         assert_eq!(region.triangles, 24 + 1, "terrain plus the mesh triangle");
         let id: &[u8] = mesh_id.as_bytes();
         assert!(region.payload.windows(id.len()).all(|w| w != id), "no asset id in the payload");
@@ -2075,7 +2111,7 @@ mod baker_tests {
             max_textured_faces: 64,
             atlas_side: 1024,
         };
-        let region = bake(&req, params).expect("a bake");
+        let (region, _) = bake(&req, params).expect("a bake");
         assert!(region.triangles <= 100, "within budget: {}", region.triangles);
         let mesh = decode_mesh(&region.payload).expect("the payload decodes");
         assert_eq!(mesh.triangles(), region.triangles);
@@ -2098,7 +2134,7 @@ mod baker_tests {
             max_tris: 10,
             ..BakeParams::default()
         };
-        let region = bake(&req, params).expect("a bake");
+        let (region, _) = bake(&req, params).expect("a bake");
         assert!(region.triangles <= 10);
         let mesh = decode_mesh(&region.payload).expect("the payload decodes");
         assert!(!mesh.verts.is_empty(), "the ground stays");
@@ -2143,7 +2179,7 @@ mod baker_tests {
     #[test]
     fn the_payload_round_trips_and_refuses_foreign_bytes() {
         let req = test_request(32, 21.0, vec![test_box(3.0, [0.0, 1.0, 0.0, 1.0])]);
-        let region = bake(&req, BakeParams::default()).expect("a bake");
+        let (region, _) = bake(&req, BakeParams::default()).expect("a bake");
         let mesh = decode_mesh(&region.payload).expect("the payload decodes");
         assert!(mesh.atlas.is_some(), "fresh bakes carry an atlas");
         let side = mesh.atlas.as_ref().expect("an atlas").side as usize;
@@ -2244,6 +2280,7 @@ mod baker_tests {
         ] };
         let mut req = test_request(16, 21.0, Vec::new());
         req.images = vec![image];
+        req.images_missed = 3;
         req.boxes = vec![
             BakeBox {
                 position: [4.0, 4.0, 22.0],
@@ -2266,7 +2303,11 @@ mod baker_tests {
             atlas_side: 512,
             ..BakeParams::default()
         };
-        let region = bake(&req, params).expect("a bake");
+        let (region, stats) = bake(&req, params).expect("a bake");
+        assert_eq!(stats.faces, 12, "six faces per box");
+        assert_eq!(stats.textured, 6, "the budget caps the textured cells");
+        assert_eq!(stats.images, 1, "one image resolved");
+        assert_eq!(stats.missed, 3, "the request's miss count flows through");
         let mesh = decode_mesh(&region.payload).expect("the payload decodes");
         let atlas = mesh.atlas.expect("an atlas");
         assert_eq!(atlas.side, 512);
@@ -2333,6 +2374,7 @@ mod baker_tests {
             boxes: Vec::new(),
             meshes: Vec::new(),
             images: Vec::new(),
+            images_missed: 0,
         };
         let params = BakeParams {
             atlas_side: 64,
@@ -2340,7 +2382,7 @@ mod baker_tests {
             max_tris: 10_000,
             ..BakeParams::default()
         };
-        let region = bake(&req, params).expect("a bake");
+        let (region, _) = bake(&req, params).expect("a bake");
         let mesh = decode_mesh(&region.payload).expect("the payload decodes");
         let atlas = mesh.atlas.expect("an atlas");
         assert_eq!(atlas.side, 64);
@@ -2390,7 +2432,7 @@ mod baker_tests {
             rgba: vec![9, 9, 9, 255],
         }];
         req.meshes = vec![shot];
-        let region = bake(&req, BakeParams::default()).expect("a bake");
+        let (region, _) = bake(&req, BakeParams::default()).expect("a bake");
         for id in seen.iter().chain(std::iter::once(&mesh_id)) {
             let bytes: &[u8] = id.as_bytes();
             assert!(
@@ -2411,8 +2453,8 @@ mod baker_tests {
         assert_eq!(far.ground_band, BakeParams::default().ground_band);
         // the same ground bakes smaller far away
         let req = test_request(64, 21.0, vec![test_box(4.0, [1.0, 0.0, 0.0, 1.0])]);
-        let near = bake(&req, BakeParams::default()).expect("a bake").triangles;
-        let coarse = bake(&req, far).expect("a bake").triangles;
+        let near = bake(&req, BakeParams::default()).expect("a bake").0.triangles;
+        let coarse = bake(&req, far).expect("a bake").0.triangles;
         assert!(coarse < near, "{coarse} vs {near}");
         assert!(coarse <= far.max_tris);
     }
@@ -2464,10 +2506,11 @@ mod baker_tests {
         std::fs::create_dir_all(&dir).expect("a temporary store");
         let req = test_request(32, 21.0, vec![test_box(3.0, [0.0, 0.0, 1.0, 1.0])]);
         let key = cache_key(req.region_id, req.handle, req.grid_hash);
-        let region = spawn_bake_and_save(dir.clone(), req, BakeParams::default())
+        let (region, stats) = spawn_bake_and_save(dir.clone(), req, BakeParams::default())
             .join()
             .expect("the worker")
             .expect("the bake");
+        assert_eq!(stats.faces, 6, "one box bakes six faces");
         assert_eq!(load(&dir, key), Some(region));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2540,7 +2583,7 @@ mod flow_tests {
             region.heightmap.heights.fill(21.0);
         }
         let req = world.impostor_bake_request(handle, 100.0, &|_| None).expect("demo ground bakes");
-        let region = bake(&req, BakeParams::default()).expect("a bake");
+        let (region, _) = bake(&req, BakeParams::default()).expect("a bake");
         assert!(region.triangles > 0);
         let dir = std::env::temp_dir().join(format!("aurora-region-flow-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("a temporary store");

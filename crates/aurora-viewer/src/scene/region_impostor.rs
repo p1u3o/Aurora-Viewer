@@ -509,8 +509,9 @@ mod tests {
             }],
             meshes: Vec::new(),
             images: Vec::new(),
+            images_missed: 0,
         };
-        let region = crate::world::region_impostors::bake(&req, BakeParams::default()).expect("a bake");
+        let (region, _) = crate::world::region_impostors::bake(&req, BakeParams::default()).expect("a bake");
         let mesh = decode_mesh(&region.payload).expect("the payload decodes");
         let (vertices, indices) = convert_mesh(&mesh, texture_side(mesh.verts.len())).expect("it converts");
         assert_eq!(vertices.len(), mesh.verts.len());

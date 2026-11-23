@@ -2124,6 +2124,7 @@ impl World {
             boxes,
             meshes,
             images,
+            images_missed: seen.values().filter(|v| v.is_none()).count(),
         })
     }
 

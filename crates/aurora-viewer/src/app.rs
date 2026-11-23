@@ -1575,12 +1575,16 @@ pub struct App {
     region_sweep: crate::world::region_sweep::RegionSweep,
     sweep_ui: crate::ui::region_sweep::RegionSweepUi,
     /// A hand-started bake of the current region, polled to report it.
-    pending_region_bake: Option<std::thread::JoinHandle<std::io::Result<crate::world::region_impostors::BakedRegion>>>,
+    pending_region_bake: Option<
+        std::thread::JoinHandle<std::io::Result<(crate::world::region_impostors::BakedRegion, crate::world::region_impostors::BakeStats)>>,
+    >,
     /// The sweep's one bake at a time, with its region: its landing counts
     /// the region baked, so its circuit drops right away.
     pending_sweep_bake: Option<(
         aurora_net::RegionHandle,
-        std::thread::JoinHandle<std::io::Result<crate::world::region_impostors::BakedRegion>>,
+        std::thread::JoinHandle<
+            std::io::Result<(crate::world::region_impostors::BakedRegion, crate::world::region_impostors::BakeStats)>,
+        >,
     )>,
     /// Sweep bakes that failed: left alone until the next sweep, instead of
     /// a worker spawned every pass.
@@ -4025,8 +4029,15 @@ impl App {
         }
         let (handle, bake) = self.pending_sweep_bake.take().expect("polled sweep bake");
         match bake.join() {
-            Ok(Ok(baked)) => {
-                log::info!("region sweep: baked {handle:#x}: {} triangles", baked.triangles);
+            Ok(Ok((baked, stats))) => {
+                log::info!(
+                    "region sweep: baked {handle:#x}: {} triangles, {}/{} faces textured ({} images, {} missed)",
+                    baked.triangles,
+                    stats.textured,
+                    stats.faces,
+                    stats.images,
+                    stats.missed,
+                );
                 self.region_sweep.note_baked(handle);
             }
             Ok(Err(e)) => {
@@ -4074,9 +4085,16 @@ impl App {
         }
         let result = self.pending_region_bake.take().expect("polled bake").join();
         match result {
-            Ok(Ok(region)) => {
+            Ok(Ok((region, stats))) => {
                 self.world.system_notice(
-                    aurora_i18n::tr!("region-sweep-baked", triangles = region.triangles),
+                    aurora_i18n::tr!(
+                        "region-sweep-baked",
+                        triangles = region.triangles,
+                        textured = stats.textured,
+                        faces = stats.faces,
+                        images = stats.images,
+                        missed = stats.missed,
+                    ),
                     crate::world::notice_topics::Topic::Info,
                 );
             }
