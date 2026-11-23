@@ -1581,6 +1581,13 @@ pub struct App {
     cached_regions: Vec<crate::ui::cached_regions::CachedRegionRow>,
     /// Whether those rows are loaded: set on open, cleared on close.
     cached_regions_ready: bool,
+    /// The bake file under 3D preview, if any: uploaded at an isolated
+    /// offset east of the agent, freed on close, delete or replace.
+    previewed_region_file: Option<std::path::PathBuf>,
+    /// A preview the Cached Regions window asked for: the window only holds
+    /// `&Renderer`, so the frame path uploads or frees it where `&mut`
+    /// reaches (like the bar actions).
+    preview_bake_pending: Option<crate::ui::cached_regions::CachedRegionsAction>,
     /// A hand-started bake of the current region, polled to report it.
     pending_region_bake: Option<
         std::thread::JoinHandle<
@@ -2032,6 +2039,10 @@ fn apply_test_overrides(settings: &mut Settings) {
     if let Some(v) = std::env::var("AURORA_TEXTURE_BUDGET_MB").ok().and_then(|v| v.parse::<u32>().ok()) {
         settings.texture_budget_auto = false;
         settings.texture_budget_mb = v.clamp(256, 32768);
+    }
+    if let Some(v) = std::env::var("AURORA_IMPOSTOR_RANGE").ok().and_then(|v| v.parse::<f32>().ok()) {
+        use crate::scene::region_impostor::{MAX_RANGE_M, MIN_RANGE_M};
+        settings.debug.region_impostor_range = v.clamp(MIN_RANGE_M, MAX_RANGE_M);
     }
     if let Some(v) = std::env::var("AURORA_MAX_TEXTURE_RES").ok().and_then(|v| v.parse::<u32>().ok()) {
         settings.max_texture_resolution = crate::settings::max_texture_resolution_choice(v);
@@ -2901,6 +2912,8 @@ impl App {
             region_tour: Default::default(),
             cached_regions: Default::default(),
             cached_regions_ready: false,
+            previewed_region_file: None,
+            preview_bake_pending: None,
             sweep_ui: Default::default(),
             pending_region_bake: None,
             pending_sweep_bake: None,
@@ -4433,6 +4446,35 @@ impl App {
                 name: self.cached_region_name(entry.handle),
                 entry,
             });
+        }
+    }
+
+    /// Show a cached bake floating east of the agent for inspection (World ›
+    /// Cached regions › Preview): uploaded through the impostor draw path at
+    /// an isolated offset, the camera jumped to it. Local only: the file's
+    /// envelope identity is not checked and nothing is written or shared.
+    /// Replaces any previous preview.
+    fn preview_bake(&mut self, renderer: &mut Renderer, file: &std::path::Path) {
+        use crate::scene::region_impostor::preview_site;
+        let site = preview_site(self.world.agent.position);
+        match std::fs::read(file)
+            .ok()
+            .and_then(|bytes| self.scene.region_impostor.preview_payload(renderer, &bytes, site))
+        {
+            Some((center, radius)) => {
+                let at = site + center;
+                let eye = at + Vec3::new(-radius * 2.0, -radius * 2.0, radius * 1.1);
+                self.camera.set_view(eye, at, &mut self.world.agent, &self.settings.camera);
+                self.previewed_region_file = Some(file.to_path_buf());
+                log::info!("cached regions: previewing {} at {site}", file.display());
+            }
+            None => {
+                log::warn!("cached regions: preview of {} does not decode", file.display());
+                self.world.system_notice(
+                    aurora_i18n::tr!("cached-regions-preview-failed"),
+                    crate::world::notice_topics::Topic::Info,
+                );
+            }
         }
     }
 
@@ -12725,6 +12767,12 @@ impl App {
                 // build demo closes it for its own captures.
                 self.panels.inventory = false;
             }
+            if let Some((eye, at)) = crate::demo::impostor_preview_view(self.frame_count) {
+                self.camera.set_view(eye, at, &mut self.world.agent, &self.settings.camera);
+                // The capture shows the file preview: keep the floater out
+                // of it like the neighbour captures do.
+                self.panels.inventory = false;
+            }
             // The demo cabin's procedural wood: registered as a local image
             // while a neighbour demo runs, so the live scene draws it
             // textured and the bake resolves its pixels without a download.
@@ -13536,6 +13584,7 @@ impl App {
             self.scene.textures.set_max_resolution(self.settings.max_texture_resolution);
             self.scene.max_avatars = self.settings.max_avatars as usize;
             self.scene.hidden_types = self.settings.debug.hidden_types;
+            self.scene.region_impostor.set_range(self.settings.debug.region_impostor_range);
             self.scene.planet_radius = self.settings.planet_radius();
             if self.demo {
                 self.scene.max_avatars = crate::demo::impostor_flip(self.scene.max_avatars);
@@ -13958,6 +14007,40 @@ impl App {
                 self.world.shape_tweens.step(Instant::now());
             }
             self.scene.sync(&mut gfx.renderer, &mut self.world, &cull);
+            // A window preview asked for above, where only `&Renderer`
+            // reaches: upload or free it here, then the demo file below
+            // (which yields to it).
+            if let Some(request) = self.preview_bake_pending.take() {
+                match request {
+                    crate::ui::cached_regions::CachedRegionsAction::Preview(file) => {
+                        self.preview_bake(&mut gfx.renderer, &file);
+                    }
+                    crate::ui::cached_regions::CachedRegionsAction::ClosePreview => {
+                        self.scene.region_impostor.clear_preview(&mut gfx.renderer);
+                        self.previewed_region_file = None;
+                    }
+                    crate::ui::cached_regions::CachedRegionsAction::Delete(_) => {}
+                }
+            }
+            // A real baked file on the demo plaza's east step for bake
+            // inspection (AURORA_DEMO_IMPOSTOR_PREVIEW): claimed once,
+            // uploaded through the impostor draw path, without touching
+            // the world.
+            if self.demo && !self.scene.region_impostor.previewing()
+                && let Some(path) = crate::demo::impostor_preview_claim()
+            {
+                let offset = Vec3::from(crate::demo::IMPOSTOR_PREVIEW_OFFSET);
+                match std::fs::read(&path)
+                    .ok()
+                    .and_then(|bytes| self.scene.region_impostor.preview_payload(&mut gfx.renderer, &bytes, offset))
+                {
+                    Some((center, radius)) => log::info!(
+                        "impostor preview: showing {} at {offset} (centre {center}, radius {radius:.0} m)",
+                        path.display(),
+                    ),
+                    None => log::warn!("impostor preview: {} does not decode", path.display()),
+                }
+            }
             self.frame_profile.lap(Lap::Sync);
             {
                 // web pages and videos on faces (LLViewerMedia::updateMedia)
@@ -24015,8 +24098,19 @@ impl App {
                         self.refresh_cached_regions();
                         self.cached_regions_ready = true;
                     }
-                    match crate::ui::cached_regions::show(&ctx, &p, &self.cached_regions, &mut open, std::time::SystemTime::now()) {
+                    match crate::ui::cached_regions::show(
+                        &ctx,
+                        &p,
+                        &self.cached_regions,
+                        &mut open,
+                        std::time::SystemTime::now(),
+                        self.previewed_region_file.as_ref(),
+                    ) {
                         Some(crate::ui::cached_regions::CachedRegionsAction::Delete(file)) => {
+                            if self.previewed_region_file.as_deref() == Some(file.as_path()) {
+                                self.preview_bake_pending =
+                                    Some(crate::ui::cached_regions::CachedRegionsAction::ClosePreview);
+                            }
                             match crate::world::region_impostors::remove(&file) {
                                 Ok(()) => {
                                     log::info!("cached regions: deleted {}", file.display());
@@ -24030,6 +24124,10 @@ impl App {
                                 }
                             }
                             self.refresh_cached_regions();
+                        }
+                        Some(action @ crate::ui::cached_regions::CachedRegionsAction::Preview(_))
+                        | Some(action @ crate::ui::cached_regions::CachedRegionsAction::ClosePreview) => {
+                            self.preview_bake_pending = Some(action);
                         }
                         None => {}
                     }

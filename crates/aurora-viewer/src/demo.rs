@@ -8691,6 +8691,41 @@ pub fn region_impostor_step(world: &mut crate::world::World, frame: u64) {
     }
 }
 
+/// A sealed cache file to draw on the plaza's east step, read once:
+/// `AURORA_DEMO_IMPOSTOR_PREVIEW=<path>` shows a real grid bake in the 3D
+/// view for inspection, without joining any region. The scene uploads it
+/// through the impostor draw path; the camera below frames the step.
+pub fn impostor_preview_path() -> Option<std::path::PathBuf> {
+    static PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| std::env::var_os("AURORA_DEMO_IMPOSTOR_PREVIEW").map(std::path::PathBuf::from)).clone()
+}
+
+/// Where the file preview stands: the east step (256 m of empty plaza
+/// edge), so the neighbour viewpoint below frames it like a dropped
+/// region's impostor.
+pub const IMPOSTOR_PREVIEW_OFFSET: [f32; 3] = [256.0, 0.0, 0.0];
+
+/// The file preview path, claimed once: the first call takes it and later
+/// calls get nothing, so the scene attempts the upload once and a damaged
+/// file warns once instead of every frame. The camera hook below keeps its
+/// own read of the path.
+pub fn impostor_preview_claim() -> Option<std::path::PathBuf> {
+    static CLAIMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if CLAIMED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return None;
+    }
+    impostor_preview_path()
+}
+
+/// The file preview in view: the same settled viewpoint as the neighbour
+/// scenario, once, so captures share it.
+pub fn impostor_preview_view(frame: u64) -> Option<(Vec3, Vec3)> {
+    if impostor_preview_path().is_some() && frame == 61 {
+        return Some((Vec3::new(190.0, 124.0, 50.0), Vec3::new(323.0, 125.0, 24.0)));
+    }
+    None
+}
+
 /// AURORA_DEMO_REGION_SWEEP: the app starts a sweep at frame 60, the east
 /// neighbour joins at frame 120 and the north one at frame 320. Each bakes,
 /// and the sweep drops each circuit as its file lands (answered below like

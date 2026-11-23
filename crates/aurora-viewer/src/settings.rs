@@ -616,6 +616,10 @@ pub struct DebugView {
     /// Advanced › Rendering types: what is not drawn (the Legacy Viewer's
     /// render types, not saved there either).
     pub hidden_types: crate::scene::render_types::Hidden,
+    /// How far cached region impostors draw, in metres (Developer only, no
+    /// UI, never saved): the horizon density test knob. Clamped 256–4096,
+    /// back to 1536 at each launch.
+    pub region_impostor_range: f32,
 }
 
 impl DebugView {
@@ -2786,7 +2790,10 @@ impl Default for Settings {
             beacons: Default::default(),
             director_record: Default::default(),
             world_overlays: Default::default(),
-            debug: DebugView::default(),
+            debug: DebugView {
+                region_impostor_range: crate::scene::region_impostor::DEFAULT_RANGE_M,
+                ..Default::default()
+            },
             dev_toolbox: None,
             build: Default::default(),
             camera: Default::default(),
@@ -5109,6 +5116,24 @@ mod tests {
             let loaded: super::Settings = serde_json::from_str(&json).expect("saved synthetic settings");
             assert_eq!(loaded.chat_console_max_lines, expected);
         }
+    }
+
+    #[test]
+    fn impostor_range_defaults_to_release_and_never_saves() {
+        use super::Settings;
+        let fresh = Settings::default();
+        assert_eq!(
+            fresh.debug.region_impostor_range,
+            crate::scene::region_impostor::DEFAULT_RANGE_M
+        );
+        // Debug-only: a save round trip drops it back to the default.
+        let json = serde_json::to_string(&fresh).expect("synthetic settings JSON");
+        assert!(!json.contains("region_impostor_range"), "never persisted");
+        let loaded: Settings = serde_json::from_str(&json).expect("saved synthetic settings");
+        assert_eq!(
+            loaded.debug.region_impostor_range,
+            crate::scene::region_impostor::DEFAULT_RANGE_M
+        );
     }
 
     #[test]

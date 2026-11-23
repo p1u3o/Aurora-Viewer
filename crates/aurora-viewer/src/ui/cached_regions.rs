@@ -22,6 +22,8 @@ pub struct CachedRegionRow {
 
 pub enum CachedRegionsAction {
     Delete(PathBuf),
+    Preview(PathBuf),
+    ClosePreview,
 }
 
 fn size_label(bytes: u64) -> String {
@@ -60,7 +62,14 @@ fn details(entry: &CachedEntry, now: SystemTime) -> String {
     )
 }
 
-pub fn show(ctx: &egui::Context, p: &Palette, rows: &[CachedRegionRow], open: &mut bool, now: SystemTime) -> Option<CachedRegionsAction> {
+pub fn show(
+    ctx: &egui::Context,
+    p: &Palette,
+    rows: &[CachedRegionRow],
+    open: &mut bool,
+    now: SystemTime,
+    previewed: Option<&PathBuf>,
+) -> Option<CachedRegionsAction> {
     if !*open {
         return None;
     }
@@ -76,6 +85,9 @@ pub fn show(ctx: &egui::Context, p: &Palette, rows: &[CachedRegionRow], open: &m
         }
         egui::ScrollArea::vertical().show(ui, |ui| {
             for row in rows {
+                // The active preview row reads Primary; every other row
+                // offers the preview flat, beside the delete.
+                let showing = previewed.is_some_and(|file| file == &row.entry.file);
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.label(&row.name);
@@ -93,6 +105,22 @@ pub fn show(ctx: &egui::Context, p: &Palette, rows: &[CachedRegionRow], open: &m
                         .clicked()
                         {
                             action = Some(CachedRegionsAction::Delete(row.entry.file.clone()));
+                        }
+                        let (label, kind, preview_action) = if showing {
+                            (
+                                aurora_i18n::tr!("cached-regions-close-preview"),
+                                ActionKind::Primary,
+                                CachedRegionsAction::ClosePreview,
+                            )
+                        } else {
+                            (
+                                aurora_i18n::tr!("cached-regions-preview"),
+                                ActionKind::Flat,
+                                CachedRegionsAction::Preview(row.entry.file.clone()),
+                            )
+                        };
+                        if widgets::action_button(ui, p, "eye-filled", label, kind, Vec2::new(28.0, 28.0)).clicked() {
+                            action = Some(preview_action);
                         }
                     });
                 });

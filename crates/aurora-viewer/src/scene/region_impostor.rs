@@ -12,7 +12,7 @@
 
 use super::CullView;
 use crate::world::World;
-use crate::world::region_impostors::{BakeParams, BakedMesh, decode_mesh};
+use crate::world::region_impostors::{BakeParams, BakedMesh, decode, decode_mesh};
 use aurora_net::RegionHandle;
 use aurora_render::types::flags;
 use aurora_render::{DrawCmd, DrawRecord, MeshAlloc, MipLevel, Renderer, Vertex, build_mips};
@@ -24,16 +24,21 @@ use uuid::Uuid;
 /// How often a connected region is baked again: ground and objects move on
 /// the grid, and a stale impostor would show what is no longer there.
 const BAKE_INTERVAL: Duration = Duration::from_secs(10 * 60);
-/// How far a cached impostor is drawn. The draw distance has no say in it: an
-/// impostor is what shows a region once that distance no longer streams it,
-/// so it stands out to the sweep's kilometre and a half, and the cache is what
-/// bounds the list.
-const FAR: f32 = 1536.0;
+/// How far a cached impostor is drawn at release. The draw distance has no
+/// say in it: an impostor is what shows a region once that distance no
+/// longer streams it, so it stands out to the sweep's kilometre and a half,
+/// and the cache is what bounds the list.
+pub const DEFAULT_RANGE_M: f32 = 1536.0;
+/// Closest the impostor range knob goes: inside it a region still streams
+/// itself.
+pub const MIN_RANGE_M: f32 = 256.0;
+/// Furthest it goes: horizon density against the fog, for the test of it.
+pub const MAX_RANGE_M: f32 = 4096.0;
 
 /// Whether an impostor of this centre and radius is drawn from `eye`: the
 /// cache's own range, whatever the draw distance is.
-fn in_range(center: Vec3, eye: Vec3, radius: f32) -> bool {
-    (center - eye).length() - radius <= FAR
+fn in_range(center: Vec3, eye: Vec3, radius: f32, range: f32) -> bool {
+    (center - eye).length() - radius <= range
 }
 /// How long a missing or damaged file is left alone before it is tried
 /// again: the sweep of the next task writes it while the region is down.
@@ -61,11 +66,39 @@ struct ImpostorGpu {
     radius: f32,
 }
 
-#[derive(Default)]
+/// Handle for the one-off preview impostor: never a real region (grid
+/// coordinates always fit their halves), never drawn from the store, freed
+/// on close or replace.
+pub const PREVIEW_HANDLE: RegionHandle = u64::MAX;
+/// How far east of the agent a runtime preview floats: past any connected
+/// region, in empty space, with the camera jumped to it.
+pub const PREVIEW_GAP_M: f32 = 2048.0;
+
+/// Where a runtime preview floats for this agent position: east past any
+/// connected region, so the bake draws against empty space. Pure, so the
+/// demo and the window share it and the tests pin it.
+pub fn preview_site(agent: Vec3) -> Vec3 {
+    agent + Vec3::new(PREVIEW_GAP_M, 0.0, 0.0)
+}
+
 pub struct RegionImpostors {
     gpu: HashMap<RegionHandle, ImpostorGpu>,
     last_bake: HashMap<RegionHandle, Instant>,
     skipped: HashMap<RegionHandle, Instant>,
+    preview: Option<ImpostorGpu>,
+    range: f32,
+}
+
+impl Default for RegionImpostors {
+    fn default() -> Self {
+        Self {
+            gpu: HashMap::new(),
+            last_bake: HashMap::new(),
+            skipped: HashMap::new(),
+            preview: None,
+            range: DEFAULT_RANGE_M,
+        }
+    }
 }
 
 /// The mesh as the renderer takes it: converted vertices and 16-bit
@@ -236,6 +269,42 @@ impl RegionImpostors {
         })
     }
 
+    /// Show a sealed cache file's mesh at `offset`: the demo file preview
+    /// and the Cached Regions preview share it. The envelope's identity
+    /// (region, grid, capture) is deliberately not checked: this is local
+    /// inspection of a file the user picked, never the automatic draw, and
+    /// nothing is written or shared. Replaces any previous preview.
+    /// Returns the mesh centre (region-local) and radius for framing, or
+    /// `None` when the bytes do not decode or the GPU refuses them.
+    pub fn preview_payload(&mut self, renderer: &mut Renderer, envelope: &[u8], offset: Vec3) -> Option<(Vec3, f32)> {
+        let region = decode(envelope)?;
+        let mesh = decode_mesh(&region.payload)?;
+        let impostor = Self::upload(renderer, PREVIEW_HANDLE, &mesh, offset)?;
+        let framed = (impostor.center, impostor.radius);
+        if let Some(old) = self.preview.replace(impostor) {
+            Self::free_gpu(renderer, old);
+        }
+        Some(framed)
+    }
+
+    /// The horizon test knob, from the debug settings (Developer only,
+    /// never saved): clamped here so every reader sees a usable range.
+    pub fn set_range(&mut self, range: f32) {
+        self.range = range.clamp(MIN_RANGE_M, MAX_RANGE_M);
+    }
+
+    /// Whether a preview is up (demo file or window).
+    pub fn previewing(&self) -> bool {
+        self.preview.is_some()
+    }
+
+    /// Take down the preview, if any.
+    pub fn clear_preview(&mut self, renderer: &mut Renderer) {
+        if let Some(old) = self.preview.take() {
+            Self::free_gpu(renderer, old);
+        }
+    }
+
     /// Bake the connected regions that are due, load the dropped ones, and
     /// forget what went away for good. A bake runs on the baker's worker;
     /// only one region is sent per sync.
@@ -346,13 +415,13 @@ impl RegionImpostors {
     ///
     /// Their distance has nothing to do with the draw distance: a region's
     /// impostor is what shows it once that distance no longer streams it, so
-    /// the cache is the bound, out to `FAR` (the sweep reaches a kilometre,
+    /// the cache is the bound, out to the debug range (the sweep reaches a kilometre,
     /// and the far plane is infinite).
     pub fn append_visible(&self, view: &CullView, eye: Vec3, out: &mut Vec<DrawCmd>) {
-        for impostor in self.gpu.values() {
+        for impostor in self.gpu.values().chain(self.preview.as_ref()) {
             let Some(offset) = impostor.offset else { continue };
             let center = impostor.center + offset;
-            if !in_range(center, eye, impostor.radius) {
+            if !in_range(center, eye, impostor.radius, self.range) {
                 continue;
             }
             if !view.sphere_visible(center, impostor.radius) {
@@ -377,6 +446,7 @@ impl RegionImpostors {
         }
         self.last_bake.clear();
         self.skipped.clear();
+        self.clear_preview(renderer);
     }
 }
 
@@ -384,14 +454,34 @@ impl RegionImpostors {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_preview_floats_east_of_the_agent() {
+        let agent = Vec3::new(100.0, -50.0, 21.0);
+        assert_eq!(preview_site(agent), agent + Vec3::new(PREVIEW_GAP_M, 0.0, 0.0));
+    }
+
     /// An impostor stands out past the draw distance: its range is the
     /// cache's own, a kilometre and a half.
     #[test]
     fn an_impostor_is_drawn_past_the_draw_distance() {
         let eye = Vec3::ZERO;
-        assert!(in_range(Vec3::new(900.0, 0.0, 0.0), eye, 128.0));
-        assert!(in_range(Vec3::new(1500.0, 0.0, 0.0), eye, 128.0));
-        assert!(!in_range(Vec3::new(1700.0, 0.0, 0.0), eye, 128.0));
+        assert!(in_range(Vec3::new(900.0, 0.0, 0.0), eye, 128.0, DEFAULT_RANGE_M));
+        assert!(in_range(Vec3::new(1500.0, 0.0, 0.0), eye, 128.0, DEFAULT_RANGE_M));
+        assert!(!in_range(Vec3::new(1700.0, 0.0, 0.0), eye, 128.0, DEFAULT_RANGE_M));
+        assert!(in_range(Vec3::new(1700.0, 0.0, 0.0), eye, 128.0, MAX_RANGE_M));
+        assert!(!in_range(Vec3::new(1500.0, 0.0, 0.0), eye, 128.0, MIN_RANGE_M));
+    }
+
+    #[test]
+    fn the_range_starts_at_release_and_clamps() {
+        let mut impostors = RegionImpostors::default();
+        assert_eq!(impostors.range, DEFAULT_RANGE_M);
+        impostors.set_range(100.0);
+        assert_eq!(impostors.range, MIN_RANGE_M);
+        impostors.set_range(9000.0);
+        assert_eq!(impostors.range, MAX_RANGE_M);
+        impostors.set_range(512.0);
+        assert_eq!(impostors.range, 512.0);
     }
     use crate::world::region_impostors::{BakeBox, BakedMesh, BakedVert, encode_mesh};
 
