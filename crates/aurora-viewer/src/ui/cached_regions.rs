@@ -60,13 +60,7 @@ fn details(entry: &CachedEntry, now: SystemTime) -> String {
     )
 }
 
-pub fn show(
-    ctx: &egui::Context,
-    p: &Palette,
-    rows: &[CachedRegionRow],
-    open: &mut bool,
-    now: SystemTime,
-) -> Option<CachedRegionsAction> {
+pub fn show(ctx: &egui::Context, p: &Palette, rows: &[CachedRegionRow], open: &mut bool, now: SystemTime) -> Option<CachedRegionsAction> {
     if !*open {
         return None;
     }

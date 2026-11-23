@@ -1583,14 +1583,22 @@ pub struct App {
     cached_regions_ready: bool,
     /// A hand-started bake of the current region, polled to report it.
     pending_region_bake: Option<
-        std::thread::JoinHandle<std::io::Result<(crate::world::region_impostors::BakedRegion, crate::world::region_impostors::BakeStats)>>,
+        std::thread::JoinHandle<
+            std::io::Result<(
+                crate::world::region_impostors::BakedRegion,
+                crate::world::region_impostors::BakeStats,
+            )>,
+        >,
     >,
     /// The sweep's one bake at a time, with its region: its landing counts
     /// the region baked, so its circuit drops right away.
     pending_sweep_bake: Option<(
         aurora_net::RegionHandle,
         std::thread::JoinHandle<
-            std::io::Result<(crate::world::region_impostors::BakedRegion, crate::world::region_impostors::BakeStats)>,
+            std::io::Result<(
+                crate::world::region_impostors::BakedRegion,
+                crate::world::region_impostors::BakeStats,
+            )>,
         >,
     )>,
     /// Sweep bakes that failed: left alone until the next sweep, instead of
@@ -3934,10 +3942,8 @@ impl App {
     /// every region once it is in.
     fn start_region_sweep(&mut self, radius_m: f32) {
         if self.region_tour.is_active() {
-            self.world.system_notice(
-                aurora_i18n::tr!("region-sweep-busy"),
-                crate::world::notice_topics::Topic::Info,
-            );
+            self.world
+                .system_notice(aurora_i18n::tr!("region-sweep-busy"), crate::world::notice_topics::Topic::Info);
             return;
         }
         // The agent's own region is never tracked nor disconnected.
@@ -4254,20 +4260,17 @@ impl App {
     /// each in its own way. The demo has no teleports to walk.
     fn start_region_tour(&mut self, radius_m: f32) {
         if self.region_sweep.is_active() {
-            self.world.system_notice(
-                aurora_i18n::tr!("region-sweep-busy"),
-                crate::world::notice_topics::Topic::Info,
-            );
+            self.world
+                .system_notice(aurora_i18n::tr!("region-sweep-busy"), crate::world::notice_topics::Topic::Info);
             return;
         }
         if self.demo {
-            self.world.system_notice(
-                aurora_i18n::tr!("region-tour-no-demo"),
-                crate::world::notice_topics::Topic::Info,
-            );
+            self.world
+                .system_notice(aurora_i18n::tr!("region-tour-no-demo"), crate::world::notice_topics::Topic::Info);
             return;
         }
-        self.region_tour.start(crate::world::region_tour::TourParams { radius_m }, Instant::now());
+        self.region_tour
+            .start(crate::world::region_tour::TourParams { radius_m }, Instant::now());
         self.panels.region_sweep = true;
         log::info!("region tour: mapping regions within {radius_m} m");
     }
@@ -4299,11 +4302,14 @@ impl App {
                     let center = ((bx * 256 + sim.size_x / 2) as f64, (by * 256 + sim.size_y / 2) as f64);
                     let dist = ((center.0 - global.x).powi(2) + (center.1 - global.y).powi(2)).sqrt();
                     if dist <= radius + 256.0 {
-                        found.push((dist, TourTarget {
-                            name: sim.name.clone(),
-                            handle,
-                            size: (sim.size_x.max(1), sim.size_y.max(1)),
-                        }));
+                        found.push((
+                            dist,
+                            TourTarget {
+                                name: sim.name.clone(),
+                                handle,
+                                size: (sim.size_x.max(1), sim.size_y.max(1)),
+                            },
+                        ));
                     }
                 }
                 gy += 1;
@@ -4334,7 +4340,9 @@ impl App {
                 .get(&handle)
                 .is_some_and(|region| region.heightmap.received_fraction() >= 1.0)
         });
-        let objects = main.map(|handle| self.world.objects.iter().filter(|(_, o)| o.key.region == handle).count()).unwrap_or(0);
+        let objects = main
+            .map(|handle| self.world.objects.iter().filter(|(_, o)| o.key.region == handle).count())
+            .unwrap_or(0);
         let textures_idle = self.scene.textures.pending_in_view() == 0;
         self.region_tour.note_progress(main, ground, objects, textures_idle, now);
         // A failed grid teleport reads here; begin_teleport clears the flag.
@@ -23984,7 +23992,10 @@ impl App {
                 }
                 if self.panels.region_sweep {
                     let mut open = true;
-                    match self.sweep_ui.show(&ctx, &p, &self.region_sweep, &self.region_tour, &mut open, Instant::now()) {
+                    match self
+                        .sweep_ui
+                        .show(&ctx, &p, &self.region_sweep, &self.region_tour, &mut open, Instant::now())
+                    {
                         Some(crate::ui::region_sweep::SweepUiAction::Start(radius_m)) => self.start_region_sweep(radius_m),
                         Some(crate::ui::region_sweep::SweepUiAction::Cancel) => self.region_sweep.cancel(),
                         Some(crate::ui::region_sweep::SweepUiAction::BakeCurrent) => self.bake_current_region(),

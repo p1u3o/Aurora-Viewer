@@ -229,7 +229,7 @@ pub fn list(store: &Path) -> Vec<CachedEntry> {
         };
         let Ok(opened) = crate::cache::read(&file) else { continue };
         let Some((region_id, handle, grid_hash, size, captured_ms, triangles)) = header_of(&opened) else {
-            continue
+            continue;
         };
         entries.push(CachedEntry {
             region_id,
@@ -1581,14 +1581,7 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
     let triangles = mesh.triangles();
     let payload = encode_mesh(&mesh);
     Some((
-        BakedRegion::new(
-            req.region_id,
-            req.handle,
-            req.grid_hash,
-            req.size,
-            triangles,
-            payload,
-        ),
+        BakedRegion::new(req.region_id, req.handle, req.grid_hash, req.size, triangles, payload),
         stats,
     ))
 }
@@ -2593,7 +2586,14 @@ mod baker_tests {
         let dir = std::env::temp_dir().join(format!("aurora-region-list-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("a temporary store");
         assert!(list(&dir).is_empty(), "nothing cached yet");
-        let region = BakedRegion::new(Uuid::new_v4(), 0x0100_0000_0002_0000, grid_hash("https://grid.example/"), (256, 256), 42, vec![1, 2, 3]);
+        let region = BakedRegion::new(
+            Uuid::new_v4(),
+            0x0100_0000_0002_0000,
+            grid_hash("https://grid.example/"),
+            (256, 256),
+            42,
+            vec![1, 2, 3],
+        );
         save(&dir, &region).expect("seal the snapshot");
         std::fs::write(dir.join(FOLDER).join("damaged.ric"), b"not a sealed file").expect("a damaged file");
         std::fs::write(dir.join(FOLDER).join("note.txt"), b"not a cache file").expect("another extension");

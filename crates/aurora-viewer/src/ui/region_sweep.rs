@@ -152,13 +152,7 @@ impl RegionSweepUi {
         }
     }
 
-    fn show_tour_progress(
-        ui: &mut egui::Ui,
-        p: &Palette,
-        tour: &RegionTour,
-        now: std::time::Instant,
-        action: &mut Option<SweepUiAction>,
-    ) {
+    fn show_tour_progress(ui: &mut egui::Ui, p: &Palette, tour: &RegionTour, now: std::time::Instant, action: &mut Option<SweepUiAction>) {
         match tour.status(now) {
             Some(TourStatus::Mapping { found }) => {
                 ui.label(aurora_i18n::tr!("region-tour-mapping", found = found));
