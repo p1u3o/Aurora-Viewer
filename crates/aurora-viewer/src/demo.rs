@@ -8691,11 +8691,12 @@ pub fn region_impostor_step(world: &mut crate::world::World, frame: u64) {
     }
 }
 
-/// AURORA_DEMO_REGION_SWEEP: the app starts a sweep at frame 60 and the
-/// east neighbour joins at frame 120. It bakes, the sweep sees its fresh
-/// file go quiet and disconnects what it opened (answered below like the
-/// grid's closed circuits), and the impostor shows where it was. Capture
-/// past frame 400 for the impostor.
+/// AURORA_DEMO_REGION_SWEEP: the app starts a sweep at frame 60, the east
+/// neighbour joins at frame 120 and the north one at frame 320. Each bakes,
+/// and the sweep drops each circuit as its file lands (answered below like
+/// the grid's closed circuits), so the log shows one disconnect per region
+/// rather than a batch at the end. The east impostor shows where it was.
+/// Capture past frame 1700 for it.
 pub fn region_sweep_step(world: &mut crate::world::World, frame: u64) {
     if std::env::var_os("AURORA_DEMO_REGION_SWEEP").is_none() {
         return;
@@ -8703,6 +8704,63 @@ pub fn region_sweep_step(world: &mut crate::world::World, frame: u64) {
     if frame == 120 {
         join_east_neighbour(world);
     }
+    // Late enough that the east bake has landed and disconnected first:
+    // the log shows one region per disconnect, not a batch.
+    if frame == 320 {
+        join_north_neighbour(world);
+    }
+}
+
+/// The neighbour north of the plaza, joining late to prove staggered
+/// arrivals still disconnect one by one: its ground continues northward and
+/// it carries a green hut and an orange tower.
+fn join_north_neighbour(world: &mut crate::world::World) {
+    let neighbour = HANDLE + 256;
+    let Some(region) = world.regions.get(&HANDLE) else { return };
+    let Some(info) = &region.info else { return };
+    let mut info = (**info).clone();
+    let (size_x, size_y) = (region.heightmap.size_x, region.heightmap.size_y);
+    info.handle = neighbour;
+    info.is_main = false;
+    info.name = "Aurora Demo North".into();
+    info.region_id = Uuid::from_u128(0xded00000_0000_0000_0000_000000002337);
+    world.apply(NetEvent::RegionHandshake(Arc::new(info)));
+    if let Some(region) = world.regions.get_mut(&neighbour) {
+        for y in 0..size_y {
+            for x in 0..size_x {
+                region.heightmap.heights[(y * size_x + x) as usize] = height(x as f32, 256.0 + y as f32);
+            }
+        }
+        // The demo sends the whole ground at once: every patch counts as
+        // arrived, like the grid's full stream, so the sweep settles it.
+        region.heightmap.patch_received.fill(true);
+        region.dirty_chunks.extend(0..region.heightmap.chunk_count());
+    }
+    let boxp = shape(LL_PCODE_PATH_LINE, LL_PCODE_PROFILE_SQUARE, 100, 0, 0);
+    let hut = prim(
+        62_001,
+        Vec3::new(100.0, 60.0, height(100.0, 316.0) + 1.5),
+        Quat::IDENTITY,
+        Vec3::new(6.0, 5.0, 3.0),
+        boxp,
+        te([0.2, 0.7, 0.2, 1.0], 0, false, 0.0),
+        ExtraParams::default(),
+        "",
+    );
+    let tower = prim(
+        62_002,
+        Vec3::new(140.0, 90.0, height(140.0, 346.0) + 4.0),
+        Quat::from_rotation_z(0.6),
+        Vec3::new(3.0, 3.0, 8.0),
+        boxp,
+        te([0.9, 0.5, 0.1, 1.0], 0, false, 0.0),
+        ExtraParams::default(),
+        "",
+    );
+    world.apply(NetEvent::ObjectUpdates {
+        handle: neighbour,
+        objects: vec![hut, tower],
+    });
 }
 
 /// The east neighbour in view for the sweep, like the impostor scenario's.
@@ -8738,6 +8796,9 @@ fn join_neighbour(world: &mut crate::world::World, neighbour: u64) {
                 region.heightmap.heights[(y * size_x + x) as usize] = height(256.0 + x as f32, y as f32);
             }
         }
+        // The demo sends the whole ground at once: every patch counts as
+        // arrived, like the grid's full stream, so the sweep settles it.
+        region.heightmap.patch_received.fill(true);
         region.dirty_chunks.extend(0..region.heightmap.chunk_count());
     }
     let boxp = shape(LL_PCODE_PATH_LINE, LL_PCODE_PROFILE_SQUARE, 100, 0, 0);

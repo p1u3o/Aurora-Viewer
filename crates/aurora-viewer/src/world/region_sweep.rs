@@ -1,8 +1,8 @@
 //! An explicit sweep over the neighbouring regions: connect up to a chosen
-//! radius, bake every region once its ground and objects are in, then
-//! disconnect the circuits the sweep opened. Pure state: the app feeds it
-//! handshakes and fresh files, and it answers progress, completion,
-//! timeout and cancellation.
+//! radius, bake every region once its ground and objects are in, and drop
+//! each circuit as its bake lands so memory stays flat while the rest
+//! streams. Pure state: the app feeds it handshakes, distances and fresh
+//! files, and it answers progress, completion, timeout and cancellation.
 
 use aurora_net::RegionHandle;
 use std::collections::{HashMap, HashSet};
@@ -75,6 +75,12 @@ pub struct RegionSweep {
     /// When each tracked region connected (or the start, for preexisting).
     connected: HashMap<RegionHandle, Instant>,
     baked: HashSet<RegionHandle>,
+    /// Terrain seen complete at least once: baking is a matter of time.
+    settled: HashSet<RegionHandle>,
+    /// Last known metres from the agent, for nearest-first order.
+    distances: HashMap<RegionHandle, f32>,
+    /// Baked regions whose circuits already went down again.
+    disconnected: HashSet<RegionHandle>,
     last_new_at: Option<Instant>,
     cancelled: bool,
 }
@@ -101,6 +107,9 @@ impl RegionSweep {
         self.preexisting = connected.clone();
         self.connected = connected.iter().map(|h| (*h, now)).collect();
         self.baked.clear();
+        self.settled.clear();
+        self.distances.clear();
+        self.disconnected.clear();
         self.last_new_at = None;
         self.cancelled = false;
     }
@@ -132,10 +141,59 @@ impl RegionSweep {
         }
     }
 
+    /// This region's terrain arrived whole: its bake is a matter of time.
+    pub fn note_settled(&mut self, handle: RegionHandle) {
+        if self.connected.contains_key(&handle) {
+            self.settled.insert(handle);
+        }
+    }
+
+    /// Last known metres from the agent; nearest bakes first.
+    pub fn note_distance(&mut self, handle: RegionHandle, meters: f32) {
+        if self.connected.contains_key(&handle) {
+            self.distances.insert(handle, meters);
+        }
+    }
+
+    /// What still needs a bake: regions with complete terrain first (their
+    /// bake is a matter of time), then nearest first, unknown distances
+    /// last. The app checks freshness in this order.
+    pub fn bake_queue(&self) -> Vec<RegionHandle> {
+        let mut queue: Vec<RegionHandle> = self.connected.keys().filter(|h| !self.baked.contains(*h)).copied().collect();
+        queue.sort_by(|a, b| match (self.settled.contains(a), self.settled.contains(b)) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            _ => match (self.distances.get(a), self.distances.get(b)) {
+                (Some(x), Some(y)) => x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            },
+        });
+        queue
+    }
+
     /// Circuits the sweep opened: the only ones it disconnects after.
     /// Preexisting regions stay connected whatever happens.
     pub fn opened_handles(&self) -> Vec<RegionHandle> {
         self.connected.keys().filter(|h| !self.preexisting.contains(*h)).copied().collect()
+    }
+
+    /// Baked regions the sweep opened whose circuits may go down right
+    /// now, instead of all at teardown: memory stays flat while the rest
+    /// streams. The app marks each one as it sends the command.
+    pub fn pending_disconnect(&self) -> Vec<RegionHandle> {
+        self.baked
+            .iter()
+            .filter(|h| !self.preexisting.contains(*h) && !self.disconnected.contains(*h))
+            .copied()
+            .collect()
+    }
+
+    pub fn note_disconnected(&mut self, handle: RegionHandle) {
+        if self.baked.contains(&handle) && !self.preexisting.contains(&handle) {
+            self.disconnected.insert(handle);
+        }
     }
 
     pub fn stop(&mut self) {
@@ -248,9 +306,61 @@ mod tests {
         let (mut sweep, now) = running();
         sweep.note_connected(8, now);
         sweep.note_baked(8);
+        sweep.note_settled(8);
+        sweep.note_distance(8, 100.0);
+        sweep.note_disconnected(8);
         sweep.start(SweepParams { radius_m: 1024.0 }, &[7, 8].into_iter().collect(), now);
         assert_eq!(sweep.far_override(), Some(1024.0));
         assert!(sweep.opened_handles().is_empty(), "both preexisting now");
+        assert!(sweep.pending_disconnect().is_empty());
+        let mut queue = sweep.bake_queue();
+        queue.sort_unstable();
+        assert_eq!(queue, vec![7u64, 8], "unsettled and unmeasured, either order");
         assert_eq!(sweep.status(now), Some(SweepStatus::Running { baked: 0, tracked: 2 }));
+    }
+
+    #[test]
+    fn baked_regions_disconnect_one_by_one_as_they_land() {
+        let (mut sweep, now) = running();
+        sweep.note_connected(8, now);
+        sweep.note_connected(9, now);
+        sweep.note_baked(7);
+        assert!(sweep.pending_disconnect().is_empty(), "preexisting never lists");
+        sweep.note_baked(8);
+        assert_eq!(sweep.pending_disconnect(), vec![8u64]);
+        sweep.note_disconnected(8);
+        assert!(sweep.pending_disconnect().is_empty(), "sent once only");
+        // a double report changes nothing
+        sweep.note_disconnected(8);
+        sweep.note_disconnected(9);
+        assert!(sweep.pending_disconnect().is_empty(), "unbaked never lists");
+        sweep.note_baked(9);
+        assert_eq!(sweep.pending_disconnect(), vec![9u64]);
+    }
+
+    #[test]
+    fn the_queue_runs_nearest_first_with_unknown_last() {
+        let (mut sweep, now) = running();
+        sweep.note_connected(8, now);
+        sweep.note_connected(9, now);
+        sweep.note_connected(10, now);
+        sweep.note_baked(9);
+        sweep.note_distance(10, 900.0);
+        sweep.note_distance(8, 100.0);
+        sweep.note_distance(7, 50.0);
+        // 9 baked out; 7 preexisting but still unbaked and nearest
+        assert_eq!(sweep.bake_queue(), vec![7u64, 8, 10]);
+        // settled regions lead even without a distance, then known
+        // distances run nearest first
+        let mut sweep2 = RegionSweep::default();
+        let t = Instant::now();
+        sweep2.start(SweepParams { radius_m: 512.0 }, &[11].into_iter().collect(), t);
+        sweep2.note_connected(12, t);
+        sweep2.note_connected(13, t);
+        sweep2.note_distance(13, 10.0);
+        sweep2.note_settled(12);
+        assert_eq!(sweep2.bake_queue(), vec![12u64, 13, 11]);
+        sweep2.note_settled(99);
+        assert!(!sweep2.bake_queue().contains(&99), "unknown regions never track");
     }
 }

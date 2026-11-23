@@ -1576,6 +1576,19 @@ pub struct App {
     sweep_ui: crate::ui::region_sweep::RegionSweepUi,
     /// A hand-started bake of the current region, polled to report it.
     pending_region_bake: Option<std::thread::JoinHandle<std::io::Result<crate::world::region_impostors::BakedRegion>>>,
+    /// The sweep's one bake at a time, with its region: its landing counts
+    /// the region baked, so its circuit drops right away.
+    pending_sweep_bake: Option<(
+        aurora_net::RegionHandle,
+        std::thread::JoinHandle<std::io::Result<crate::world::region_impostors::BakedRegion>>,
+    )>,
+    /// Sweep bakes that failed: left alone until the next sweep, instead of
+    /// a worker spawned every pass.
+    failed_sweep_bakes: HashSet<aurora_net::RegionHandle>,
+    /// When the sweep last checked freshness and dispatched a bake: every
+    /// two seconds by the clock, since the tick only runs on the social
+    /// poll's cadence and a frame count would almost never line up.
+    last_sweep_check: Option<Instant>,
     /// The cache and transcript folders being chosen (app/folders.rs).
     folders: folders::Folders,
     chat_import: chat_import::ChatImport,
@@ -2868,6 +2881,9 @@ impl App {
             region_sweep: Default::default(),
             sweep_ui: Default::default(),
             pending_region_bake: None,
+            pending_sweep_bake: None,
+            failed_sweep_bakes: HashSet::new(),
+            last_sweep_check: None,
             folders: Default::default(),
             settings_backup: Default::default(),
             stream_list: Default::default(),
@@ -3913,6 +3929,8 @@ impl App {
             .collect();
         self.region_sweep
             .start(crate::world::region_sweep::SweepParams { radius_m }, &connected, Instant::now());
+        self.failed_sweep_bakes.clear();
+        self.last_sweep_check = None;
         self.panels.region_sweep = true;
         log::info!("region sweep: connecting neighbours within {radius_m} m");
     }
@@ -3949,6 +3967,75 @@ impl App {
             && baked
                 .age_at(std::time::SystemTime::now())
                 .is_some_and(|age| age <= crate::world::region_sweep::FRESH_AGE)
+    }
+
+    /// Count the queued regions whose file is already fresh: the sweep
+    /// never re-bakes what the scene already keeps.
+    fn sweep_freshness_pass(&mut self) {
+        let queue = self.region_sweep.bake_queue();
+        let mut fresh = 0;
+        for handle in &queue {
+            if self.sweep_file_fresh(*handle) {
+                self.region_sweep.note_baked(*handle);
+                fresh += 1;
+            }
+        }
+        log::debug!("region sweep: tracked={} fresh={} this pass", queue.len(), fresh);
+    }
+
+    /// Bake the queue's head: the first region with no fresh file whose
+    /// ground is in, nearest first. One bake at a time keeps memory flat
+    /// while the rest streams; its landing drops the circuit below.
+    fn sweep_dispatch_next_bake(&mut self) {
+        use crate::world::region_impostors::{LOD_FULL_DISTANCE_M, lod_params, spawn_bake_and_save};
+        if self.pending_sweep_bake.is_some() {
+            return;
+        }
+        let Some(store) = self.world.cache_dir.clone() else { return };
+        for handle in self.region_sweep.bake_queue() {
+            if self.failed_sweep_bakes.contains(&handle) {
+                continue;
+            }
+            // Still streaming in: a later pass bakes it once its ground
+            // arrives. Settled regions sort first, so the first ready one
+            // is the nearest one that is in.
+            if !self.world.impostor_bake_ready(handle) {
+                continue;
+            }
+            let distance = self.sweep_distance(handle).unwrap_or(LOD_FULL_DISTANCE_M);
+            let params = lod_params(distance);
+            let Some(req) = self.world.impostor_bake_request(handle, params.ground_band) else {
+                continue;
+            };
+            log::info!("region sweep: baking {handle:#x} from {distance:.0} m");
+            self.pending_sweep_bake = Some((handle, spawn_bake_and_save(store, req, params)));
+            return;
+        }
+    }
+
+    /// A sweep bake that landed on its worker: count it, so its circuit
+    /// drops right away. A failed one stays out of this sweep's way; the
+    /// next sweep tries again.
+    fn poll_sweep_bake(&mut self) {
+        let finished = self.pending_sweep_bake.as_ref().is_some_and(|(_, bake)| bake.is_finished());
+        if !finished {
+            return;
+        }
+        let (handle, bake) = self.pending_sweep_bake.take().expect("polled sweep bake");
+        match bake.join() {
+            Ok(Ok(baked)) => {
+                log::info!("region sweep: baked {handle:#x}: {} triangles", baked.triangles);
+                self.region_sweep.note_baked(handle);
+            }
+            Ok(Err(e)) => {
+                log::warn!("region sweep: bake of {handle:#x} failed: {e}");
+                self.failed_sweep_bakes.insert(handle);
+            }
+            Err(_) => {
+                log::warn!("region sweep: bake worker for {handle:#x} panicked");
+                self.failed_sweep_bakes.insert(handle);
+            }
+        }
     }
 
     /// Bake the current region right now, for testing and after building:
@@ -3998,13 +4085,24 @@ impl App {
         }
     }
 
+    /// Metres from the agent to this region's middle, for nearest-first
+    /// bakes.
+    fn sweep_distance(&self, handle: aurora_net::RegionHandle) -> Option<f32> {
+        let region = self.world.regions.get(&handle)?;
+        let offset = self.world.region_offset(handle)?;
+        let middle = offset + Vec3::new(region.heightmap.size_x as f32 / 2.0, region.heightmap.size_y as f32 / 2.0, 0.0);
+        Some((middle - self.world.agent.position).length())
+    }
+
     /// One frame of an active sweep: track the newcomers in radius, count
-    /// the fresh files, and tear down on completion, timeout or cancel.
-    /// Freshness is checked every two seconds, not every frame: each check
-    /// reads the disk.
+    /// the fresh files nearest first, drop each baked circuit as its file
+    /// lands, and tear down on completion, timeout or cancel. Freshness is
+    /// checked every two seconds, not every frame: each check reads the
+    /// disk.
     fn tick_region_sweep(&mut self) {
         use crate::world::region_sweep::SweepStatus;
         self.poll_region_bake();
+        self.poll_sweep_bake();
         if !self.region_sweep.is_active() {
             return;
         }
@@ -4019,15 +4117,28 @@ impl App {
             .collect();
         for handle in in_radius {
             self.region_sweep.note_connected(handle, now);
-        }
-        if self.frame_count.is_multiple_of(120) {
-            let tracked: Vec<aurora_net::RegionHandle> = self.world.regions.keys().copied().collect();
-            for handle in tracked {
-                if self.sweep_file_fresh(handle) {
-                    self.region_sweep.note_baked(handle);
-                }
+            if let Some(meters) = self.sweep_distance(handle) {
+                self.region_sweep.note_distance(handle, meters);
+            }
+            let settled = self
+                .world
+                .regions
+                .get(&handle)
+                .is_some_and(|r| r.heightmap.received_fraction() >= 1.0);
+            if settled {
+                self.region_sweep.note_settled(handle);
             }
         }
+        // By the clock, not the frame count: this tick only runs on the
+        // social poll's cadence, so a frame multiple would almost never
+        // line up. Each pass reads files from the disk, hence the pause.
+        let check_due = self.last_sweep_check.is_none_or(|at| at.elapsed() >= Duration::from_secs(2));
+        if check_due {
+            self.last_sweep_check = Some(Instant::now());
+            self.sweep_freshness_pass();
+            self.sweep_dispatch_next_bake();
+        }
+        self.disconnect_landed_sweep_regions();
         let Some(status) = self.region_sweep.status(now) else { return };
         if !status.finished() {
             return;
@@ -4058,10 +4169,34 @@ impl App {
         }
     }
 
-    /// Stop the sweep and disconnect what it opened: preexisting regions
-    /// stay connected. The per-frame sync re-arms the neighbour refusal.
+    /// Close the baked regions whose circuits may go down right now,
+    /// instead of all at teardown: memory stays flat while the rest
+    /// streams. Preexisting regions never list.
+    fn disconnect_landed_sweep_regions(&mut self) {
+        let landed = self.region_sweep.pending_disconnect();
+        if landed.is_empty() {
+            return;
+        }
+        log::info!("region sweep: disconnecting {} baked regions: {landed:X?}", landed.len());
+        // Through the app's send: the demo answers it like the grid's
+        // closed circuits, on the grid the session closes them.
+        self.send(aurora_net::NetCommand::CloseNeighbourCircuits(landed.clone()));
+        for handle in landed {
+            self.region_sweep.note_disconnected(handle);
+        }
+    }
+
+    /// Stop the sweep and disconnect what is still open: preexisting
+    /// regions stay connected, and whatever the eager path already sent
+    /// stays sent (it is marked as it goes). The per-frame sync re-arms
+    /// the neighbour refusal.
     fn end_region_sweep(&mut self) {
-        let opened = self.region_sweep.opened_handles();
+        let opened: Vec<aurora_net::RegionHandle> = self
+            .region_sweep
+            .opened_handles()
+            .into_iter()
+            .filter(|h| self.region_sweep.pending_disconnect().contains(h))
+            .collect();
         if !opened.is_empty() {
             log::info!("region sweep: disconnecting {} regions it opened: {opened:X?}", opened.len());
             // Through the app's send: the demo answers it like the grid's
