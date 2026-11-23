@@ -254,14 +254,7 @@ impl RegionTour {
     /// The app's main region this tick, with its settle signals: arrival is
     /// the main region becoming the target, and any other change is the
     /// user taking over, which cancels the tour.
-    pub fn note_progress(
-        &mut self,
-        main: Option<RegionHandle>,
-        ground_done: bool,
-        objects: usize,
-        textures_idle: bool,
-        now: Instant,
-    ) {
+    pub fn note_progress(&mut self, main: Option<RegionHandle>, ground_done: bool, objects: usize, textures_idle: bool, now: Instant) {
         if !self.is_active() || self.mapping() {
             return;
         }
@@ -467,7 +460,11 @@ mod tests {
     fn running_two() -> (RegionTour, Instant) {
         let (mut tour, now) = mapping(TourParams { radius_m: 512.0 });
         tour.set_targets(vec![target("Alpha", 7), target("Beta", 8), target("", 9), target("Alpha", 7)]);
-        assert_eq!(tour.status(now), Some(TourStatus::Mapping { found: 2 }), "empty and duplicate names drop out");
+        assert_eq!(
+            tour.status(now),
+            Some(TourStatus::Mapping { found: 2 }),
+            "empty and duplicate names drop out"
+        );
         tour.check_timeouts(now + MAPPING_PERIOD);
         assert_eq!(
             tour.needs_teleport(),
@@ -496,8 +493,16 @@ mod tests {
         assert_eq!(tour.take_bake_turn(t + Duration::from_secs(3)), None, "nothing steady yet");
         settle(&mut tour, 7, 3, t + Duration::from_secs(4));
         settle(&mut tour, 7, 3, t + Duration::from_secs(5));
-        assert_eq!(tour.take_bake_turn(t + Duration::from_secs(9)), None, "four steady seconds are not enough");
-        assert_eq!(tour.take_bake_turn(t + Duration::from_secs(10)), Some(7), "steady for the quiet period");
+        assert_eq!(
+            tour.take_bake_turn(t + Duration::from_secs(9)),
+            None,
+            "four steady seconds are not enough"
+        );
+        assert_eq!(
+            tour.take_bake_turn(t + Duration::from_secs(10)),
+            Some(7),
+            "steady for the quiet period"
+        );
         tour.note_baked();
         assert_eq!(tour.needs_teleport().map(|(name, _)| name), Some("Beta".to_owned()));
         assert_eq!(
@@ -516,7 +521,11 @@ mod tests {
         // A burst of objects restarts the clock.
         settle(&mut tour, 7, 9, t + Duration::from_secs(2));
         settle(&mut tour, 7, 9, t + Duration::from_secs(3));
-        assert_eq!(tour.take_bake_turn(t + Duration::from_secs(7)), None, "only five steady seconds needed");
+        assert_eq!(
+            tour.take_bake_turn(t + Duration::from_secs(7)),
+            None,
+            "only five steady seconds needed"
+        );
         settle(&mut tour, 7, 9, t + Duration::from_secs(8));
         assert_eq!(tour.take_bake_turn(t + Duration::from_secs(8)), Some(7));
         // Back to queued for the next stop: unbake it and fail its teleport.
@@ -567,10 +576,7 @@ mod tests {
         assert_eq!(tour.needs_teleport().map(|(name, _)| name), Some("Beta".to_owned()));
         assert_eq!(tour.failed(), 1);
         // The overall budget ends even a healthy walk.
-        assert_eq!(
-            tour.status(t + TIMEOUT),
-            Some(TourStatus::TimedOut { baked: 0, total: 2 })
-        );
+        assert_eq!(tour.status(t + TIMEOUT), Some(TourStatus::TimedOut { baked: 0, total: 2 }));
     }
 
     #[test]
@@ -588,10 +594,7 @@ mod tests {
         assert_eq!(tour.status(t).expect("running").fraction(), 0.0);
         assert!(matches!(tour.status(t), Some(TourStatus::Running { .. })));
         tour.cancel();
-        assert_eq!(
-            tour.status(t),
-            Some(TourStatus::Cancelled { baked: 0, total: 2 })
-        );
+        assert_eq!(tour.status(t), Some(TourStatus::Cancelled { baked: 0, total: 2 }));
         assert!(matches!(tour.status(t), Some(TourStatus::Cancelled { .. })));
     }
 }
