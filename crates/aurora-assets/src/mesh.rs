@@ -533,6 +533,78 @@ pub fn section_bytes(asset: &[u8], range: (usize, usize)) -> Option<&[u8]> {
     asset.get(range.0..range.0.checked_add(range.1)?)
 }
 
+/// One face of a synthetic mesh asset for tests and the demo: positions in
+/// metres, optional normals, triangle list. Quantized like an uploaded mesh.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FixtureFace {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Option<Vec<[f32; 3]>>,
+    pub indices: Vec<u16>,
+}
+
+/// A minimal mesh asset holding only a `low_lod` section with these faces,
+/// for tests and the demo's mesh neighbour: header plus one zlib section.
+/// Never upload this (no medium/high LOD, no skin, nil creator); the baker
+/// reads it like any cached mesh.
+pub fn fixture_low_lod(faces: &[FixtureFace]) -> Vec<u8> {
+    use aurora_llsd::{Llsd, llsd_map, to_binary};
+    use flate2::{Compression, write::ZlibEncoder};
+    use std::io::Write;
+    fn quantize(v: f32, min: f32, range: f32) -> u16 {
+        if range <= 0.0 {
+            return 0;
+        }
+        (((v - min) / range * 65535.0).round().clamp(0.0, 65535.0)) as u16
+    }
+    let mut submeshes = Vec::with_capacity(faces.len());
+    for face in faces {
+        let mut min = [f32::INFINITY; 3];
+        let mut max = [f32::NEG_INFINITY; 3];
+        for p in &face.positions {
+            for ((mn, mx), v) in min.iter_mut().zip(max.iter_mut()).zip(p.iter()) {
+                *mn = (*mn).min(*v);
+                *mx = (*mx).max(*v);
+            }
+        }
+        let range: [f32; 3] = std::array::from_fn(|k| max[k] - min[k]);
+        let mut pos = Vec::with_capacity(face.positions.len() * 3);
+        for p in &face.positions {
+            for ((mn, r), v) in min.iter().zip(range.iter()).zip(p.iter()) {
+                pos.extend_from_slice(&quantize(*v, *mn, *r).to_le_bytes());
+            }
+        }
+        let mut map = llsd_map! {
+            "Position" => Llsd::Binary(pos),
+            "PositionDomain" => llsd_map! {
+                "Min" => Llsd::Array(min.iter().map(|&v| Llsd::Real(v as f64)).collect()),
+                "Max" => Llsd::Array(max.iter().map(|&v| Llsd::Real(v as f64)).collect()),
+            },
+            "TriangleList" => Llsd::Binary(face.indices.iter().flat_map(|i| i.to_le_bytes()).collect()),
+        };
+        if let Some(normals) = &face.normals {
+            let mut enc = Vec::with_capacity(normals.len() * 3);
+            for n in normals {
+                for v in n.iter() {
+                    enc.extend_from_slice(&quantize(v * 0.5 + 0.5, 0.0, 1.0).to_le_bytes());
+                }
+            }
+            map.insert("Normal".to_string(), Llsd::Binary(enc));
+        }
+        submeshes.push(map);
+    }
+    let mut e = ZlibEncoder::new(Vec::new(), Compression::default());
+    e.write_all(&to_binary(&Llsd::Array(submeshes))).expect("zlib of a fixture mesh");
+    let section = e.finish().expect("zlib of a fixture mesh");
+    let header = to_binary(&llsd_map! {
+        "version" => 1,
+        "creator" => uuid::Uuid::nil(),
+        "low_lod" => llsd_map!{ "offset" => 0, "size" => section.len() as i32 },
+    });
+    let mut asset = header;
+    asset.extend_from_slice(&section);
+    asset
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -556,6 +628,34 @@ mod tests {
 
     fn domain(min: &[f64], max: &[f64]) -> Llsd {
         llsd_map! { "Min" => arr(min), "Max" => arr(max) }
+    }
+
+    #[test]
+    fn fixture_low_lod_round_trips() {
+        let asset = fixture_low_lod(&[
+            FixtureFace {
+                positions: vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 3.0, 0.0]],
+                normals: Some(vec![[0.0, 0.0, 1.0]; 3]),
+                indices: vec![0, 1, 2],
+            },
+            FixtureFace {
+                positions: vec![[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]],
+                normals: None,
+                indices: vec![0, 1, 2, 0, 2, 3],
+            },
+        ]);
+        let header = parse_mesh_header(&asset).expect("the fixture parses");
+        assert_eq!(header.actual_lod(1), Some(1));
+        assert_eq!(header.actual_lod(3), Some(1), "low stands in for high");
+        let section = section_bytes(&asset, header.lods[1].expect("low lod")).expect("the section");
+        let faces = decode_mesh_lod(section).expect("the section decodes");
+        assert_eq!(faces.len(), 2);
+        assert_eq!(faces[0].positions[1][0], 2.0);
+        assert_eq!(faces[0].positions[2][1], 3.0);
+        assert!((faces[0].normals[0][2] - 1.0).abs() < 0.01);
+        assert_eq!(faces[0].indices, vec![0, 1, 2]);
+        assert!(faces[1].normals.is_empty(), "no normals encoded");
+        assert_eq!(faces[1].indices.len(), 6);
     }
 
     #[test]

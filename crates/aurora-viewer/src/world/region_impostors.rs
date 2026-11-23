@@ -194,11 +194,14 @@ pub fn save(store: &Path, region: &BakedRegion) -> std::io::Result<()> {
 //
 // The baker reduces a connected region to a decorative mesh: the terrain
 // sampled on a coarse grid, coloured by its composition value, plus one box
-// per static object near the ground, coloured by its face colour. Boxes keep
-// no texture, mesh or sculpt: the impostor only needs a recognizable mass,
-// and no asset id ever enters the payload (a sealed render cache needs no
-// export permission check). All inputs are owned snapshots, so the bake runs
-// on a worker thread and only touches the disk once it is done.
+// per static object near the ground, coloured by its face colour — and the
+// decimated low LOD of mesh objects whose asset sits in the local cache,
+// coloured per submesh by its face colour. Meshes keep no texture, UV,
+// material or id: the asset id only fetches, the payload only holds vertex
+// colours, so the 2026-11-22 no-export-filter decision covers decimated mesh
+// vertices under these exact constraints (lossy, non-reconstructible, never a
+// user-facing file). All inputs are owned snapshots, so the bake runs on a
+// worker thread and only touches the disk once it is done.
 
 use super::objects::{ObjKey, Object, ObjectStore};
 use super::terrain::{Composition, Heightmap};
@@ -218,6 +221,10 @@ pub struct BakeParams {
     pub ground_band: f32,
     /// Never more object boxes than this; the biggest stay.
     pub max_objects: usize,
+    /// Triangles of decimated mesh geometry per object (stride-decimated low
+    /// LOD, biggest objects first); boxes keep whatever the meshes leave of
+    /// the object half of `max_tris`.
+    pub mesh_tris_per_object: u32,
 }
 
 impl Default for BakeParams {
@@ -227,6 +234,7 @@ impl Default for BakeParams {
             max_tris: 40_000,
             ground_band: 100.0,
             max_objects: 512,
+            mesh_tris_per_object: 150,
         }
     }
 }
@@ -249,6 +257,7 @@ pub fn lod_params(distance_m: f32) -> BakeParams {
             max_tris: 10_000,
             ground_band: BakeParams::default().ground_band,
             max_objects: 128,
+            mesh_tris_per_object: 40,
         }
     }
 }
@@ -265,6 +274,19 @@ pub struct BakeBox {
     pub color: [f32; 4],
 }
 
+/// One mesh object as the baker sees it: owned decoded low-LOD faces plus the
+/// face colour of each submesh (index-aligned, clamped to the last entry).
+/// The mesh asset id fetched the faces and never enters the payload.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BakeMesh {
+    pub position: [f32; 3],
+    /// glam order (x, y, z, w).
+    pub rotation: [f32; 4],
+    pub scale: [f32; 3],
+    pub colors: Vec<[f32; 4]>,
+    pub faces: Vec<aurora_assets::mesh::MeshFace>,
+}
+
 /// Everything a bake needs, owned: heights row by row, the composition of
 /// the RegionHandshake, and the object snapshots of `snapshot_object`.
 #[derive(Clone, Debug, PartialEq)]
@@ -279,6 +301,7 @@ pub struct BakeRequest {
     pub origin: (f64, f64),
     pub water_height: f32,
     pub boxes: Vec<BakeBox>,
+    pub meshes: Vec<BakeMesh>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -487,10 +510,10 @@ fn world_transform(store: &ObjectStore, idx: usize) -> Option<(Vec3, Quat)> {
     None
 }
 
-/// The snapshot of one object for the baker, or `None` when it bakes to
-/// nothing: filtered out, misplaced, or further than `band` above or below
-/// the ground it stands on.
-pub fn snapshot_object(store: &ObjectStore, idx: usize, hm: &Heightmap, band: f32) -> Option<BakeBox> {
+/// Where one object stands for the baker: its world placement, or `None`
+/// when it bakes to nothing (filtered out, misplaced, or further than `band`
+/// above or below the ground it stands on).
+fn placement(store: &ObjectStore, idx: usize, hm: &Heightmap, band: f32) -> Option<(Vec3, Quat)> {
     let o = store.get(idx)?;
     if !bakeable_shape(o) {
         return None;
@@ -502,6 +525,16 @@ pub fn snapshot_object(store: &ObjectStore, idx: usize, hm: &Heightmap, band: f3
     if (pos.z - hm.sample(pos.x, pos.y)).abs() > band {
         return None;
     }
+    Some((pos, rot))
+}
+
+/// The snapshot of one object for the baker, or `None` when it bakes to
+/// nothing (see `placement`). Mesh objects keep their box here: the request
+/// builder snapshots the cached ones as meshes first and only asks for the
+/// boxes of the rest.
+pub fn snapshot_object(store: &ObjectStore, idx: usize, hm: &Heightmap, band: f32) -> Option<BakeBox> {
+    let o = store.get(idx)?;
+    let (pos, rot) = placement(store, idx, hm, band)?;
     // Trees carry no texture entry: a fixed leaf green reads as vegetation.
     // Anything else keeps its face colour, which is a plain colour, not an
     // asset id.
@@ -517,6 +550,112 @@ pub fn snapshot_object(store: &ObjectStore, idx: usize, hm: &Heightmap, band: f3
         rotation: rot.to_array(),
         scale: o.scale.to_array(),
         color,
+    })
+}
+
+/// Biggest mesh cache file the baker opens: low LODs are small, and anything
+/// larger falls back to its box. Bounds the snapshot thread's reads for a
+/// downtown region.
+const MAX_MESH_FILE_BYTES: u64 = 1024 * 1024;
+/// Most mesh snapshots per bake request, biggest objects first: bounds the
+/// snapshot thread's reads, and the triangle budget keeps about this many
+/// anyway. The rest fall back to their boxes.
+pub const MAX_MESH_SNAPSHOTS: usize = 128;
+/// Most triangles decoded per mesh object: the stride pass keeps a tenth of
+/// this at most, so decoding more only burns time.
+const MAX_MESH_DECODE_TRIS: usize = 2048;
+
+/// The parts of a mesh cache file, by their start in the asset: a whole asset
+/// is one part at zero. Mirrors `scene::mesh_bytes` (canonical there), failing
+/// safe — any mismatch bakes the object's box — without depending on the scene.
+fn mesh_cache_sections(file: &[u8]) -> Option<Vec<(u64, &[u8])>> {
+    const MAGIC: &[u8; 4] = b"AMSH";
+    if !file.starts_with(MAGIC) {
+        return (!file.is_empty()).then(|| vec![(0, file)]);
+    }
+    let mut at = MAGIC.len() + 1;
+    let take = |at: &mut usize, n: usize| -> Option<&[u8]> {
+        let bytes = file.get(*at..at.checked_add(n)?)?;
+        *at += n;
+        Some(bytes)
+    };
+    if file.get(MAGIC.len()) != Some(&1) {
+        return None;
+    }
+    let mut count = u32::from_le_bytes(take(&mut at, 4)?.try_into().ok()?) as usize;
+    if count == 0 || count > 64 {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(count);
+    while count > 0 {
+        count -= 1;
+        let start = u64::from_le_bytes(take(&mut at, 8)?.try_into().ok()?);
+        let len = u64::from_le_bytes(take(&mut at, 8)?.try_into().ok()?) as usize;
+        parts.push((start, take(&mut at, len)?));
+    }
+    Some(parts)
+}
+
+/// The snapshot of one mesh object for the baker: the decoded low LOD from
+/// the local mesh cache, or `None` when the object is not a mesh, its asset
+/// is missing, or anything about the file looks off — the caller then bakes
+/// its box. The asset id fetches the bytes and never leaves this function.
+pub fn snapshot_mesh(store: &ObjectStore, idx: usize, hm: &Heightmap, band: f32, mesh_dir: &std::path::Path) -> Option<BakeMesh> {
+    use aurora_assets::mesh::{decode_mesh_lod, parse_mesh_header};
+    let o = store.get(idx)?;
+    let sculpt = o.visual_volume().sculpt.filter(|s| s.is_mesh())?;
+    if sculpt.texture.is_nil() {
+        return None;
+    }
+    let (pos, rot) = placement(store, idx, hm, band)?;
+    let path = crate::cache::path(mesh_dir, "mesh", &sculpt.texture, "mesh");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_MESH_FILE_BYTES) {
+        return None;
+    }
+    let file = crate::cache::read(&path).ok()?;
+    let parts = mesh_cache_sections(&file)?;
+    let first = parts.iter().find(|(start, _)| *start == 0)?.1;
+    let header = parse_mesh_header(first).ok()?;
+    // Low or lowest only: a bake never fetches medium or high.
+    let lod = header.actual_lod(1)?;
+    if lod > 1 {
+        return None;
+    }
+    let (start, len) = header.lods[lod]?;
+    if len == 0 {
+        return None;
+    }
+    let section = parts.iter().find_map(|(s, p)| {
+        let s = *s as usize;
+        (s <= start && s + p.len() >= start + len).then(|| &p[start - s..start - s + len])
+    })?;
+    let faces = decode_mesh_lod(section).ok()?;
+    let mut kept = Vec::new();
+    let mut tris = 0;
+    for face in faces {
+        let face_tris = face.indices.len() / 3;
+        if face_tris == 0 || face.positions.is_empty() {
+            continue;
+        }
+        if tris + face_tris > MAX_MESH_DECODE_TRIS {
+            break;
+        }
+        tris += face_tris;
+        kept.push(face);
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    let mut colors = Vec::with_capacity(kept.len());
+    for i in 0..kept.len() {
+        colors.push(o.visual_texture_face(i).color);
+    }
+    Some(BakeMesh {
+        position: pos.to_array(),
+        rotation: rot.to_array(),
+        scale: o.scale.to_array(),
+        colors,
+        faces: kept,
     })
 }
 
@@ -697,11 +836,107 @@ fn box_volume(b: &BakeBox) -> f32 {
     (b.scale[0] * b.scale[1] * b.scale[2]).abs()
 }
 
+fn mesh_volume(m: &BakeMesh) -> f32 {
+    (m.scale[0] * m.scale[1] * m.scale[2]).abs()
+}
+
+/// Append a decimated mesh object: every Nth triangle of each submesh, within
+/// `budget` triangles for the object, in world space with the submesh's face
+/// colour. Asset normals ride along when present, else the world's geometric
+/// normal. Unused vertices stay out. Returns the triangles added.
+fn push_mesh(mesh: &mut BakedMesh, m: &BakeMesh, budget: u32) -> u32 {
+    if budget == 0 {
+        return 0;
+    }
+    let pos = Vec3::from_array(m.position);
+    let rot = Quat::from_array(m.rotation).normalize();
+    let scale = Vec3::from_array(m.scale);
+    if !rot.is_finite() || !scale.is_finite() || scale.min_element() <= 0.0 {
+        return 0;
+    }
+    let total: usize = m.faces.iter().map(|f| f.indices.len() / 3).sum();
+    if total == 0 {
+        return 0;
+    }
+    let fallback_color = [1.0f32; 4];
+    let mut added = 0u32;
+    for (face_no, face) in m.faces.iter().enumerate() {
+        if added >= budget {
+            break;
+        }
+        let face_tris = face.indices.len() / 3;
+        if face_tris == 0 {
+            continue;
+        }
+        // Proportional share of the object budget, at least one triangle.
+        let keep = (budget as usize * face_tris / total.max(1)).max(1).min(face_tris);
+        let stride = face_tris.div_ceil(keep).max(1);
+        let face_color = m.colors.get(face_no).or(m.colors.last()).copied().unwrap_or(fallback_color);
+        let color = [
+            to_u8_channel(face_color[0]),
+            to_u8_channel(face_color[1]),
+            to_u8_channel(face_color[2]),
+            to_u8_channel(face_color[3]),
+        ];
+        let world_of = |index: u16| pos + rot * (Vec3::from_array(face.positions[index as usize]) * scale);
+        if face.normals.len() == face.positions.len() {
+            // Smooth: share vertices, rotate the asset normals.
+            let mut remap: Vec<Option<u32>> = vec![None; face.positions.len()];
+            for tri in face.indices.as_chunks::<3>().0.iter().step_by(stride) {
+                if added >= budget {
+                    break;
+                }
+                let mut vs = [0u32; 3];
+                for (k, index) in tri.iter().enumerate() {
+                    let vi = *index as usize;
+                    if let Some(v) = remap.get(vi).copied().flatten() {
+                        vs[k] = v;
+                        continue;
+                    }
+                    let n = face.normals[vi];
+                    let v = mesh.verts.len() as u32;
+                    mesh.verts.push(BakedVert {
+                        pos: world_of(*index).to_array(),
+                        normal: (rot * Vec3::from_array(n)).normalize_or_zero().to_array(),
+                        color,
+                    });
+                    remap[vi] = Some(v);
+                    vs[k] = v;
+                }
+                mesh.indices.extend_from_slice(&vs);
+                added += 1;
+            }
+        } else {
+            // Flat: fresh vertices per triangle carry its geometric normal.
+            for tri in face.indices.as_chunks::<3>().0.iter().step_by(stride) {
+                if added >= budget {
+                    break;
+                }
+                let (a, b, c) = (world_of(tri[0]), world_of(tri[1]), world_of(tri[2]));
+                let normal = (b - a).cross(c - a).normalize_or_zero().to_array();
+                let base = mesh.verts.len() as u32;
+                for p in [a, b, c] {
+                    mesh.verts.push(BakedVert {
+                        pos: p.to_array(),
+                        normal,
+                        color,
+                    });
+                }
+                mesh.indices.extend_from_slice(&[base, base + 1, base + 2]);
+                added += 1;
+            }
+        }
+    }
+    added
+}
+
 /// Reduce a region to its impostor mesh, or `None` when the request itself
 /// is unusable (no size, heights that do not fill it, a bad water level).
-/// The mesh never holds more than `params.max_tris` triangles: boxes keep up
-/// to half the budget, biggest first, and the terrain step doubles until the
-/// rest fits.
+/// The mesh never holds more than `params.max_tris` triangles: objects keep
+/// up to half the budget — decimated meshes first, biggest first, then boxes
+/// with whatever remains — and the terrain step doubles until the rest fits.
+/// The layout is unchanged by meshes (positions, normals, colours), so the
+/// payload version stays put and old files keep decoding.
 pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<BakedRegion> {
     if req.size.0 == 0 || req.size.1 == 0 {
         return None;
@@ -736,21 +971,26 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<BakedRegion> {
         .collect();
     boxes.sort_by(|a, b| box_volume(b).partial_cmp(&box_volume(a)).unwrap_or(std::cmp::Ordering::Equal));
     boxes.truncate(params.max_objects);
-    let box_budget = params.max_tris / 2;
-    let mut kept = Vec::new();
-    let mut kept_tris = 0;
-    for b in boxes {
-        if kept_tris + 12 > box_budget {
-            break;
-        }
-        kept.push(b);
-        kept_tris += 12;
-    }
+    let mut meshes: Vec<&BakeMesh> = req.meshes.iter().collect();
+    meshes.sort_by(|a, b| mesh_volume(b).partial_cmp(&mesh_volume(a)).unwrap_or(std::cmp::Ordering::Equal));
+    let object_budget = params.max_tris / 2;
+    let mut kept_tris = 0u32;
     let mut step = params.terrain_step.max(1);
     let mesh = loop {
         let mut mesh = bake_terrain(&hm, &comp, req.water_height, step);
-        for b in &kept {
+        for m in &meshes {
+            let left = object_budget.saturating_sub(kept_tris);
+            if left == 0 {
+                break;
+            }
+            kept_tris += push_mesh(&mut mesh, m, params.mesh_tris_per_object.min(left));
+        }
+        for b in &boxes {
+            if kept_tris + 12 > object_budget {
+                break;
+            }
             push_box(&mut mesh, b);
+            kept_tris += 12;
         }
         if mesh.triangles() <= params.max_tris || step >= req.size.0.max(req.size.1).max(1) {
             break mesh;
@@ -972,6 +1212,7 @@ mod baker_tests {
             origin: (256000.0, 256000.0),
             water_height: 20.0,
             boxes,
+            meshes: Vec::new(),
         }
     }
 
@@ -1128,6 +1369,157 @@ mod baker_tests {
         assert!(payload.windows(id.len()).all(|w| w != id), "no asset id in the payload");
     }
 
+    fn fixture_faces() -> Vec<aurora_assets::mesh::MeshFace> {
+        use aurora_assets::mesh::{FixtureFace, decode_mesh_lod, fixture_low_lod, parse_mesh_header, section_bytes};
+        let asset = fixture_low_lod(&[
+            FixtureFace {
+                positions: vec![[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [4.0, 4.0, 0.0], [0.0, 4.0, 0.0]],
+                normals: Some(vec![[0.0, 0.0, 1.0]; 4]),
+                indices: vec![0, 1, 2, 0, 2, 3],
+            },
+            FixtureFace {
+                positions: vec![[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [0.0, 1.0, 1.0]],
+                normals: None,
+                indices: vec![0, 1, 2],
+            },
+        ]);
+        let header = parse_mesh_header(&asset).expect("the fixture parses");
+        let lod = header.actual_lod(1).expect("low lod");
+        let (start, len) = header.lods[lod].expect("low range");
+        decode_mesh_lod(section_bytes(&asset, (start, len)).expect("the section")).expect("the fixture decodes")
+    }
+
+    fn test_mesh(scale: f32, colors: Vec<[f32; 4]>) -> BakeMesh {
+        BakeMesh {
+            position: [10.0, 10.0, 22.0],
+            rotation: Quat::IDENTITY.to_array(),
+            scale: [scale, scale, scale],
+            colors,
+            faces: fixture_faces(),
+        }
+    }
+
+    #[test]
+    fn meshes_decimate_proportionally_and_transform_to_world() {
+        // Two faces, three triangles: the smooth quad keeps both, the flat
+        // triangle keeps its one, within a budget of two only one each stays.
+        let faces = fixture_faces();
+        let mut mesh = BakedMesh::default();
+        let m = BakeMesh {
+            position: [10.0, 10.0, 22.0],
+            rotation: Quat::IDENTITY.to_array(),
+            scale: [2.0, 2.0, 2.0],
+            colors: vec![[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]],
+            faces,
+        };
+        let added = push_mesh(&mut mesh, &m, 2);
+        assert_eq!(added, 2);
+        // The quad's first triangle and the flat triangle, scaled by two.
+        assert_eq!(mesh.verts.len(), 3 + 3);
+        let red = [255, 0, 0, 255];
+        let green = [0, 255, 0, 255];
+        assert!(mesh.verts.iter().take(3).all(|v| v.color == red));
+        assert!(mesh.verts.iter().skip(3).all(|v| v.color == green));
+        // Fixture (4, 0, 0) lands at (18, 10, 22): scaled, then placed.
+        assert!(mesh.verts.iter().any(|v| v.pos == [18.0, 10.0, 22.0]));
+        // Asset normals ride along where present.
+        assert!(mesh.verts.iter().take(3).all(|v| (v.normal[2] - 1.0).abs() < 0.01));
+        // The flat triangle's geometric normal faces up.
+        assert!(mesh.verts.iter().skip(3).all(|v| (v.normal[2] - 1.0).abs() < 1e-5));
+    }
+
+    #[test]
+    fn smooth_faces_share_vertices_flat_ones_do_not() {
+        let mut mesh = BakedMesh::default();
+        let m = test_mesh(1.0, vec![[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]]);
+        let added = push_mesh(&mut mesh, &m, 150);
+        assert_eq!(added, 3);
+        // The smooth quad shares its middle edge (4 verts, not 6).
+        assert_eq!(mesh.verts.len(), 4 + 3);
+        assert_eq!(mesh.indices.len(), 9);
+        assert!(mesh.indices.iter().all(|&i| (i as usize) < mesh.verts.len()));
+    }
+
+    #[test]
+    fn meshes_come_before_boxes_in_half_the_budget() {
+        // 24 terrain triangles (8 grid + 16 skirt) at step 32, like the box
+        // budget test: a budget of 28 leaves 14 for objects, so the 3-tri
+        // mesh fits and the 12-tri box does not — with no step doubling.
+        let biggest = test_mesh(8.0, vec![[1.0, 0.0, 1.0, 1.0], [1.0, 0.0, 1.0, 1.0]]);
+        let mut req = test_request(64, 21.0, vec![test_box(1.0, [1.0, 0.0, 0.0, 1.0])]);
+        req.meshes = vec![biggest];
+        let params = BakeParams {
+            terrain_step: 32,
+            max_tris: 28,
+            ground_band: 100.0,
+            max_objects: 64,
+            mesh_tris_per_object: 150,
+        };
+        let region = bake(&req, params).expect("a bake");
+        assert_eq!(region.triangles, 24 + 3, "terrain plus the mesh, no box");
+        let mesh = decode_mesh(&region.payload).expect("the payload still decodes");
+        assert!(mesh.verts.iter().any(|v| v.color == [255, 0, 255, 255]), "the mesh stays");
+        assert!(mesh.verts.iter().all(|v| v.color != [255, 0, 0, 255]), "no room for the box");
+    }
+
+    fn mesh_update(local_id: u32, mesh_id: Uuid) -> ObjectUpdate {
+        let mut update = test_update(local_id);
+        update.volume.sculpt = Some(aurora_prim::params::SculptParams {
+            texture: mesh_id,
+            sculpt_type: aurora_prim::params::LL_SCULPT_TYPE_MESH,
+        });
+        update
+    }
+
+    fn write_mesh_fixture(dir: &std::path::Path, mesh_id: &Uuid) {
+        use aurora_assets::mesh::{FixtureFace, fixture_low_lod};
+        let asset = fixture_low_lod(&[FixtureFace {
+            positions: vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]],
+            normals: None,
+            indices: vec![0, 1, 2],
+        }]);
+        let path = crate::cache::path(dir, "mesh", mesh_id, "mesh");
+        std::fs::create_dir_all(path.parent().expect("a mesh folder")).expect("a mesh folder");
+        std::fs::write(&path, &asset).expect("the fixture file");
+    }
+
+    #[test]
+    fn snapshot_mesh_reads_the_cache_and_leaves_no_id() {
+        let mesh_id = Uuid::new_v4();
+        let dir = std::env::temp_dir().join(format!("aurora-impostor-mesh-{mesh_id}"));
+        write_mesh_fixture(&dir, &mesh_id);
+        let mut store = ObjectStore::default();
+        let idx = store.upsert(7, mesh_update(401, mesh_id));
+        let hm = flat_heights(256, 21.0);
+        let params = BakeParams::default();
+
+        let shot = snapshot_mesh(&store, idx, &hm, params.ground_band, &dir).expect("the cached mesh snapshots");
+        assert_eq!(shot.faces.len(), 1);
+        assert_eq!(shot.faces[0].indices.len(), 3);
+        // The asset id fetched the bytes and stays out of the snapshot.
+        let mut req = test_request(64, 21.0, Vec::new());
+        req.meshes = vec![shot];
+        let params = BakeParams {
+            terrain_step: 32,
+            max_tris: 10_000,
+            ground_band: 100.0,
+            max_objects: 64,
+            mesh_tris_per_object: 150,
+        };
+        let region = bake(&req, params).expect("a bake");
+        assert_eq!(region.triangles, 24 + 1, "terrain plus the mesh triangle");
+        let id: &[u8] = mesh_id.as_bytes();
+        assert!(region.payload.windows(id.len()).all(|w| w != id), "no asset id in the payload");
+
+        // A missing file falls back to nothing here (the request builder
+        // takes the box instead); a nil id never touches the disk.
+        let missing = store.upsert(7, mesh_update(402, Uuid::new_v4()));
+        assert_eq!(snapshot_mesh(&store, missing, &hm, params.ground_band, &dir), None);
+        let nil = store.upsert(7, mesh_update(403, Uuid::nil()));
+        assert_eq!(snapshot_mesh(&store, nil, &hm, params.ground_band, &dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn box_faces_point_outward() {
         let shot = BakeBox {
@@ -1174,6 +1566,7 @@ mod baker_tests {
             max_tris: 100,
             ground_band: 100.0,
             max_objects: 64,
+            mesh_tris_per_object: 150,
         };
         let region = bake(&req, params).expect("a bake");
         assert!(region.triangles <= 100, "within budget: {}", region.triangles);

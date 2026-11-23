@@ -2034,10 +2034,49 @@ impl World {
         if self.grid_name.is_empty() || !self.impostor_bake_ready(handle) {
             return None;
         }
+        let heightmap = &region.heightmap;
+        // Without a cache dir nothing below reads a mesh: the region still
+        // bakes its boxes.
+        let mesh_dir = self.cache_dir.clone();
+        // Mesh candidates biggest first: only the first snapshots read the
+        // disk; the rest fall back to their boxes below.
+        let mut candidates: Vec<usize> = self
+            .objects
+            .iter()
+            .filter(|(_, o)| o.key.region == handle && o.visual_volume().is_mesh())
+            .map(|(idx, _)| idx)
+            .collect();
+        candidates.sort_by(|a, b| {
+            let size = |idx: &usize| {
+                self.objects
+                    .get(*idx)
+                    .map(|o| (o.scale.x * o.scale.y * o.scale.z).abs())
+                    .unwrap_or(0.0)
+            };
+            size(b).partial_cmp(&size(a)).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let mut meshes = Vec::new();
         let mut boxes = Vec::new();
+        let attempted: std::collections::HashSet<usize> = candidates.iter().take(region_impostors::MAX_MESH_SNAPSHOTS).copied().collect();
         for (idx, _) in self.objects.iter().filter(|(_, o)| o.key.region == handle) {
-            if let Some(one) = region_impostors::snapshot_object(&self.objects, idx, &region.heightmap, band) {
+            if attempted.contains(&idx) {
+                continue;
+            }
+            if let Some(one) = region_impostors::snapshot_object(&self.objects, idx, heightmap, band) {
                 boxes.push(one);
+            }
+        }
+        for idx in candidates.into_iter().take(region_impostors::MAX_MESH_SNAPSHOTS) {
+            let mesh = mesh_dir
+                .as_deref()
+                .and_then(|dir| region_impostors::snapshot_mesh(&self.objects, idx, heightmap, band, dir));
+            match mesh {
+                Some(mesh) => meshes.push(mesh),
+                None => {
+                    if let Some(one) = region_impostors::snapshot_object(&self.objects, idx, heightmap, band) {
+                        boxes.push(one);
+                    }
+                }
             }
         }
         Some(region_impostors::BakeRequest {
@@ -2051,6 +2090,7 @@ impl World {
             origin: ((handle >> 32) as f64, (handle & 0xffff_ffff) as f64),
             water_height: info.water_height,
             boxes,
+            meshes,
         })
     }
 

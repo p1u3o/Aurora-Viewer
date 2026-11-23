@@ -12481,6 +12481,10 @@ impl App {
             }
             if let Some((eye, at)) = crate::demo::region_impostor_view(self.frame_count) {
                 self.camera.set_view(eye, at, &mut self.world.agent, &self.settings.camera);
+                // The captures show the neighbour and its impostor: a
+                // restored inventory floater would cover them, like the
+                // build demo closes it for its own captures.
+                self.panels.inventory = false;
             }
             if let Some((eye, at)) = crate::demo::region_sweep_view(self.frame_count) {
                 self.camera.set_view(eye, at, &mut self.world.agent, &self.settings.camera);

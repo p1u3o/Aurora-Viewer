@@ -429,6 +429,7 @@ mod tests {
                 scale: [2.0, 2.0, 2.0],
                 color: [1.0, 0.0, 0.0, 1.0],
             }],
+            meshes: Vec::new(),
         };
         let region = crate::world::region_impostors::bake(&req, BakeParams::default()).expect("a bake");
         let mesh = decode_mesh(&region.payload).expect("the payload decodes");

@@ -8780,6 +8780,83 @@ fn join_east_neighbour(world: &mut crate::world::World) {
     join_neighbour(world, HANDLE + (256_u64 << 32));
 }
 
+/// Mesh asset id of the demo cabin on the east neighbour: written to the
+/// mesh cache when the neighbour joins, so the neighbour's bake carries the
+/// cabin instead of a box.
+const DEMO_MESH_CABIN: Uuid = Uuid::from_u128(0xded00000_0000_0000_0000_000000003361);
+
+/// The demo cabin's low LOD: box walls plus a prism roof, three faces (walls
+/// and gables beige, slopes dark red), wound outward, no normals. The baker
+/// reads it like any cached mesh; the scene draws it live the same way.
+fn cabin_mesh_asset() -> Vec<u8> {
+    use aurora_assets::mesh::{FixtureFace, fixture_low_lod};
+    let walls = vec![
+        [5.0, 0.0, 0.0],
+        [5.0, 4.0, 0.0],
+        [5.0, 4.0, 2.5],
+        [5.0, 0.0, 2.5],
+        [0.0, 4.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 2.5],
+        [0.0, 4.0, 2.5],
+    ];
+    let slopes = vec![
+        [0.0, 0.0, 2.5],
+        [5.0, 0.0, 2.5],
+        [5.0, 2.0, 4.0],
+        [0.0, 2.0, 4.0],
+        [5.0, 4.0, 2.5],
+        [0.0, 4.0, 2.5],
+    ];
+    let gables = vec![
+        [0.0, 0.0, 2.5],
+        [0.0, 2.0, 4.0],
+        [0.0, 4.0, 2.5],
+        [5.0, 4.0, 2.5],
+        [5.0, 2.0, 4.0],
+        [5.0, 0.0, 2.5],
+    ];
+    fixture_low_lod(&[
+        FixtureFace {
+            positions: walls,
+            normals: None,
+            indices: vec![
+                0, 1, 2, 0, 2, 3, // +X
+                4, 5, 6, 4, 6, 7, // -X
+                1, 4, 7, 1, 7, 2, // +Y
+                5, 0, 3, 5, 3, 6, // -Y
+                4, 1, 0, 4, 0, 5, // floor
+                6, 3, 2, 6, 2, 7, // ceiling
+            ],
+        },
+        FixtureFace {
+            positions: slopes,
+            normals: None,
+            indices: vec![0, 1, 2, 0, 2, 3, 4, 5, 3, 4, 3, 2],
+        },
+        FixtureFace {
+            positions: gables,
+            normals: None,
+            indices: vec![0, 1, 2, 3, 4, 5],
+        },
+    ])
+}
+
+/// Write the cabin asset into the mesh cache before its object arrives, so
+/// both the live scene and the baker find it there like a downloaded mesh.
+fn write_cabin_mesh(world: &mut crate::world::World) {
+    let Some(dir) = world.cache_dir.clone() else { return };
+    let path = crate::cache::path(&dir, "mesh", &DEMO_MESH_CABIN, "mesh");
+    if path.exists() {
+        return;
+    }
+    let Some(parent) = path.parent() else { return };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let _ = std::fs::write(&path, cabin_mesh_asset());
+}
+
 fn join_neighbour(world: &mut crate::world::World, neighbour: u64) {
     let Some(region) = world.regions.get(&HANDLE) else { return };
     let Some(info) = &region.info else { return };
@@ -8824,9 +8901,35 @@ fn join_neighbour(world: &mut crate::world::World, neighbour: u64) {
         ExtraParams::default(),
         "",
     );
+    // A mesh cabin east of the tower: its low LOD sits in the mesh cache
+    // before it arrives, so both the live scene and the bake draw the cabin,
+    // not a box.
+    write_cabin_mesh(world);
+    let mut cabin_volume = boxp;
+    cabin_volume.sculpt = Some(aurora_prim::params::SculptParams {
+        texture: DEMO_MESH_CABIN,
+        sculpt_type: aurora_prim::params::LL_SCULPT_TYPE_MESH,
+    });
+    let mut cabin_faces = TextureEntry::default();
+    for face in cabin_faces.faces.iter_mut() {
+        face.texture = BLANK_TEXTURE;
+    }
+    cabin_faces.faces[0].color = [0.85, 0.72, 0.55, 1.0];
+    cabin_faces.faces[1].color = [0.55, 0.12, 0.10, 1.0];
+    cabin_faces.faces[2].color = [0.85, 0.72, 0.55, 1.0];
+    let cabin = prim(
+        61_003,
+        Vec3::new(95.0, 115.0, height(351.0, 115.0)),
+        Quat::IDENTITY,
+        Vec3::new(1.0, 1.0, 1.0),
+        cabin_volume,
+        Arc::new(cabin_faces),
+        ExtraParams::default(),
+        "",
+    );
     world.apply(NetEvent::ObjectUpdates {
         handle: neighbour,
-        objects: vec![hut, tower],
+        objects: vec![hut, tower, cabin],
     });
 }
 
