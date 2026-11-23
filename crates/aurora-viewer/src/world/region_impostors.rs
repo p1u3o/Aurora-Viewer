@@ -356,11 +356,23 @@ pub struct BakeImage {
     pub rgba: Vec<u8>,
 }
 
+/// update_flags bit for phantom prims (llprimitive.h PRIM_PHANTOM; the same
+/// value as build::edits::FLAGS_PHANTOM, restated here so the world layer
+/// stays off the build layer).
+const PRIM_PHANTOM: u32 = 1 << 10;
+/// Smallest shell that may swallow its interior (about a 4 x 4 x 3 m room):
+/// furniture-scale boxes never cull their neighbours.
+pub const MIN_CONTAINER_VOLUME: f32 = 48.0;
+/// Face alpha at or above this reads as opaque: a wall of it hides what is
+/// behind it, anything less shows the interior through.
+const OPAQUE_ALPHA: f32 = 0.999;
+
 /// One static object as the baker sees it: an owned snapshot, so the bake
 /// can run on a worker after the scene moved on. The colour is the prim's
 /// face colour, never a texture or material id; `texture` indexes the
 /// request's images (the face's diffuse map, if cached) or is `None` for a
-/// solid-colour cell.
+/// solid-colour cell. `container` marks an opaque, non-phantom shell (never
+/// foliage): it may swallow smaller objects inside it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BakeBox {
     pub position: [f32; 3],
@@ -369,13 +381,16 @@ pub struct BakeBox {
     pub scale: [f32; 3],
     pub color: [f32; 4],
     pub texture: Option<usize>,
+    pub container: bool,
 }
 
 /// One mesh object as the baker sees it: owned decoded low-LOD faces plus the
 /// face colour of each submesh (index-aligned, clamped to the last entry).
 /// The mesh asset id fetched the faces and never enters the payload.
 /// `images` parallels `faces`: the submesh's diffuse map as an index into
-/// the request's images, or `None` for a solid-colour cell.
+/// the request's images, or `None` for a solid-colour cell. `container`
+/// marks an opaque, non-phantom shell like the box's: it may swallow smaller
+/// objects inside it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BakeMesh {
     pub position: [f32; 3],
@@ -385,6 +400,7 @@ pub struct BakeMesh {
     pub colors: Vec<[f32; 4]>,
     pub faces: Vec<aurora_assets::mesh::MeshFace>,
     pub images: Vec<Option<usize>>,
+    pub container: bool,
 }
 
 /// Everything a bake needs, owned: heights row by row, the composition of
@@ -412,6 +428,9 @@ pub struct BakeRequest {
     /// bigger faces first: their faces bake solid. Diagnostics only, never
     /// encoded.
     pub images_capped: usize,
+    /// Objects dropped as a bigger shell's interior: their walls hide them.
+    /// Diagnostics only, never encoded.
+    pub interiors_culled: usize,
 }
 
 /// How much of a bake wore texture pixels: reported with the bake so a
@@ -429,6 +448,8 @@ pub struct BakeStats {
     pub missed: usize,
     /// Texture ids never attempted: the image cap went to bigger faces.
     pub capped: usize,
+    /// Objects dropped as a bigger shell's interior.
+    pub culled_interiors: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -797,12 +818,15 @@ pub fn snapshot_object(
     let (pos, rot) = placement(store, idx, hm, band)?;
     // Trees carry no texture entry: a fixed leaf green reads as vegetation.
     // Anything else keeps its face colour, which is a plain colour, not an
-    // asset id.
-    let (color, texture) = if o.pcode == LL_PCODE_VOLUME {
+    // asset id. Only an opaque, non-phantom volume counts as a shell:
+    // foliage and glass show the interior, so they contain nothing.
+    let phantom = o.update_flags & PRIM_PHANTOM != 0;
+    let (color, texture, shell) = if o.pcode == LL_PCODE_VOLUME {
         let face = o.visual_texture_face(0);
-        (face.color, textures(face.texture))
+        let opaque = face.color[3] >= OPAQUE_ALPHA;
+        (face.color, textures(face.texture), !phantom && opaque)
     } else if o.is_tree() {
-        ([0.25, 0.4, 0.18, 1.0], None)
+        ([0.25, 0.4, 0.18, 1.0], None, false)
     } else {
         return None;
     };
@@ -812,6 +836,7 @@ pub fn snapshot_object(
         scale: o.scale.to_array(),
         color,
         texture,
+        container: shell,
     })
 }
 
@@ -926,6 +951,9 @@ pub fn snapshot_mesh(
         colors.push(face.color);
         images.push(textures(face.texture));
     }
+    // A mesh shell hides its interior only when every submesh face is
+    // opaque and the object itself is not phantom.
+    let container = o.update_flags & PRIM_PHANTOM == 0 && colors.iter().all(|c| c[3] >= OPAQUE_ALPHA);
     Some(BakeMesh {
         position: pos.to_array(),
         rotation: rot.to_array(),
@@ -933,6 +961,7 @@ pub fn snapshot_mesh(
         colors,
         faces: kept,
         images,
+        container,
     })
 }
 
@@ -1198,6 +1227,70 @@ pub fn resolve_images(
     // attempted nor reported.
     let capped = order.iter().filter(|temp| !attempted[**temp]).count();
     (images, remap, missed, capped)
+}
+
+/// Whether a point sits inside an oriented box: the offset into the box's
+/// local frame, within its half extents on every axis.
+fn centre_inside(position: [f32; 3], rotation: [f32; 4], scale: [f32; 3], point: [f32; 3]) -> bool {
+    let offset = Vec3::from_array(point) - Vec3::from_array(position);
+    let local = Quat::from_array(rotation).inverse() * offset;
+    let half = Vec3::from_array(scale).abs() * 0.5;
+    local.x.abs() <= half.x && local.y.abs() <= half.y && local.z.abs() <= half.z
+}
+
+/// Drop the interior: objects whose centre sits inside a strictly bigger
+/// opaque, non-phantom shell bake nothing — its walls hide them — so
+/// furniture stops stealing textured cells and image decodes from walls
+/// and roofs. Returns the survivors (order kept) and the culled count.
+/// Only shells of at least `MIN_CONTAINER_VOLUME` contain, so sheds and
+/// fences never swallow their neighbours; a shell inside a bigger shell
+/// still swallows what is inside it. Degenerate boxes stay out of both
+/// sides: the baker drops them anyway.
+pub fn cull_interiors(boxes: Vec<BakeBox>, meshes: Vec<BakeMesh>) -> (Vec<BakeBox>, Vec<BakeMesh>, usize) {
+    struct Shell {
+        position: [f32; 3],
+        rotation: [f32; 4],
+        scale: [f32; 3],
+        volume: f32,
+    }
+    let mut shells: Vec<Shell> = Vec::new();
+    for b in &boxes {
+        if b.container && keep_box(b) && box_volume(b) >= MIN_CONTAINER_VOLUME {
+            shells.push(Shell {
+                position: b.position,
+                rotation: b.rotation,
+                scale: b.scale,
+                volume: box_volume(b),
+            });
+        }
+    }
+    for m in &meshes {
+        if m.container && mesh_volume(m) >= MIN_CONTAINER_VOLUME {
+            shells.push(Shell {
+                position: m.position,
+                rotation: m.rotation,
+                scale: m.scale,
+                volume: mesh_volume(m),
+            });
+        }
+    }
+    // Biggest first: only strictly bigger shells contain, so equal volumes
+    // never cull each other, and each survivor is tested against few shells.
+    shells.sort_by(|a, b| b.volume.partial_cmp(&a.volume).unwrap_or(std::cmp::Ordering::Equal));
+    let swallowed = |position: [f32; 3], volume: f32| {
+        shells
+            .iter()
+            .take_while(|shell| shell.volume > volume)
+            .any(|shell| centre_inside(shell.position, shell.rotation, shell.scale, position))
+    };
+    let before = boxes.len() + meshes.len();
+    let kept_boxes: Vec<BakeBox> = boxes
+        .into_iter()
+        .filter(|b| !keep_box(b) || !swallowed(b.position, box_volume(b)))
+        .collect();
+    let kept_meshes: Vec<BakeMesh> = meshes.into_iter().filter(|m| !swallowed(m.position, mesh_volume(m))).collect();
+    let culled = before - (kept_boxes.len() + kept_meshes.len());
+    (kept_boxes, kept_meshes, culled)
 }
 
 /// Append a decimated mesh object: every Nth triangle of each submesh, within
@@ -1567,6 +1660,7 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
         images: req.images.len(),
         missed: req.images_missed,
         capped: req.images_capped,
+        culled_interiors: req.interiors_culled,
     };
     let side = params.atlas_side.max(64);
     let splat = (side / 2).max(1);
@@ -1864,7 +1958,7 @@ mod baker_tests {
             meshes: Vec::new(),
             images: Vec::new(),
             images_missed: 0,
-            images_capped: 0,
+            images_capped: 0, interiors_culled: 0,
         }
     }
 
@@ -2055,6 +2149,7 @@ mod baker_tests {
             colors,
             faces: fixture_faces(),
             images: Vec::new(),
+            container: false,
         }
     }
 
@@ -2071,6 +2166,7 @@ mod baker_tests {
             colors: vec![[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]],
             faces,
             images: Vec::new(),
+            container: false,
         };
         let added = push_mesh(&mut mesh, &m, 2, &vec![full_cell(); m.faces.len()]);
         assert_eq!(added, 2);
@@ -2193,6 +2289,7 @@ mod baker_tests {
             scale: [2.0, 4.0, 6.0],
             color: [1.0; 4],
             texture: None,
+            container: false,
         };
         let mut mesh = BakedMesh::default();
         push_box(&mut mesh, &shot, &[full_cell(); 6]);
@@ -2222,6 +2319,7 @@ mod baker_tests {
             scale: [scale, scale, scale],
             color,
             texture: None,
+            container: false,
         }
     }
 
@@ -2417,6 +2515,7 @@ mod baker_tests {
         req.images = vec![image];
         req.images_missed = 3;
         req.images_capped = 5;
+        req.interiors_culled = 7;
         req.boxes = vec![
             BakeBox {
                 position: [4.0, 4.0, 22.0],
@@ -2424,6 +2523,7 @@ mod baker_tests {
                 scale: [2.0, 2.0, 2.0],
                 color: [1.0, 1.0, 1.0, 1.0],
                 texture: Some(0),
+                container: false,
             },
             BakeBox {
                 position: [12.0, 12.0, 22.0],
@@ -2431,6 +2531,7 @@ mod baker_tests {
                 scale: [2.0, 2.0, 2.0],
                 color: [0.0, 1.0, 0.0, 1.0],
                 texture: Some(0),
+                container: false,
             },
         ];
         // Six textured faces fit the first box; the second box's six go solid.
@@ -2445,6 +2546,7 @@ mod baker_tests {
         assert_eq!(stats.images, 1, "one image resolved");
         assert_eq!(stats.missed, 3, "the request's miss count flows through");
         assert_eq!(stats.capped, 5, "the request's capped count flows through");
+        assert_eq!(stats.culled_interiors, 7, "the request's culled count flows through");
         let mesh = decode_mesh(&region.payload).expect("the payload decodes");
         let atlas = mesh.atlas.expect("an atlas");
         assert_eq!(atlas.side, 512);
@@ -2497,6 +2599,7 @@ mod baker_tests {
             scale: [scale, scale, scale],
             color: [1.0; 4],
             texture,
+            container: false,
         }
     }
 
@@ -2508,6 +2611,7 @@ mod baker_tests {
             colors: Vec::new(),
             faces: Vec::new(),
             images,
+            container: false,
         }
     }
 
@@ -2549,6 +2653,116 @@ mod baker_tests {
         assert_eq!((missed, capped), (1, 0));
     }
 
+    fn shell_at(position: [f32; 3], scale: [f32; 3]) -> BakeBox {
+        BakeBox {
+            position,
+            rotation: Quat::IDENTITY.to_array(),
+            scale,
+            color: [1.0; 4],
+            texture: None,
+            container: true,
+        }
+    }
+
+    fn clutter_at(position: [f32; 3], scale: [f32; 3]) -> BakeBox {
+        BakeBox {
+            position,
+            rotation: Quat::IDENTITY.to_array(),
+            scale,
+            color: [1.0; 4],
+            texture: None,
+            container: false,
+        }
+    }
+
+    #[test]
+    fn interiors_culled_and_shells_survive() {
+        let house = shell_at([0.0, 0.0, 22.0], [10.0, 10.0, 10.0]);
+        let sofa = clutter_at([1.0, 0.0, 22.0], [2.0, 2.0, 2.0]);
+        let outside = clutter_at([50.0, 0.0, 22.0], [2.0, 2.0, 2.0]);
+        let (boxes, meshes, culled) = cull_interiors(vec![house, sofa, outside], Vec::new());
+        assert_eq!(culled, 1, "the sofa inside the house");
+        assert!(meshes.is_empty());
+        assert_eq!(boxes.len(), 2, "the shell and the outsider survive");
+        assert!(boxes.iter().any(|b| b.position == [50.0, 0.0, 22.0]), "the outsider stays");
+    }
+
+    #[test]
+    fn glass_phantom_and_tiny_shells_contain_nothing() {
+        let sofa = clutter_at([0.0, 0.0, 22.0], [2.0, 2.0, 2.0]);
+        // A glasshouse is marked no shell at snapshot: its transparency
+        // shows the interior.
+        let mut glasshouse = shell_at([0.0, 0.0, 22.0], [10.0, 10.0, 10.0]);
+        glasshouse.container = false;
+        let (boxes, _, culled) = cull_interiors(vec![glasshouse, sofa], Vec::new());
+        assert_eq!((culled, boxes.len()), (0, 2), "glass contains nothing");
+        // A shed is too small to count, whatever it is marked.
+        let shed = shell_at([0.0, 0.0, 22.0], [3.0, 3.0, 2.0]);
+        let crate_in_shed = clutter_at([0.5, 0.0, 22.0], [1.0, 1.0, 1.0]);
+        let (boxes, _, culled) = cull_interiors(vec![shed, crate_in_shed], Vec::new());
+        assert_eq!((culled, boxes.len()), (0, 2), "sheds contain nothing");
+        // Equal volumes never cull each other, however they overlap.
+        let left = shell_at([0.0, 0.0, 22.0], [10.0, 10.0, 10.0]);
+        let right = shell_at([1.0, 0.0, 22.0], [10.0, 10.0, 10.0]);
+        let (boxes, _, culled) = cull_interiors(vec![left, right], Vec::new());
+        assert_eq!((culled, boxes.len()), (0, 2), "twins both survive");
+    }
+
+    #[test]
+    fn rotated_shells_cull_by_oriented_box() {
+        // A long hall along Y after a quarter turn about Z: the point on
+        // its axis is inside, the same distance along X is outside.
+        let mut hall = shell_at([0.0, 0.0, 22.0], [10.0, 4.0, 4.0]);
+        hall.rotation = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2).to_array();
+        let along = clutter_at([0.0, 3.0, 22.0], [1.0, 1.0, 1.0]);
+        let aside = clutter_at([3.0, 0.0, 22.0], [1.0, 1.0, 1.0]);
+        let (boxes, _, culled) = cull_interiors(vec![hall, along, aside], Vec::new());
+        assert_eq!(culled, 1, "only the axial clutter goes");
+        assert!(boxes.iter().any(|b| b.position == [3.0, 0.0, 22.0]), "the outsider stays");
+    }
+
+    #[test]
+    fn nested_shells_cull_inward_and_mesh_shells_swallow_boxes() {
+        let mut mall = order_mesh(20.0, Vec::new());
+        mall.position = [0.0, 0.0, 22.0];
+        mall.container = true;
+        let house = shell_at([0.0, 0.0, 22.0], [10.0, 10.0, 10.0]);
+        let sofa = clutter_at([1.0, 0.0, 22.0], [2.0, 2.0, 2.0]);
+        let (boxes, meshes, culled) = cull_interiors(vec![house, sofa], vec![mall]);
+        assert_eq!(culled, 2, "the house and the sofa are both interior");
+        assert!(boxes.is_empty(), "only the mall stands");
+        assert_eq!(meshes.len(), 1);
+    }
+
+    #[test]
+    fn snapshots_mark_shells() {
+        let mut faces = TextureEntry::default();
+        faces.faces[0].texture = Uuid::new_v4();
+        faces.faces[0].color = [1.0, 0.0, 0.0, 1.0];
+        let mut store = ObjectStore::default();
+        let mut update = test_update(302);
+        update.texture_entry = Some(Arc::new(faces.clone()));
+        let idx = store.upsert(7, update);
+        let hm = flat_heights(256, 21.0);
+        let shot = snapshot_object(&store, idx, &hm, 100.0, &mut |_| None).expect("the prim bakes");
+        assert!(shot.container, "opaque volumes count as shells");
+        // Glass shows the interior: a translucent face contains nothing.
+        let mut glass = faces.clone();
+        glass.faces[0].color[3] = 0.5;
+        let mut update = test_update(303);
+        update.texture_entry = Some(Arc::new(glass));
+        let idx = store.upsert(7, update);
+        let shot = snapshot_object(&store, idx, &hm, 100.0, &mut |_| None).expect("the glass bakes");
+        assert!(!shot.container, "translucent faces contain nothing");
+        // Phantom walls are not really there.
+        let mut update = test_update(304);
+        update.texture_entry = Some(Arc::new(faces));
+        update.update_flags = PRIM_PHANTOM;
+        let idx = store.upsert(7, update);
+        let shot = snapshot_object(&store, idx, &hm, 100.0, &mut |_| None).expect("the phantom bakes");
+        assert!(!shot.container, "phantom prims contain nothing");
+    }
+
     #[test]
     fn the_splat_matches_the_ground_it_covers() {
         // A north-south waterline with a zero composition range (band 0
@@ -2571,7 +2785,7 @@ mod baker_tests {
             meshes: Vec::new(),
             images: Vec::new(),
             images_missed: 0,
-            images_capped: 0,
+            images_capped: 0, interiors_culled: 0,
         };
         let params = BakeParams {
             atlas_side: 64,

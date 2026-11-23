@@ -4054,13 +4054,14 @@ impl App {
         match bake.join() {
             Ok(Ok((baked, stats))) => {
                 log::info!(
-                    "region sweep: baked {handle:#x}: {} triangles, {}/{} faces textured ({} images, {} missed, {} capped)",
+                    "region sweep: baked {handle:#x}: {} triangles, {}/{} faces textured ({} images, {} missed, {} capped, {} culled)",
                     baked.triangles,
                     stats.textured,
                     stats.faces,
                     stats.images,
                     stats.missed,
                     stats.capped,
+                    stats.culled_interiors,
                 );
                 self.region_sweep.note_baked(handle);
             }
@@ -4112,13 +4113,14 @@ impl App {
             Ok(Ok((region, stats))) => {
                 self.world.system_notice(
                     aurora_i18n::tr!(
-                        "region-sweep-baked-2",
+                        "region-sweep-baked-3",
                         triangles = region.triangles,
                         textured = stats.textured,
                         faces = stats.faces,
                         images = stats.images,
                         missed = stats.missed,
                         capped = stats.capped,
+                        culled = stats.culled_interiors,
                     ),
                     crate::world::notice_topics::Topic::Info,
                 );

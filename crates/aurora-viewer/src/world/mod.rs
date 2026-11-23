@@ -2109,6 +2109,9 @@ impl World {
                 }
             }
         }
+        // Drop the interior first: a culled object's texture never spends
+        // the image budget, and its faces never take textured cells.
+        let (mut boxes, mut meshes, interiors) = region_impostors::cull_interiors(boxes, meshes);
         // Biggest faces decode first; a failure falls through to the next
         // id while the cap stops the rest, which bake solid.
         let decode_order = region_impostors::image_decode_order(&boxes, &meshes);
@@ -2142,6 +2145,7 @@ impl World {
             images,
             images_missed: missed,
             images_capped: capped,
+            interiors_culled: interiors,
         })
     }
 
