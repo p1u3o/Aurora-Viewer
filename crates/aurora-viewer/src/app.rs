@@ -1573,6 +1573,9 @@ pub struct App {
     /// The explicit sweep over the neighbouring regions (World › Cache…):
     /// connect, bake, then disconnect what it opened.
     region_sweep: crate::world::region_sweep::RegionSweep,
+    /// The teleport tour over the mapped neighbourhood (World › Cache…):
+    /// visit, settle, bake, move on. Never runs with the sweep.
+    region_tour: crate::world::region_tour::RegionTour,
     sweep_ui: crate::ui::region_sweep::RegionSweepUi,
     /// A hand-started bake of the current region, polled to report it.
     pending_region_bake: Option<
@@ -2883,6 +2886,7 @@ impl App {
             auto_away: false,
             neighbours_refused: false,
             region_sweep: Default::default(),
+            region_tour: Default::default(),
             sweep_ui: Default::default(),
             pending_region_bake: None,
             pending_sweep_bake: None,
@@ -3923,6 +3927,13 @@ impl App {
     /// it), raise `Far` to the radius (the controls carry it), and bake
     /// every region once it is in.
     fn start_region_sweep(&mut self, radius_m: f32) {
+        if self.region_tour.is_active() {
+            self.world.system_notice(
+                aurora_i18n::tr!("region-sweep-busy"),
+                crate::world::notice_topics::Topic::Info,
+            );
+            return;
+        }
         // The agent's own region is never tracked nor disconnected.
         let connected: HashSet<aurora_net::RegionHandle> = self
             .world
@@ -4099,6 +4110,9 @@ impl App {
                 );
             }
             _ => {
+                if self.region_tour.baking() {
+                    self.region_tour.note_bake_failed();
+                }
                 self.world.system_notice(
                     aurora_i18n::tr!("region-sweep-nothing-to-bake"),
                     crate::world::notice_topics::Topic::Info,
@@ -4226,6 +4240,162 @@ impl App {
             self.send(aurora_net::NetCommand::CloseNeighbourCircuits(opened));
         }
         self.region_sweep.stop();
+        self.panels.region_sweep = false;
+    }
+
+    /// Start the teleport tour: refused while the sweep runs (and the
+    /// sweep refuses while the tour runs) — both bake the neighbourhood,
+    /// each in its own way. The demo has no teleports to walk.
+    fn start_region_tour(&mut self, radius_m: f32) {
+        if self.region_sweep.is_active() {
+            self.world.system_notice(
+                aurora_i18n::tr!("region-sweep-busy"),
+                crate::world::notice_topics::Topic::Info,
+            );
+            return;
+        }
+        if self.demo {
+            self.world.system_notice(
+                aurora_i18n::tr!("region-tour-no-demo"),
+                crate::world::notice_topics::Topic::Info,
+            );
+            return;
+        }
+        self.region_tour.start(crate::world::region_tour::TourParams { radius_m }, Instant::now());
+        self.panels.region_sweep = true;
+        log::info!("region tour: mapping regions within {radius_m} m");
+    }
+
+    /// Ask the map blocks around the agent and queue the named regions
+    /// whose area reaches the radius, nearest first. Runs while mapping.
+    fn tour_mapping_pass(&mut self) {
+        use crate::world::region_tour::TourTarget;
+        let radius_m = self.region_tour.radius_m().unwrap_or(512.0);
+        let Some(global) = self.world.agent_global() else { return };
+        let radius = radius_m as f64;
+        let (x0, y0, x1, y1) = (
+            ((global.x - radius) / 256.0).floor() as i64,
+            ((global.y - radius) / 256.0).floor() as i64,
+            ((global.x + radius) / 256.0).ceil() as i64,
+            ((global.y + radius) / 256.0).ceil() as i64,
+        );
+        self.world.map.want_regions(x0, y0, x1, y1);
+        let mut found: Vec<(f64, TourTarget)> = Vec::new();
+        let mut gx = ((global.x - radius) / 256.0).floor() as i64;
+        while (gx as f64) * 256.0 <= global.x + radius {
+            let mut gy = ((global.y - radius) / 256.0).floor() as i64;
+            while (gy as f64) * 256.0 <= global.y + radius {
+                if let Some(((bx, by), sim)) = self.world.map.sim_at_global(gx as f64 * 256.0 + 1.0, gy as f64 * 256.0 + 1.0)
+                    && !sim.name.is_empty()
+                    && !sim.is_down()
+                {
+                    let handle = aurora_net::origin_to_handle(bx * 256, by * 256);
+                    let center = ((bx * 256 + sim.size_x / 2) as f64, (by * 256 + sim.size_y / 2) as f64);
+                    let dist = ((center.0 - global.x).powi(2) + (center.1 - global.y).powi(2)).sqrt();
+                    if dist <= radius + 256.0 {
+                        found.push((dist, TourTarget {
+                            name: sim.name.clone(),
+                            handle,
+                            size: (sim.size_x.max(1), sim.size_y.max(1)),
+                        }));
+                    }
+                }
+                gy += 1;
+            }
+            gx += 1;
+        }
+        found.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        self.region_tour.set_targets(found.into_iter().map(|(_, target)| target).collect());
+    }
+
+    /// One frame of an active tour: map while mapping, teleport to the next
+    /// stop, feed its settle signals, bake it once it holds still, walk on.
+    /// Runs on the same cadence as the sweep tick.
+    fn tick_region_tour(&mut self) {
+        use crate::world::region_tour::{TourFail, TourStatus};
+        if !self.region_tour.is_active() {
+            return;
+        }
+        let now = Instant::now();
+        if self.region_tour.mapping() {
+            self.tour_mapping_pass();
+        }
+        self.region_tour.check_timeouts(now);
+        let main = self.world.main_region;
+        let ground = main.is_some_and(|handle| {
+            self.world
+                .regions
+                .get(&handle)
+                .is_some_and(|region| region.heightmap.received_fraction() >= 1.0)
+        });
+        let objects = main.map(|handle| self.world.objects.iter().filter(|(_, o)| o.key.region == handle).count()).unwrap_or(0);
+        let textures_idle = self.scene.textures.pending_in_view() == 0;
+        self.region_tour.note_progress(main, ground, objects, textures_idle, now);
+        // A failed grid teleport reads here; begin_teleport clears the flag.
+        if self.region_tour.travelling() && self.world.tp_failed {
+            self.region_tour.note_failed(TourFail::TeleportFailed);
+        }
+        // Walk to the next stop; the region under the agent needs no travel.
+        if let Some(target) = self.region_tour.current_target().cloned()
+            && self.region_tour.needs_teleport().is_some()
+        {
+            if Some(target.handle) == main {
+                self.region_tour.note_departed(main, now);
+                log::info!("region tour: already in {}", target.name);
+            } else if self.teleport_to_location(target.name.clone(), target.arrival()) {
+                self.region_tour.note_departed(main, now);
+                log::info!("region tour: travelling to {}", target.name);
+            } else {
+                self.region_tour.note_failed(TourFail::Refused);
+                log::info!("region tour: teleport to {} refused", target.name);
+            }
+        }
+        // A settled visit with a fresh file counts without a re-bake.
+        if self.region_tour.settling()
+            && let Some(handle) = main
+        {
+            if self.sweep_file_fresh(handle) {
+                log::info!("region tour: {handle:#x} already fresh");
+                self.region_tour.note_fresh_file();
+            } else if self.region_tour.take_bake_turn(now).is_some() {
+                self.bake_current_region();
+            }
+        }
+        // The landed file counts the visit baked.
+        if self.region_tour.baking() && main.is_some_and(|handle| self.sweep_file_fresh(handle)) {
+            self.region_tour.note_baked();
+        }
+        match self.region_tour.status(now) {
+            Some(TourStatus::Done { baked, total }) => {
+                self.world.system_notice(
+                    aurora_i18n::tr!("region-tour-done", baked = baked, total = total, failed = self.region_tour.failed()),
+                    crate::world::notice_topics::Topic::Info,
+                );
+                log::info!("region tour: done, {baked}/{total} baked");
+                self.end_region_tour();
+            }
+            Some(TourStatus::TimedOut { baked, total }) => {
+                self.world.system_notice(
+                    aurora_i18n::tr!("region-tour-timed-out", baked = baked, total = total),
+                    crate::world::notice_topics::Topic::Info,
+                );
+                log::info!("region tour: timed out, {baked}/{total} baked");
+                self.end_region_tour();
+            }
+            Some(TourStatus::Cancelled { baked, total }) => {
+                self.world.system_notice(
+                    aurora_i18n::tr!("region-tour-cancelled", baked = baked, total = total),
+                    crate::world::notice_topics::Topic::Info,
+                );
+                log::info!("region tour: cancelled, {baked}/{total} baked");
+                self.end_region_tour();
+            }
+            _ => {}
+        }
+    }
+
+    fn end_region_tour(&mut self) {
+        self.region_tour.stop();
         self.panels.region_sweep = false;
     }
 
@@ -12660,6 +12830,7 @@ impl App {
                 self.settings.collisions
             };
             self.tick_region_sweep();
+            self.tick_region_tour();
             // FSDisableNeighbourRegionConnections, lifted while crossing
             // and while a sweep connects the neighbours it bakes (the
             // teardown re-arms it on the next frame).
@@ -23778,10 +23949,12 @@ impl App {
                 }
                 if self.panels.region_sweep {
                     let mut open = true;
-                    match self.sweep_ui.show(&ctx, &p, &self.region_sweep, &mut open, Instant::now()) {
+                    match self.sweep_ui.show(&ctx, &p, &self.region_sweep, &self.region_tour, &mut open, Instant::now()) {
                         Some(crate::ui::region_sweep::SweepUiAction::Start(radius_m)) => self.start_region_sweep(radius_m),
                         Some(crate::ui::region_sweep::SweepUiAction::Cancel) => self.region_sweep.cancel(),
                         Some(crate::ui::region_sweep::SweepUiAction::BakeCurrent) => self.bake_current_region(),
+                        Some(crate::ui::region_sweep::SweepUiAction::StartTour(radius_m)) => self.start_region_tour(radius_m),
+                        Some(crate::ui::region_sweep::SweepUiAction::CancelTour) => self.region_tour.cancel(),
                         None => {}
                     }
                     self.panels.region_sweep = open;

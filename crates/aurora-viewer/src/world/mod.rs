@@ -224,6 +224,9 @@ pub mod region_messages;
 pub mod region_restart;
 pub mod region_sweep;
 pub mod region_titles;
+// The teleport tour over the mapped neighbourhood (visit, settle, bake,
+// move on).
+pub mod region_tour;
 pub mod region_tracker;
 pub mod rlva;
 pub mod rlva_selftest;
