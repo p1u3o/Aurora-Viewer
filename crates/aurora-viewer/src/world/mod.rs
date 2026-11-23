@@ -2028,7 +2028,16 @@ impl World {
     /// Everything the baker needs, owned for its worker: the ground, the
     /// composition of the handshake, and the static objects near it. None
     /// without a grid name (no cache identity), a handshake, or ground.
-    pub fn impostor_bake_request(&self, handle: RegionHandle, band: f32) -> Option<region_impostors::BakeRequest> {
+    /// `textures` decodes a texture id to owned pixels on the calling
+    /// thread; the worker only composites. Only asset ids ever reach it,
+    /// only pixels come back, so no id enters the request.
+    pub fn impostor_bake_request(
+        &self,
+        handle: RegionHandle,
+        band: f32,
+        textures: &dyn Fn(Uuid) -> Option<region_impostors::BakeImage>,
+    ) -> Option<region_impostors::BakeRequest> {
+        use std::collections::HashMap;
         let region = self.regions.get(&handle)?;
         let info = region.info.as_ref()?;
         if self.grid_name.is_empty() || !self.impostor_bake_ready(handle) {
@@ -2038,6 +2047,29 @@ impl World {
         // Without a cache dir nothing below reads a mesh: the region still
         // bakes its boxes.
         let mesh_dir = self.cache_dir.clone();
+        // Deduplicated, budgeted image indices for the snapshots below.
+        let mut images: Vec<region_impostors::BakeImage> = Vec::new();
+        let mut seen: HashMap<Uuid, Option<usize>> = HashMap::new();
+        let mut textured = 0usize;
+        let mut resolve = |id: Uuid| -> Option<usize> {
+            if id.is_nil() {
+                return None;
+            }
+            if let Some(known) = seen.get(&id).copied() {
+                return known;
+            }
+            let index = if textured < region_impostors::MAX_IMAGES_PER_BAKE {
+                textures(id).map(|image| {
+                    images.push(image);
+                    textured += 1;
+                    images.len() - 1
+                })
+            } else {
+                None
+            };
+            seen.insert(id, index);
+            index
+        };
         // Mesh candidates biggest first: only the first snapshots read the
         // disk; the rest fall back to their boxes below.
         let mut candidates: Vec<usize> = self
@@ -2062,18 +2094,18 @@ impl World {
             if attempted.contains(&idx) {
                 continue;
             }
-            if let Some(one) = region_impostors::snapshot_object(&self.objects, idx, heightmap, band) {
+            if let Some(one) = region_impostors::snapshot_object(&self.objects, idx, heightmap, band, &mut resolve) {
                 boxes.push(one);
             }
         }
         for idx in candidates.into_iter().take(region_impostors::MAX_MESH_SNAPSHOTS) {
             let mesh = mesh_dir
                 .as_deref()
-                .and_then(|dir| region_impostors::snapshot_mesh(&self.objects, idx, heightmap, band, dir));
+                .and_then(|dir| region_impostors::snapshot_mesh(&self.objects, idx, heightmap, band, dir, &mut resolve));
             match mesh {
                 Some(mesh) => meshes.push(mesh),
                 None => {
-                    if let Some(one) = region_impostors::snapshot_object(&self.objects, idx, heightmap, band) {
+                    if let Some(one) = region_impostors::snapshot_object(&self.objects, idx, heightmap, band, &mut resolve) {
                         boxes.push(one);
                     }
                 }
@@ -2091,6 +2123,7 @@ impl World {
             water_height: info.water_height,
             boxes,
             meshes,
+            images,
         })
     }
 

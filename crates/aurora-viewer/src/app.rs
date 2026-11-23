@@ -4004,7 +4004,9 @@ impl App {
             }
             let distance = self.sweep_distance(handle).unwrap_or(LOD_FULL_DISTANCE_M);
             let params = lod_params(distance);
-            let Some(req) = self.world.impostor_bake_request(handle, params.ground_band) else {
+            let Some(req) = self.world.impostor_bake_request(handle, params.ground_band, &|id| {
+                crate::scene::region_impostor::bake_pixels(&self.scene.textures, &id)
+            }) else {
                 continue;
             };
             log::info!("region sweep: baking {handle:#x} from {distance:.0} m");
@@ -4051,7 +4053,9 @@ impl App {
             return;
         };
         let params: BakeParams = lod_params(0.0);
-        let Some(req) = self.world.impostor_bake_request(main, params.ground_band) else {
+        let Some(req) = self.world.impostor_bake_request(main, params.ground_band, &|id| {
+            crate::scene::region_impostor::bake_pixels(&self.scene.textures, &id)
+        }) else {
             self.world.system_notice(
                 aurora_i18n::tr!("region-sweep-nothing-to-bake"),
                 crate::world::notice_topics::Topic::Info,
@@ -12485,6 +12489,22 @@ impl App {
                 // restored inventory floater would cover them, like the
                 // build demo closes it for its own captures.
                 self.panels.inventory = false;
+            }
+            // The demo cabin's procedural wood: registered as a local image
+            // while a neighbour demo runs, so the live scene draws it
+            // textured and the bake resolves its pixels without a download.
+            // Every frame: the first bake may run on the join frame itself.
+            if self.demo
+                && (std::env::var_os("AURORA_DEMO_REGION_IMPOSTOR").is_some() || std::env::var_os("AURORA_DEMO_REGION_SWEEP").is_some())
+                && let Some((pixels, w, h)) = crate::demo::texture_library::texture(&crate::demo::DEMO_CABIN_WALL)
+            {
+                self.scene.textures.set_local_pixels(
+                    crate::demo::DEMO_CABIN_WALL,
+                    std::sync::Arc::new(aurora_render::preview::Image {
+                        size: [w, h],
+                        rgba: pixels.into(),
+                    }),
+                );
             }
             if let Some((eye, at)) = crate::demo::region_sweep_view(self.frame_count) {
                 self.camera.set_view(eye, at, &mut self.world.agent, &self.settings.camera);

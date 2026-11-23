@@ -19,6 +19,7 @@ use aurora_render::{DrawCmd, DrawRecord, MeshAlloc, MipLevel, Renderer, Vertex, 
 use glam::{Mat4, Vec3};
 use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime};
+use uuid::Uuid;
 
 /// How often a connected region is baked again: ground and objects move on
 /// the grid, and a stale impostor would show what is no longer there.
@@ -37,6 +38,17 @@ fn in_range(center: Vec3, eye: Vec3, radius: f32) -> bool {
 /// How long a missing or damaged file is left alone before it is tried
 /// again: the sweep of the next task writes it while the region is down.
 const RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Owned pixels for one texture id, decoded on the calling thread: the bake
+/// request's resolver. `None` (uncached, undecodable) bakes the face solid.
+/// Only pixels cross into the request, never the id.
+pub fn bake_pixels(textures: &super::textures::TextureStreamer, id: &Uuid) -> Option<crate::world::region_impostors::BakeImage> {
+    let image = textures.preview_source(id).image(*id)?;
+    Some(crate::world::region_impostors::BakeImage {
+        size: image.size,
+        rgba: image.rgba.to_vec(),
+    })
+}
 /// The colour texture stays small: one texel per vertex, mipmapped.
 const MAX_TEXTURE_SIDE: u32 = 512;
 
@@ -61,6 +73,17 @@ pub struct RegionImpostors {
 /// arena's index range. The V is pre-flipped: the legacy diffuse path reads
 /// `ll_uv` (`1 - v`, as Second Life textures are stored upside down).
 pub fn convert_mesh(mesh: &BakedMesh, side: u32) -> Option<(Vec<Vertex>, Vec<u16>)> {
+    convert_mesh_with(mesh, side, false)
+}
+
+/// The textured mesh: the atlas UVs straight from the payload, V pre-flipped
+/// like the colour path (the baker authored the atlas flipped, so the
+/// sampled texel is the face's own).
+pub fn convert_mesh_textured(mesh: &BakedMesh) -> Option<(Vec<Vertex>, Vec<u16>)> {
+    convert_mesh_with(mesh, 0, true)
+}
+
+fn convert_mesh_with(mesh: &BakedMesh, side: u32, textured: bool) -> Option<(Vec<Vertex>, Vec<u16>)> {
     if mesh.verts.is_empty() || mesh.indices.is_empty() || mesh.verts.len() > u16::MAX as usize {
         return None;
     }
@@ -71,14 +94,15 @@ pub fn convert_mesh(mesh: &BakedMesh, side: u32) -> Option<(Vec<Vertex>, Vec<u16
         .enumerate()
         .map(|(i, v)| {
             let n = Vec3::from_array(v.normal).normalize_or_zero();
-            Vertex::new(
-                v.pos,
-                n.to_array(),
+            let uv = if textured {
+                [v.uv[0], 1.0 - v.uv[1]]
+            } else {
                 [
                     ((i as u32 % side as u32) as f32 + 0.5) / side,
                     1.0 - ((i as u32 / side as u32) as f32 + 0.5) / side,
-                ],
-            )
+                ]
+            };
+            Vertex::new(v.pos, n.to_array(), uv)
         })
         .collect::<Vec<_>>();
     let indices = mesh.indices.iter().map(|&i| i as u16).collect::<Vec<_>>();
@@ -169,9 +193,20 @@ impl RegionImpostors {
     }
 
     fn upload(renderer: &mut Renderer, handle: RegionHandle, mesh: &BakedMesh, offset: Vec3) -> Option<ImpostorGpu> {
-        let side = texture_side(mesh.verts.len());
-        let (vertices, indices) = convert_mesh(mesh, side)?;
-        let (tex_side, rgba) = color_texture(mesh)?;
+        // The atlas rides along when the payload has one (v3); colour-only
+        // files (v2) keep the one-texel-per-vertex texture.
+        let (vertices, indices, tex_side, rgba) = match &mesh.atlas {
+            Some(atlas) => {
+                let (vertices, indices) = convert_mesh_textured(mesh)?;
+                (vertices, indices, atlas.side as u32, atlas.rgba.clone())
+            }
+            None => {
+                let side = texture_side(mesh.verts.len());
+                let (vertices, indices) = convert_mesh(mesh, side)?;
+                let (tex_side, rgba) = color_texture(mesh)?;
+                (vertices, indices, tex_side, rgba)
+            }
+        };
         let (center, radius) = mesh_bounds(mesh)?;
         let mips = build_mips(tex_side, tex_side, rgba, mip_levels(tex_side));
         let levels = mips
@@ -204,7 +239,12 @@ impl RegionImpostors {
     /// Bake the connected regions that are due, load the dropped ones, and
     /// forget what went away for good. A bake runs on the baker's worker;
     /// only one region is sent per sync.
-    pub fn sync(&mut self, renderer: &mut Renderer, world: &mut World) {
+    pub fn sync(
+        &mut self,
+        renderer: &mut Renderer,
+        world: &mut World,
+        textures: &dyn Fn(Uuid) -> Option<crate::world::region_impostors::BakeImage>,
+    ) {
         let stale: Vec<RegionHandle> = self
             .gpu
             .keys()
@@ -252,7 +292,7 @@ impl RegionImpostors {
                     Some((center - world.agent.position).length())
                 })
                 .map_or(BakeParams::default(), crate::world::region_impostors::lod_params);
-            if let Some(req) = world.impostor_bake_request(handle, params.ground_band) {
+            if let Some(req) = world.impostor_bake_request(handle, params.ground_band, textures) {
                 // Detached: the worker seals the file on its own; the next
                 // sync draws it once the region drops.
                 let _bake = crate::world::region_impostors::spawn_bake_and_save(store.clone(), req, params);
@@ -362,19 +402,23 @@ mod tests {
                     pos: [0.0, 0.0, 21.0],
                     normal: [0.0, 0.0, 1.0],
                     color: [255, 0, 0, 255],
+                    uv: [0.0, 0.0],
                 },
                 BakedVert {
                     pos: [4.0, 0.0, 21.0],
                     normal: [0.0, 0.0, 1.0],
                     color: [0, 255, 0, 255],
+                    uv: [0.0, 0.0],
                 },
                 BakedVert {
                     pos: [0.0, 4.0, 22.0],
                     normal: [0.0, 0.0, 1.0],
                     color: [0, 0, 255, 255],
+                    uv: [0.0, 0.0],
                 },
             ],
             indices: vec![0, 1, 2],
+            atlas: None,
         }
     }
 
@@ -392,6 +436,39 @@ mod tests {
         assert_eq!(side, 2);
         assert_eq!(rgba.len(), 2 * 2 * 4);
         assert_eq!(&rgba[4..8], &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn bake_pixels_resolves_local_images() {
+        let mut textures = crate::scene::textures::TextureStreamer::new(std::path::PathBuf::new());
+        let id = uuid::Uuid::new_v4();
+        assert_eq!(bake_pixels(&textures, &id), None);
+        let image = std::sync::Arc::new(aurora_render::preview::Image {
+            size: [2, 2],
+            rgba: vec![7u8; 16].into(),
+        });
+        textures.set_local_pixels(id, image);
+        let got = bake_pixels(&textures, &id).expect("local pixels");
+        assert_eq!(got.size, [2, 2]);
+        assert_eq!(got.rgba, vec![7u8; 16]);
+    }
+
+    #[test]
+    fn textured_conversion_keeps_payload_uvs_pre_flipped() {
+        let mut mesh = sample_mesh();
+        mesh.verts[0].uv = [0.0, 0.0];
+        mesh.verts[1].uv = [0.5, 0.0];
+        mesh.verts[2].uv = [0.5, 0.5];
+        mesh.atlas = Some(crate::world::region_impostors::BakedAtlas {
+            side: 4,
+            rgba: vec![0u8; 4 * 4 * 4],
+        });
+        let (vertices, indices) = convert_mesh_textured(&mesh).expect("a textured mesh converts");
+        assert_eq!(indices, vec![0, 1, 2]);
+        // V pre-flipped like the colour path (the shader flips it back).
+        assert_eq!(vertices[0].uv, [0.0, 1.0]);
+        assert_eq!(vertices[1].uv, [0.5, 1.0]);
+        assert_eq!(vertices[2].uv, [0.5, 0.5]);
     }
 
     #[test]
@@ -428,8 +505,10 @@ mod tests {
                 rotation: glam::Quat::IDENTITY.to_array(),
                 scale: [2.0, 2.0, 2.0],
                 color: [1.0, 0.0, 0.0, 1.0],
+                texture: None,
             }],
             meshes: Vec::new(),
+            images: Vec::new(),
         };
         let region = crate::world::region_impostors::bake(&req, BakeParams::default()).expect("a bake");
         let mesh = decode_mesh(&region.payload).expect("the payload decodes");

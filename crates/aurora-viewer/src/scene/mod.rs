@@ -3436,7 +3436,8 @@ impl Scene {
 
         step(&mut slow, "origin");
         self.sync_terrain(renderer, world, view.eye);
-        self.region_impostor.sync(renderer, world);
+        self.region_impostor
+            .sync(renderer, world, &|id| region_impostor::bake_pixels(&self.textures, &id));
         self.water.sync(renderer, world, view.eye, self.planet_radius);
         step(&mut slow, "terrain");
 

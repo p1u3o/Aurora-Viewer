@@ -8785,6 +8785,11 @@ fn join_east_neighbour(world: &mut crate::world::World) {
 /// cabin instead of a box.
 const DEMO_MESH_CABIN: Uuid = Uuid::from_u128(0xded00000_0000_0000_0000_000000003361);
 
+/// Procedural wood for the demo cabin's walls (group 0 of the texture
+/// library): registered as a local image while the neighbour demos run, so
+/// both the live scene and the bake resolve its pixels without a download.
+pub const DEMO_CABIN_WALL: Uuid = Uuid::from_u128(0xde40_a170_0000_0000_0000_0000_0000_0000 + 100);
+
 /// The demo cabin's low LOD: box walls plus a prism roof, three faces (walls
 /// and gables beige, slopes dark red), wound outward, no normals. The baker
 /// reads it like any cached mesh; the scene draws it live the same way.
@@ -8820,6 +8825,7 @@ fn cabin_mesh_asset() -> Vec<u8> {
         FixtureFace {
             positions: walls,
             normals: None,
+            uvs: None,
             indices: vec![
                 0, 1, 2, 0, 2, 3, // +X
                 4, 5, 6, 4, 6, 7, // -X
@@ -8832,11 +8838,13 @@ fn cabin_mesh_asset() -> Vec<u8> {
         FixtureFace {
             positions: slopes,
             normals: None,
+            uvs: None,
             indices: vec![0, 1, 2, 0, 2, 3, 4, 5, 3, 4, 3, 2],
         },
         FixtureFace {
             positions: gables,
             normals: None,
+            uvs: None,
             indices: vec![0, 1, 2, 3, 4, 5],
         },
     ])
@@ -8914,6 +8922,7 @@ fn join_neighbour(world: &mut crate::world::World, neighbour: u64) {
     for face in cabin_faces.faces.iter_mut() {
         face.texture = BLANK_TEXTURE;
     }
+    cabin_faces.faces[0].texture = DEMO_CABIN_WALL;
     cabin_faces.faces[0].color = [0.85, 0.72, 0.55, 1.0];
     cabin_faces.faces[1].color = [0.55, 0.12, 0.10, 1.0];
     cabin_faces.faces[2].color = [0.85, 0.72, 0.55, 1.0];

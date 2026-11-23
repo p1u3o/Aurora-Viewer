@@ -534,11 +534,13 @@ pub fn section_bytes(asset: &[u8], range: (usize, usize)) -> Option<&[u8]> {
 }
 
 /// One face of a synthetic mesh asset for tests and the demo: positions in
-/// metres, optional normals, triangle list. Quantized like an uploaded mesh.
+/// metres, optional normals and texture coordinates, triangle list.
+/// Quantized like an uploaded mesh.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FixtureFace {
     pub positions: Vec<[f32; 3]>,
     pub normals: Option<Vec<[f32; 3]>>,
+    pub uvs: Option<Vec<[f32; 2]>>,
     pub indices: Vec<u16>,
 }
 
@@ -590,6 +592,29 @@ pub fn fixture_low_lod(faces: &[FixtureFace]) -> Vec<u8> {
             }
             map.insert("Normal".to_string(), Llsd::Binary(enc));
         }
+        if let Some(uvs) = &face.uvs {
+            let (mut umin, mut umax) = (f32::INFINITY, f32::NEG_INFINITY);
+            let (mut vmin, mut vmax) = (f32::INFINITY, f32::NEG_INFINITY);
+            for uv in uvs {
+                umin = umin.min(uv[0]);
+                umax = umax.max(uv[0]);
+                vmin = vmin.min(uv[1]);
+                vmax = vmax.max(uv[1]);
+            }
+            let mut enc = Vec::with_capacity(uvs.len() * 2);
+            for uv in uvs {
+                enc.extend_from_slice(&quantize(uv[0], umin, umax - umin).to_le_bytes());
+                enc.extend_from_slice(&quantize(uv[1], vmin, vmax - vmin).to_le_bytes());
+            }
+            map.insert("TexCoord0".to_string(), Llsd::Binary(enc));
+            map.insert(
+                "TexCoord0Domain".to_string(),
+                llsd_map! {
+                    "Min" => Llsd::Array(vec![Llsd::Real(umin as f64), Llsd::Real(vmin as f64)]),
+                    "Max" => Llsd::Array(vec![Llsd::Real(umax as f64), Llsd::Real(vmax as f64)]),
+                },
+            );
+        }
         submeshes.push(map);
     }
     let mut e = ZlibEncoder::new(Vec::new(), Compression::default());
@@ -636,11 +661,13 @@ mod tests {
             FixtureFace {
                 positions: vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 3.0, 0.0]],
                 normals: Some(vec![[0.0, 0.0, 1.0]; 3]),
+                uvs: Some(vec![[0.0, 0.0], [2.0, 0.0], [0.0, 1.0]]),
                 indices: vec![0, 1, 2],
             },
             FixtureFace {
                 positions: vec![[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]],
                 normals: None,
+                uvs: None,
                 indices: vec![0, 1, 2, 0, 2, 3],
             },
         ]);
@@ -653,8 +680,10 @@ mod tests {
         assert_eq!(faces[0].positions[1][0], 2.0);
         assert_eq!(faces[0].positions[2][1], 3.0);
         assert!((faces[0].normals[0][2] - 1.0).abs() < 0.01);
+        assert_eq!(faces[0].uvs[1], [2.0, 0.0]);
         assert_eq!(faces[0].indices, vec![0, 1, 2]);
         assert!(faces[1].normals.is_empty(), "no normals encoded");
+        assert!(faces[1].uvs.is_empty(), "no uvs encoded");
         assert_eq!(faces[1].indices.len(), 6);
     }
 
