@@ -510,6 +510,7 @@ mod tests {
             meshes: Vec::new(),
             images: Vec::new(),
             images_missed: 0,
+            images_capped: 0,
         };
         let (region, _) = crate::world::region_impostors::bake(&req, BakeParams::default()).expect("a bake");
         let mesh = decode_mesh(&region.payload).expect("the payload decodes");

@@ -405,15 +405,18 @@ pub struct BakeRequest {
     /// Deduplicated texture pixels, indexed by the objects' `texture`
     /// fields. Transient: encoded never, composited into the atlas.
     pub images: Vec<BakeImage>,
-    /// Texture ids the snapshot asked for that gave no pixels (uncached,
-    /// undecodable, or past the image cap): their faces bake solid.
-    /// Diagnostics only, never encoded.
+    /// Texture ids asked for that gave no pixels (uncached or undecodable):
+    /// their faces bake solid. Diagnostics only, never encoded.
     pub images_missed: usize,
+    /// Texture ids never attempted because the image cap was spent on
+    /// bigger faces first: their faces bake solid. Diagnostics only, never
+    /// encoded.
+    pub images_capped: usize,
 }
 
 /// How much of a bake wore texture pixels: reported with the bake so a
-/// grey impostor reads as a face-budget cap (many images, few textured
-/// faces) or a pixel-lookup miss (few images, many misses).
+/// grey impostor reads as a cap (few textured faces while images or capped
+/// ids pile up) or a pixel-lookup miss (few images, many misses).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BakeStats {
     /// Faces emitted (meshes biggest first, then six per box).
@@ -424,6 +427,8 @@ pub struct BakeStats {
     pub images: usize,
     /// Texture ids asked for that gave no pixels.
     pub missed: usize,
+    /// Texture ids never attempted: the image cap went to bigger faces.
+    pub capped: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1122,6 +1127,79 @@ fn mesh_volume(m: &BakeMesh) -> f32 {
     (m.scale[0] * m.scale[1] * m.scale[2]).abs()
 }
 
+/// Boxes too broken to emit (and to spend image decodes on): non-finite
+/// or degenerate scales. `bake` filters with this; keep them together.
+fn keep_box(b: &BakeBox) -> bool {
+    Vec3::from_array(b.position).is_finite()
+        && Quat::from_array(b.rotation).is_finite()
+        && Vec3::from_array(b.scale).is_finite()
+        && Vec3::from_array(b.scale).min_element() > 0.0
+        && Vec3::from_array(b.scale).max_element() <= 1024.0
+}
+
+/// Temporary image indices in the order the baker emits their faces
+/// (meshes biggest first, then boxes, deduplicated): decode in this order
+/// and the image budget serves the faces that keep textured cells, instead
+/// of whichever the object store happened to iterate first. Mirrors the
+/// sorts in `bake` (which additionally truncates dropped tails, whose ids
+/// decode last); keep them together.
+pub fn image_decode_order(boxes: &[BakeBox], meshes: &[BakeMesh]) -> Vec<usize> {
+    let mut ordered_meshes: Vec<&BakeMesh> = meshes.iter().collect();
+    ordered_meshes.sort_by(|a, b| mesh_volume(b).partial_cmp(&mesh_volume(a)).unwrap_or(std::cmp::Ordering::Equal));
+    let mut ordered_boxes: Vec<&BakeBox> = boxes.iter().filter(|b| keep_box(b)).collect();
+    ordered_boxes.sort_by(|a, b| box_volume(b).partial_cmp(&box_volume(a)).unwrap_or(std::cmp::Ordering::Equal));
+    let mut seen = std::collections::HashSet::new();
+    let mut order = Vec::new();
+    for m in ordered_meshes {
+        for index in m.images.iter().flatten() {
+            if seen.insert(*index) {
+                order.push(*index);
+            }
+        }
+    }
+    for index in ordered_boxes.iter().filter_map(|b| b.texture) {
+        if seen.insert(index) {
+            order.push(index);
+        }
+    }
+    order
+}
+
+/// Decode deduplicated images biggest face first: `ids` parallels the
+/// snapshots' temporary indices, `order` is their emission order from
+/// `image_decode_order`. Decodes until `cap` images resolve; a decode that
+/// fails counts as missed and the next id is tried, ids never attempted
+/// count as capped. Returns the images and the temporary-to-final index
+/// remap (`None` bakes solid).
+pub fn resolve_images(
+    ids: &[Uuid],
+    order: &[usize],
+    cap: usize,
+    decode: &dyn Fn(Uuid) -> Option<BakeImage>,
+) -> (Vec<BakeImage>, Vec<Option<usize>>, usize, usize) {
+    let mut images = Vec::new();
+    let mut remap: Vec<Option<usize>> = vec![None; ids.len()];
+    let mut attempted = vec![false; ids.len()];
+    let mut missed = 0usize;
+    for &temp in order {
+        if images.len() >= cap || attempted[temp] {
+            continue;
+        }
+        attempted[temp] = true;
+        match decode(ids[temp]) {
+            Some(image) => {
+                remap[temp] = Some(images.len());
+                images.push(image);
+            }
+            None => missed += 1,
+        }
+    }
+    // Only ids the baker emits count: a dropped box's texture is neither
+    // attempted nor reported.
+    let capped = order.iter().filter(|temp| !attempted[**temp]).count();
+    (images, remap, missed, capped)
+}
+
 /// Append a decimated mesh object: every Nth triangle of each submesh, within
 /// `budget` triangles for the object, in world space with the submesh's face
 /// colour and its atlas cell. Asset normals and texture coordinates ride
@@ -1432,18 +1510,7 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
         origin_x: req.origin.0,
         origin_y: req.origin.1,
     };
-    let mut boxes: Vec<BakeBox> = req
-        .boxes
-        .iter()
-        .copied()
-        .filter(|b| {
-            Vec3::from_array(b.position).is_finite()
-                && Quat::from_array(b.rotation).is_finite()
-                && Vec3::from_array(b.scale).is_finite()
-                && Vec3::from_array(b.scale).min_element() > 0.0
-                && Vec3::from_array(b.scale).max_element() <= 1024.0
-        })
-        .collect();
+    let mut boxes: Vec<BakeBox> = req.boxes.iter().copied().filter(keep_box).collect();
     boxes.sort_by(|a, b| box_volume(b).partial_cmp(&box_volume(a)).unwrap_or(std::cmp::Ordering::Equal));
     boxes.truncate(params.max_objects);
     let mut meshes: Vec<&BakeMesh> = req.meshes.iter().collect();
@@ -1499,6 +1566,7 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
         textured: faces.iter().filter(|f| f.image.is_some()).count(),
         images: req.images.len(),
         missed: req.images_missed,
+        capped: req.images_capped,
     };
     let side = params.atlas_side.max(64);
     let splat = (side / 2).max(1);
@@ -1796,6 +1864,7 @@ mod baker_tests {
             meshes: Vec::new(),
             images: Vec::new(),
             images_missed: 0,
+            images_capped: 0,
         }
     }
 
@@ -2347,6 +2416,7 @@ mod baker_tests {
         let mut req = test_request(16, 21.0, Vec::new());
         req.images = vec![image];
         req.images_missed = 3;
+        req.images_capped = 5;
         req.boxes = vec![
             BakeBox {
                 position: [4.0, 4.0, 22.0],
@@ -2374,6 +2444,7 @@ mod baker_tests {
         assert_eq!(stats.textured, 6, "the budget caps the textured cells");
         assert_eq!(stats.images, 1, "one image resolved");
         assert_eq!(stats.missed, 3, "the request's miss count flows through");
+        assert_eq!(stats.capped, 5, "the request's capped count flows through");
         let mesh = decode_mesh(&region.payload).expect("the payload decodes");
         let atlas = mesh.atlas.expect("an atlas");
         assert_eq!(atlas.side, 512);
@@ -2419,6 +2490,65 @@ mod baker_tests {
         assert_eq!(at(&solid, 0.5, 0.5), vec![0, 255, 0, 255]);
     }
 
+    fn order_box(scale: f32, texture: Option<usize>) -> BakeBox {
+        BakeBox {
+            position: [10.0, 10.0, 22.0],
+            rotation: Quat::IDENTITY.to_array(),
+            scale: [scale, scale, scale],
+            color: [1.0; 4],
+            texture,
+        }
+    }
+
+    fn order_mesh(scale: f32, images: Vec<Option<usize>>) -> BakeMesh {
+        BakeMesh {
+            position: [10.0, 10.0, 22.0],
+            rotation: Quat::IDENTITY.to_array(),
+            scale: [scale, scale, scale],
+            colors: Vec::new(),
+            faces: Vec::new(),
+            images,
+        }
+    }
+
+    #[test]
+    fn biggest_faces_decode_first() {
+        // Temporary indices in store order; the mesh faces emit before the
+        // box faces whatever the snapshots saw first, and a dropped box
+        // spends no decode.
+        let meshes = vec![order_mesh(2.0, vec![Some(0)]), order_mesh(16.0, vec![Some(2), Some(2)])];
+        let boxes = vec![
+            order_box(1.0, Some(3)),
+            order_box(8.0, Some(1)),
+            order_box(0.0, Some(4)),
+            order_box(4.0, None),
+        ];
+        assert_eq!(image_decode_order(&boxes, &meshes), vec![2, 0, 1, 3]);
+    }
+
+    #[test]
+    fn resolve_images_backfills_failures_and_counts_the_cap() {
+        let ids: Vec<Uuid> = (0..4).map(|_| Uuid::new_v4()).collect();
+        let order = vec![2, 0, 1, 3];
+        let pixel = |n: u8| BakeImage {
+            size: [1, 1],
+            rgba: vec![n, n, n, 255],
+        };
+        // The first id in emission order fails: the next is tried, and the
+        // cap stops the tail, which bakes solid.
+        let decode = |id: Uuid| (id != ids[0]).then(|| pixel(7));
+        let (images, remap, missed, capped) = resolve_images(&ids, &order, 2, &decode);
+        assert_eq!(images.len(), 2, "failures do not spend the cap");
+        assert_eq!(remap, vec![None, Some(1), Some(0), None]);
+        assert_eq!(missed, 1, "the failed lookup");
+        assert_eq!(capped, 1, "the id past the cap");
+        // Without a cap every id is attempted: one miss, nothing capped.
+        let (images, remap, missed, capped) = resolve_images(&ids, &order, 10, &decode);
+        assert_eq!(images.len(), 3);
+        assert_eq!(remap, vec![None, Some(1), Some(0), Some(2)]);
+        assert_eq!((missed, capped), (1, 0));
+    }
+
     #[test]
     fn the_splat_matches_the_ground_it_covers() {
         // A north-south waterline with a zero composition range (band 0
@@ -2441,6 +2571,7 @@ mod baker_tests {
             meshes: Vec::new(),
             images: Vec::new(),
             images_missed: 0,
+            images_capped: 0,
         };
         let params = BakeParams {
             atlas_side: 64,

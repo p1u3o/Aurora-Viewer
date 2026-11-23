@@ -2050,28 +2050,23 @@ impl World {
         // Without a cache dir nothing below reads a mesh: the region still
         // bakes its boxes.
         let mesh_dir = self.cache_dir.clone();
-        // Deduplicated, budgeted image indices for the snapshots below.
-        let mut images: Vec<region_impostors::BakeImage> = Vec::new();
-        let mut seen: HashMap<Uuid, Option<usize>> = HashMap::new();
-        let mut textured = 0usize;
+        // Deduplicated temporary image indices for the snapshots below.
+        // Pixels decode after, biggest face first, so the image budget
+        // serves the faces that keep textured cells instead of whichever
+        // the store happened to iterate first.
+        let mut order_ids: Vec<Uuid> = Vec::new();
+        let mut seen: HashMap<Uuid, usize> = HashMap::new();
         let mut resolve = |id: Uuid| -> Option<usize> {
             if id.is_nil() {
                 return None;
             }
-            if let Some(known) = seen.get(&id).copied() {
-                return known;
+            if let Some(&known) = seen.get(&id) {
+                return Some(known);
             }
-            let index = if textured < region_impostors::MAX_IMAGES_PER_BAKE {
-                textures(id).map(|image| {
-                    images.push(image);
-                    textured += 1;
-                    images.len() - 1
-                })
-            } else {
-                None
-            };
+            let index = order_ids.len();
+            order_ids.push(id);
             seen.insert(id, index);
-            index
+            Some(index)
         };
         // Mesh candidates biggest first: only the first snapshots read the
         // disk; the rest fall back to their boxes below.
@@ -2114,6 +2109,24 @@ impl World {
                 }
             }
         }
+        // Biggest faces decode first; a failure falls through to the next
+        // id while the cap stops the rest, which bake solid.
+        let decode_order = region_impostors::image_decode_order(&boxes, &meshes);
+        let (images, remap, missed, capped) = region_impostors::resolve_images(
+            &order_ids,
+            &decode_order,
+            region_impostors::MAX_IMAGES_PER_BAKE,
+            textures,
+        );
+        let final_index = |temp: Option<usize>| temp.and_then(|temp| remap[temp]);
+        for one in &mut boxes {
+            one.texture = final_index(one.texture);
+        }
+        for mesh in &mut meshes {
+            for image in &mut mesh.images {
+                *image = final_index(*image);
+            }
+        }
         Some(region_impostors::BakeRequest {
             region_id: info.region_id,
             handle,
@@ -2127,7 +2140,8 @@ impl World {
             boxes,
             meshes,
             images,
-            images_missed: seen.values().filter(|v| v.is_none()).count(),
+            images_missed: missed,
+            images_capped: capped,
         })
     }
 
