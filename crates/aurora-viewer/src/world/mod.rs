@@ -2112,12 +2112,21 @@ impl World {
         // Drop the interior first: a culled object's texture never spends
         // the image budget, and its faces never take textured cells.
         let (mut boxes, mut meshes, interiors) = region_impostors::cull_interiors(boxes, meshes);
+        // The ground decodes before any face: it covers the most pixels.
+        let ground: [Option<usize>; 4] = std::array::from_fn(|i| resolve(info.terrain_detail[i]));
         // Biggest faces decode first; a failure falls through to the next
         // id while the cap stops the rest, which bake solid.
         let decode_order = region_impostors::image_decode_order(&boxes, &meshes);
+        let mut order = Vec::with_capacity(decode_order.len() + 4);
+        let mut seen_order = std::collections::HashSet::new();
+        for temp in ground.iter().flatten().copied().chain(decode_order) {
+            if seen_order.insert(temp) {
+                order.push(temp);
+            }
+        }
         let (images, remap, missed, capped) = region_impostors::resolve_images(
             &order_ids,
-            &decode_order,
+            &order,
             region_impostors::MAX_IMAGES_PER_BAKE,
             textures,
         );
@@ -2130,6 +2139,7 @@ impl World {
                 *image = final_index(*image);
             }
         }
+        let ground = ground.map(final_index);
         Some(region_impostors::BakeRequest {
             region_id: info.region_id,
             handle,
@@ -2143,6 +2153,7 @@ impl World {
             boxes,
             meshes,
             images,
+            ground,
             images_missed: missed,
             images_capped: capped,
             interiors_culled: interiors,

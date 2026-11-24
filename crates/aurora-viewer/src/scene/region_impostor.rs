@@ -619,6 +619,7 @@ mod tests {
             }],
             meshes: Vec::new(),
             images: Vec::new(),
+            ground: [None; 4],
             images_missed: 0,
             images_capped: 0, interiors_culled: 0,
         };

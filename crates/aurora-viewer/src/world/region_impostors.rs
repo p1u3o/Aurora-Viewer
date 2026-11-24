@@ -266,11 +266,12 @@ pub fn save(store: &Path, region: &BakedRegion) -> std::io::Result<()> {
 // ── Baker: terrain and static objects into a low-poly mesh payload ──
 //
 // The baker reduces a connected region to a decorative mesh: the terrain
-// sampled on a coarse grid, coloured by its composition value, plus one box
+// sampled on a coarse grid, textured by the region's detail maps where
+// cached (procedural composition colours where not), plus one box
 // per static object near the ground, coloured by its face colour — and the
 // decimated low LOD of mesh objects whose asset sits in the local cache,
 // coloured per submesh by its face colour. One texture atlas rides along
-// (a procedural ground splat plus resampled diffuse texels per textured
+// (the textured ground splat plus resampled diffuse texels per textured
 // face, solid-colour cells past the face budget): asset ids only fetch on
 // the main thread and only owned pixels cross into the request, so the
 // 2026-11-22 no-export-filter decision covers decimated mesh vertices and
@@ -424,8 +425,14 @@ pub struct BakeRequest {
     pub boxes: Vec<BakeBox>,
     pub meshes: Vec<BakeMesh>,
     /// Deduplicated texture pixels, indexed by the objects' `texture`
-    /// fields. Transient: encoded never, composited into the atlas.
+    /// fields and by `ground` below. Transient: encoded never, composited
+    /// into the atlas.
     pub images: Vec<BakeImage>,
+    /// Temporary indices of the region's four classic detail textures
+    /// (`RegionInfo::terrain_detail`, composition order): decoded first like
+    /// any face, sampled by the splat where present. PBR terrain materials
+    /// stay procedural (a follow-up).
+    pub ground: [Option<usize>; 4],
     /// Texture ids asked for that gave no pixels (uncached or undecodable):
     /// their faces bake solid. Diagnostics only, never encoded.
     pub images_missed: usize,
@@ -1565,22 +1572,110 @@ fn blit_image(src: &[u8], sw: u32, sh: u32, tint: [u8; 4], dst: &mut [u8], side:
     }
 }
 
-/// The terrain splat: procedural composition colours over the region bounds.
-/// Texel (col, row) holds the ground at `(col, 1 - row)` in normalized
+/// IMG_ALPHA_GRAD's 256-byte alpha ramp (env.wgsl `TERRAIN_ALPHA_RAMP`,
+/// Second Life viewer, LGPL 2.1): 255 down to 0, eased at both ends. Four
+/// 8-bit texels per word, first texel in the low byte. Kept word-packed
+/// like the shader so the port stays obviously identical.
+const TERRAIN_ALPHA_RAMP: [u32; 64] = [
+    0xfdfdfeff, 0xfbfbfbfc, 0xf9f9fafa, 0xf6f6f7f7, 0xf3f4f4f5, 0xf0f1f1f2, 0xedeeeeef, 0xeaeaebec,
+    0xe6e7e7e8, 0xe3e3e4e5, 0xdfe0e1e2, 0xdbdcdddf, 0xd7d9d9da, 0xd3d5d5d7, 0xcfd0d2d3, 0xcbcccdcf,
+    0xc7c8c9ca, 0xc2c3c5c6, 0xbebfc0c1, 0xb9babbbd, 0xb5b6b7b9, 0xb0b1b2b4, 0xabacaeaf, 0xa7a8a9ab,
+    0xa2a4a4a6, 0x9d9ea0a1, 0x989a9b9c, 0x94959697, 0x8f8f9193, 0x8a8a8c8d, 0x84868788, 0x80818283,
+    0x7b7b7d7e, 0x7676787a, 0x70727374, 0x6c6c6f6f, 0x6768696a, 0x62636466, 0x5d5e5f61, 0x585a5b5c,
+    0x53545657, 0x4f505152, 0x4a4c4d4e, 0x45474849, 0x41424344, 0x3d3d3f3f, 0x38393a3b, 0x34353537,
+    0x2f303232, 0x2c2c2e2f, 0x2728292b, 0x23242527, 0x20212223, 0x1d1e1e1f, 0x19191b1c, 0x15161718,
+    0x12131415, 0x0f101111, 0x0c0d0d0f, 0x090a0a0b, 0x06070909, 0x04050506, 0x02020303, 0x00010101,
+];
+
+fn terrain_ramp_texel(i: u32) -> f32 {
+    ((TERRAIN_ALPHA_RAMP[(i >> 2) as usize] >> ((i & 3) * 8)) & 0xff) as f32 / 255.0
+}
+
+/// The ramp sampled with linear filtering and clamp addressing, texel
+/// centres at `(i + 0.5) / 256` (env.wgsl `terrain_ramp`).
+fn terrain_ramp(u: f32) -> f32 {
+    let x = (u * 256.0 - 0.5).clamp(0.0, 255.0);
+    let i = x as u32;
+    let f = x - i as f32;
+    terrain_ramp_texel(i) * (1.0 - f) + terrain_ramp_texel((i + 1).min(255)) * f
+}
+
+/// Classic terrain layer weights for a composition value in [0, 3]
+/// (env.wgsl `terrain_weights`, terrainF.glsl): always sum to 1.
+fn terrain_weights(c: f32) -> [f32; 4] {
+    let a1 = terrain_ramp(c);
+    let a2 = terrain_ramp(c - 2.0);
+    let af = terrain_ramp(c - 1.0);
+    [af * a1, af * (1.0 - a1), (1.0 - af) * a2, (1.0 - af) * (1.0 - a2)]
+}
+
+/// Classic detail textures repeat every 12 m (the live record's `uv_st`,
+/// env.wgsl `terrain_color_raw`): region metres over 12, wrapped.
+const DETAIL_REPEAT_M: f32 = 12.0;
+
+/// Nearest detail texel at region ground coords, wrapped. A splat texel
+/// covers many detail texels and the atlas mipmaps at upload, so no
+/// filtering here. Detail tilings are noise-like; orientation against the
+/// live view is irrelevant.
+fn sample_detail(image: &BakeImage, gx: f32, gy: f32) -> Option<[f32; 3]> {
+    let (sw, sh) = (image.size[0] as usize, image.size[1] as usize);
+    if sw == 0 || sh == 0 || image.rgba.len() < sw * sh * 4 {
+        return None;
+    }
+    let dx = (gx.rem_euclid(DETAIL_REPEAT_M) / DETAIL_REPEAT_M * sw as f32) as usize % sw;
+    let dy = (gy.rem_euclid(DETAIL_REPEAT_M) / DETAIL_REPEAT_M * sh as f32) as usize % sh;
+    let px = image.rgba.get((dy * sw + dx) * 4..(dy * sw + dx) * 4 + 4)?;
+    Some([px[0] as f32, px[1] as f32, px[2] as f32])
+}
+
+/// The terrain splat: the region's detail textures blended by the classic
+/// composition weights where cached, procedural composition colours where
+/// not. Texel (col, row) holds the ground at `(col, 1 - row)` in normalized
 /// region space: like the blitted cells, the splat is authored flipped,
 /// because the upload path pre-flips V like the colour texture and the
 /// legacy shader flips it back. A terrain vertex then samples the splat
 /// texel of its own ground.
-fn paint_splat(rgba: &mut [u8], side: u16, splat: u16, hm: &Heightmap, comp: &Composition, water: f32, size: (u32, u32)) {
+fn paint_splat(
+    rgba: &mut [u8],
+    side: u16,
+    splat: u16,
+    hm: &Heightmap,
+    comp: &Composition,
+    water: f32,
+    size: (u32, u32),
+    ground: &[Option<usize>; 4],
+    images: &[BakeImage],
+) {
     for row in 0..splat {
         for col in 0..splat {
             let gx = (col as f32 + 0.5) / splat as f32 * size.0 as f32;
             let gy = (1.0 - (row as f32 + 0.5) / splat as f32) * size.1 as f32;
             let h = hm.sample(gx, gy);
-            let [r, g, b, a] = terrain_color(comp, hm, water, gx, gy, h);
+            let weights = terrain_weights(comp.value(hm, gx, gy, h).clamp(0.0, 3.0));
+            let mut rgb = [0.0f32; 3];
+            for (i, w) in weights.iter().enumerate() {
+                let layer = ground[i]
+                    .and_then(|g| images.get(g))
+                    .and_then(|image| sample_detail(image, gx, gy))
+                    .unwrap_or(BAND_COLORS[i].map(|c| c * 255.0));
+                for k in 0..3 {
+                    rgb[k] += w * layer[k];
+                }
+            }
+            if h < water {
+                let t = ((water - h) / 4.0).clamp(0.0, 0.8);
+                for k in 0..3 {
+                    rgb[k] += (WATER_COLOR[k] * 255.0 - rgb[k]) * t;
+                }
+            }
             let o = (row as usize * side as usize + col as usize) * 4;
             if let Some(px) = rgba.get_mut(o..o + 4) {
-                px.copy_from_slice(&[r, g, b, a]);
+                px.copy_from_slice(&[
+                    rgb[0].clamp(0.0, 255.0) as u8,
+                    rgb[1].clamp(0.0, 255.0) as u8,
+                    rgb[2].clamp(0.0, 255.0) as u8,
+                    255,
+                ]);
             }
         }
     }
@@ -1713,7 +1808,7 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
         }
         if mesh.triangles() <= params.max_tris || step >= req.size.0.max(req.size.1).max(1) {
             let mut rgba = vec![0u8; side as usize * side as usize * 4];
-            paint_splat(&mut rgba, side, splat, &hm, &comp, req.water_height, req.size);
+            paint_splat(&mut rgba, side, splat, &hm, &comp, req.water_height, req.size, &req.ground, &req.images);
             for (paint, rect) in faces.iter().zip(rects.iter()) {
                 let dx = (rect.u0 * side as f32).round() as u16;
                 let dy = (rect.v0 * side as f32).round() as u16;
@@ -1967,6 +2062,7 @@ mod baker_tests {
             boxes,
             meshes: Vec::new(),
             images: Vec::new(),
+            ground: [None; 4],
             images_missed: 0,
             images_capped: 0, interiors_culled: 0,
         }
@@ -2793,6 +2889,73 @@ mod baker_tests {
     }
 
     #[test]
+    fn terrain_layer_weights_sum_to_one() {
+        for c in [0.0, 0.25, 0.5, 1.0, 1.5, 2.0, 2.75, 3.0] {
+            let w = terrain_weights(c);
+            assert!(w.iter().all(|&x| (0.0..=1.0).contains(&x)), "bounds at {c}: {w:?}");
+            assert!((w.iter().sum::<f32>() - 1.0).abs() < 1e-5, "partition at {c}: {w:?}");
+        }
+        // The ramp ends park the composition on its outer layers.
+        assert!(terrain_weights(0.0)[0] > 0.99, "band 0 at zero");
+        assert!(terrain_weights(3.0)[3] > 0.99, "band 3 at three");
+    }
+
+    #[test]
+    fn the_splat_samples_cached_detail_textures() {
+        // Flat ground pinned to composition 3 (zero range, heights far
+        // above the start so the noise stays positive): the splat is the
+        // layer-3 detail texel where cached, the procedural band colour
+        // where not.
+        let size = 16;
+        let dry = |ground: [Option<usize>; 4], images: Vec<BakeImage>| BakeRequest {
+            region_id: Uuid::new_v4(),
+            handle: 0x0100_0000_0002_0000,
+            grid_hash: grid_hash("https://grid.example/"),
+            size: (size, size),
+            heights: vec![200.0; (size * size) as usize],
+            comp_start: [10.0; 4],
+            comp_range: [0.0; 4],
+            origin: (256000.0, 256000.0),
+            water_height: -60.0,
+            boxes: Vec::new(),
+            meshes: Vec::new(),
+            images,
+            ground,
+            images_missed: 0,
+            images_capped: 0,
+            interiors_culled: 0,
+        };
+        let params = BakeParams {
+            atlas_side: 64,
+            terrain_step: 4,
+            max_tris: 10_000,
+            ..BakeParams::default()
+        };
+        let splat_px = |region: &BakedRegion| {
+            let mesh = decode_mesh(&region.payload).expect("the payload decodes");
+            let atlas = mesh.atlas.expect("an atlas");
+            // An interior vertex: edge uvs land on the splat block's border.
+            let v = mesh
+                .verts
+                .iter()
+                .find(|v| (v.pos[0] - 4.0).abs() < 0.5 && (v.pos[1] - 4.0).abs() < 0.5)
+                .expect("an interior vertex");
+            let x = (v.uv[0] * 64.0).round() as usize;
+            let y = (v.uv[1] * 64.0).round() as usize;
+            let o = (y.min(63) * 64 + x.min(63)) * 4;
+            atlas.rgba[o..o + 4].to_vec()
+        };
+        let red = BakeImage { size: [1, 1], rgba: vec![255, 0, 0, 255] };
+        let (region, _) = bake(&dry([None, None, None, Some(0)], vec![red]), params).expect("a bake");
+        let px = splat_px(&region);
+        assert!(px[0] > 200 && px[1] < 100 && px[2] < 100, "the detail texel: {px:?}");
+        // No cached detail: the procedural band colour (greyish band 3).
+        let (region, _) = bake(&dry([None; 4], Vec::new()), params).expect("a bake");
+        let px = splat_px(&region);
+        assert!(px[0] > 80 && px[0] < 150 && px[2] > 80, "the fallback band: {px:?}");
+    }
+
+    #[test]
     fn the_splat_matches_the_ground_it_covers() {
         // A north-south waterline with a zero composition range (band 0
         // everywhere, so the colours are deterministic): north drowns
@@ -2813,6 +2976,7 @@ mod baker_tests {
             boxes: Vec::new(),
             meshes: Vec::new(),
             images: Vec::new(),
+            ground: [None; 4],
             images_missed: 0,
             images_capped: 0, interiors_culled: 0,
         };
