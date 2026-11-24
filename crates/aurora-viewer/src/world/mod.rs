@@ -2094,6 +2094,18 @@ impl World {
             if attempted.contains(&idx) {
                 continue;
             }
+            // Legacy trees grow their procedural mesh (with the species
+            // texture for the alpha cutout), never a box.
+            if self
+                .objects
+                .get(idx)
+                .is_some_and(|o| o.pcode == aurora_prim::params::LL_PCODE_LEGACY_TREE)
+            {
+                if let Some(one) = region_impostors::snapshot_tree(&self.objects, idx, heightmap, band, &mut resolve) {
+                    meshes.push(one);
+                }
+                continue;
+            }
             if let Some(one) = region_impostors::snapshot_object(&self.objects, idx, heightmap, band, &mut resolve) {
                 boxes.push(one);
             }

@@ -4072,13 +4072,14 @@ impl App {
         match bake.join() {
             Ok(Ok((baked, stats))) => {
                 log::info!(
-                    "region sweep: baked {handle:#x}: {} triangles, {}/{} faces textured ({} images, {} missed, {} capped, {} culled)",
+                    "region sweep: baked {handle:#x}: {} triangles, {}/{} faces textured ({} images, {} missed, {} capped, {} demoted, {} culled)",
                     baked.triangles,
                     stats.textured,
                     stats.faces,
                     stats.images,
                     stats.missed,
                     stats.capped,
+                    stats.demoted,
                     stats.culled_interiors,
                 );
                 self.region_sweep.note_baked(handle);

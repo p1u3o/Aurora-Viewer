@@ -282,7 +282,7 @@ pub fn save(store: &Path, region: &BakedRegion) -> std::io::Result<()> {
 
 use super::objects::{ObjKey, Object, ObjectStore};
 use super::terrain::{Composition, Heightmap};
-use aurora_prim::params::{LL_PCODE_LEGACY_AVATAR, LL_PCODE_VOLUME};
+use aurora_prim::params::{LL_PCODE_LEGACY_AVATAR, LL_PCODE_LEGACY_TREE, LL_PCODE_VOLUME};
 use glam::{Quat, Vec3};
 
 /// How a neighbouring region is reduced to a decorative mesh.
@@ -303,9 +303,11 @@ pub struct BakeParams {
     /// the object half of `max_tris`.
     pub mesh_tris_per_object: u32,
     /// Most unique textured cells from cached pixels (biggest first; faces
-    /// sharing an image and tint share one cell, so hundreds of faces fit
-    /// hundreds of contents); the rest get solid-colour cells. Bounds the
-    /// snapshot thread's decodes.
+    /// sharing an image and tint share one cell, so thousands of faces fit
+    /// hundreds of contents); the rest get solid-colour cells. Tint
+    /// fragments sharing (every tinted prim is its own cell), so a city
+    /// needs headroom past its image count. Bounds the snapshot thread's
+    /// decodes.
     pub max_textured_cells: usize,
     /// Atlas side in texels (square, mipmapped at upload).
     pub atlas_side: u16,
@@ -319,11 +321,12 @@ impl Default for BakeParams {
             ground_band: 100.0,
             max_objects: 512,
             mesh_tris_per_object: 150,
-            // A textured city wears hundreds of faces but far fewer unique
-            // contents: sharing cells by image and tint fits them in the
-            // 1024 atlas (and its ~5 MB); image decodes stay capped by
+            // A textured city wears thousands of faces over hundreds of
+            // unique contents, fragmented further by tint: sharing cells
+            // by image and tint fits them in the 1024 atlas (and its
+            // ~5 MB) with headroom; image decodes stay capped by
             // `MAX_IMAGES_PER_BAKE`.
-            max_textured_cells: 512,
+            max_textured_cells: 2048,
             atlas_side: 1024,
         }
     }
@@ -348,7 +351,7 @@ pub fn lod_params(distance_m: f32) -> BakeParams {
             ground_band: BakeParams::default().ground_band,
             max_objects: 128,
             mesh_tris_per_object: 40,
-            max_textured_cells: 256,
+            max_textured_cells: 512,
             atlas_side: 1024,
         }
     }
@@ -408,6 +411,11 @@ pub struct BakeMesh {
     pub faces: Vec<aurora_assets::mesh::MeshFace>,
     pub images: Vec<Option<usize>>,
     pub container: bool,
+    /// Triangles of decimated geometry kept for this object: `None` takes
+    /// `BakeParams::mesh_tris_per_object`, `Some` overrides it. Generated
+    /// LODs (trees) size their own budget: already minimal, a shared budget
+    /// would shred them.
+    pub budget: Option<u32>,
 }
 
 /// Everything a bake needs, owned: heights row by row, the composition of
@@ -461,6 +469,10 @@ pub struct BakeStats {
     pub missed: usize,
     /// Texture ids never attempted: the image cap went to bigger faces.
     pub capped: usize,
+    /// Faces that carried an image but lost their textured cell to the cell
+    /// budget: they bake solid. Tells a tint-fragmented city apart from
+    /// uncached textures (`missed`).
+    pub demoted: usize,
     /// Objects dropped as a bigger shell's interior.
     pub culled_interiors: usize,
 }
@@ -829,16 +841,17 @@ pub fn snapshot_object(
 ) -> Option<BakeBox> {
     let o = store.get(idx)?;
     let (pos, rot) = placement(store, idx, hm, band)?;
-    // Trees carry no texture entry: a fixed leaf green reads as vegetation.
+    // Grass keeps a fixed leaf green: a tuft-sized box reads as vegetation.
     // Anything else keeps its face colour, which is a plain colour, not an
-    // asset id. Only an opaque, non-phantom volume counts as a shell:
-    // foliage and glass show the interior, so they contain nothing.
+    // asset id. Legacy trees never bake here: `snapshot_tree` grows their
+    // procedural mesh instead. Only an opaque, non-phantom volume counts as
+    // a shell: foliage and glass show the interior, so they contain nothing.
     let phantom = o.update_flags & PRIM_PHANTOM != 0;
     let (color, texture, shell) = if o.pcode == LL_PCODE_VOLUME {
         let face = o.visual_texture_face(0);
         let opaque = face.color[3] >= OPAQUE_ALPHA;
         (face.color, textures(face.texture), !phantom && opaque)
-    } else if o.is_tree() {
+    } else if o.pcode != LL_PCODE_LEGACY_TREE && o.is_tree() {
         ([0.25, 0.4, 0.18, 1.0], None, false)
     } else {
         return None;
@@ -998,6 +1011,77 @@ pub fn snapshot_mesh(
         faces: kept,
         images,
         container,
+        budget: None,
+    })
+}
+
+/// Triangles kept per tree object: the coarsest generated LOD thinned by
+/// the stride pass. Foliage is disjoint cards, so stride thins the canopy
+/// instead of shredding it; the trunk is a small share of the triangles.
+pub const TREE_TRIS_PER_OBJECT: u32 = 800;
+/// The tree LOD the baker generates: the coarsest — leaves are identical at
+/// every level, only the trunk cylinders lose slices.
+const TREE_LOD: usize = 3;
+
+/// The snapshot of one legacy tree: its procedural species mesh at the live
+/// placement (a uniform `tree_model_scale`, quarter-turned, 0.1 m under —
+/// like `scene::plant_model`), wearing the species texture, so the mask
+/// list alpha-tests its leaves like the live cutout. `None` for anything
+/// but a legacy tree and for the placement failures that drop a box; grass
+/// keeps its box.
+pub fn snapshot_tree(
+    store: &ObjectStore,
+    idx: usize,
+    hm: &Heightmap,
+    band: f32,
+    textures: &mut dyn FnMut(Uuid) -> Option<usize>,
+) -> Option<BakeMesh> {
+    use aurora_prim::tree as legacy_tree;
+    let o = store.get(idx)?;
+    if o.pcode != LL_PCODE_LEGACY_TREE {
+        return None;
+    }
+    if !bakeable_shape(o) {
+        return None;
+    }
+    let (pos, rot) = world_transform(store, idx)?;
+    if !pos.is_finite() {
+        return None;
+    }
+    if (pos.z - hm.sample(pos.x, pos.y)).abs() > band {
+        return None;
+    }
+    let species = legacy_tree::tree_species(o.tree_species);
+    let generated = legacy_tree::generate_tree(species, TREE_LOD);
+    let mut faces = Vec::with_capacity(generated.faces.len());
+    for face in generated.faces {
+        // (VolumeFace and MeshFace share the layout: positions, normals,
+        // uvs and a u16 triangle list, counter-clockwise.)
+        faces.push(aurora_assets::mesh::MeshFace {
+            positions: face.positions,
+            normals: face.normals,
+            uvs: face.uvs,
+            indices: face.indices,
+            joints: Vec::new(),
+            weights: Vec::new(),
+            normalized_scale: None,
+        });
+    }
+    if faces.iter().all(|f| f.indices.is_empty() || f.positions.is_empty()) {
+        return None;
+    }
+    // Bark uvs repeat along the trunk while the atlas clamp holds [0, 1]:
+    // the trunk samples its edge texels, a flat bark tone at distance.
+    let s = legacy_tree::tree_model_scale(o.scale).max(0.001);
+    Some(BakeMesh {
+        position: (pos - Vec3::Z * 0.1).to_array(),
+        rotation: (rot * Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)).to_array(),
+        scale: Vec3::splat(s).to_array(),
+        colors: vec![[1.0; 4]],
+        faces,
+        images: vec![textures(species.texture)],
+        container: false,
+        budget: Some(TREE_TRIS_PER_OBJECT),
     })
 }
 
@@ -1497,10 +1581,14 @@ fn cell_side(area: f32, textured: bool) -> u16 {
         128
     } else if area >= 4.0 {
         64
-    } else {
+    } else if area >= 1.0 {
         // Small trim, windows and doors: a 32 px cell reads at impostor
         // distance and quadruples how many of them fit the atlas.
         32
+    } else {
+        // Foliage bits and tiny trim: a 16 px cell still reads at impostor
+        // distance, and the atlas mipmaps blur it like the rest.
+        16
     }
 }
 
@@ -1789,6 +1877,7 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
     // missed the budget falls back to the solid cell of its tint.
     let mut cells: Vec<PaintCell> = Vec::new();
     let mut cell_of: Vec<usize> = Vec::with_capacity(faces.len());
+    let mut demoted = 0usize;
     {
         let mut index: std::collections::HashMap<(Option<usize>, [u8; 4]), usize> = std::collections::HashMap::new();
         let mut textured = 0;
@@ -1802,6 +1891,7 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
                 }
                 if textured >= params.max_textured_cells {
                     face.image = None;
+                    demoted += 1;
                 } else {
                     textured += 1;
                     index.insert(key, cells.len());
@@ -1826,6 +1916,7 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
         images: req.images.len(),
         missed: req.images_missed,
         capped: req.images_capped,
+        demoted,
         culled_interiors: req.interiors_culled,
     };
     let side = params.atlas_side.max(64);
@@ -1852,7 +1943,8 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
                 break;
             }
             let end = (face + m.faces.len()).min(face_cells.len());
-            kept_tris += push_mesh(&mut mesh, m, params.mesh_tris_per_object.min(left), &face_cells[face..end]);
+            let per = m.budget.unwrap_or(params.mesh_tris_per_object).min(left);
+            kept_tris += push_mesh(&mut mesh, m, per, &face_cells[face..end]);
             face = end;
         }
         for b in &boxes {
@@ -2318,6 +2410,7 @@ mod baker_tests {
             faces: fixture_faces(),
             images: Vec::new(),
             container: false,
+            budget: None,
         }
     }
 
@@ -2335,6 +2428,7 @@ mod baker_tests {
             faces,
             images: Vec::new(),
             container: false,
+            budget: None,
         };
         let added = push_mesh(&mut mesh, &m, 2, &vec![full_cell(); m.faces.len()]);
         assert_eq!(added, 2);
@@ -2517,6 +2611,74 @@ mod baker_tests {
         assert_eq!(max_mesh_decode_tris(1), 2048, "low decodes the base");
         assert_eq!(max_mesh_decode_tris(2), 8192, "medium decodes more");
         assert_eq!(max_mesh_decode_tris(3), 8192, "high stays bounded");
+    }
+
+    #[test]
+    fn small_faces_take_smaller_cells() {
+        assert_eq!(cell_side(0.25, true), 16, "foliage bits");
+        assert_eq!(cell_side(2.0, true), 32, "small trim");
+        assert_eq!(cell_side(5.0, true), 64, "walls");
+        assert_eq!(cell_side(20.0, true), 128, "roofs");
+        assert_eq!(cell_side(20.0, false), 4, "solid faces stay tiny");
+    }
+
+    fn tree_update(local_id: u32) -> ObjectUpdate {
+        let mut update = test_update(local_id);
+        update.pcode = LL_PCODE_LEGACY_TREE;
+        update.tree_species = Some(0);
+        update
+    }
+
+    #[test]
+    fn legacy_trees_snapshot_their_species_mesh() {
+        // A legacy tree bakes its procedural species mesh at the live
+        // placement — never a box — wearing the species texture so the
+        // mask list cuts out its leaves.
+        let mut store = ObjectStore::default();
+        let idx = store.upsert(7, tree_update(401));
+        let hm = flat_heights(256, 21.0);
+        let shot = snapshot_tree(&store, idx, &hm, 100.0, &mut |_| Some(0)).expect("a tree snapshot");
+        assert_eq!(shot.faces.len(), 1, "one bark-and-leaf face");
+        let tris: usize = shot.faces.iter().map(|f| f.indices.len() / 3).sum();
+        assert!(tris > 10, "a whole tree, not a billboard: {tris} triangles");
+        assert_eq!(shot.images, vec![Some(0)], "the species texture");
+        assert_eq!(shot.colors, vec![[1.0; 4]], "white: the texture carries the green");
+        assert_eq!(shot.budget, Some(TREE_TRIS_PER_OBJECT));
+        assert!(!shot.container, "foliage shows the interior");
+        // Uniform live scale, quarter-turned, planted 0.1 m under.
+        let s = aurora_prim::tree::tree_model_scale(Vec3::new(2.0, 3.0, 4.0));
+        assert_eq!(shot.scale, [s, s, s]);
+        assert_eq!(
+            shot.rotation,
+            (Quat::IDENTITY * Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)).to_array()
+        );
+        assert_eq!(shot.position, [10.0, 20.0, 21.9]);
+        // Boxes never take trees: the box path stays empty for them.
+        assert!(snapshot_object(&store, idx, &hm, 100.0, &mut |_| None).is_none());
+        // ... and the tree snapshot refuses anything but a legacy tree.
+        let prim = store.upsert(7, test_update(402));
+        assert!(snapshot_tree(&store, prim, &hm, 100.0, &mut |_| None).is_none());
+    }
+
+    #[test]
+    fn a_mesh_budget_override_beats_the_shared_one() {
+        // Trees size their own budget: a dense generated LOD keeps its
+        // override while the shared budget would shred it to one triangle.
+        let mut m = test_mesh(2.0, vec![[1.0, 0.0, 1.0, 1.0]]);
+        m.budget = Some(100);
+        let mut req = test_request(64, 21.0, Vec::new());
+        req.meshes = vec![m];
+        let params = BakeParams {
+            terrain_step: 32,
+            max_tris: 10_000,
+            ground_band: 100.0,
+            max_objects: 64,
+            mesh_tris_per_object: 1,
+            max_textured_cells: 64,
+            atlas_side: 64,
+        };
+        let (region, _) = bake(&req, params).expect("a bake");
+        assert_eq!(region.triangles, 24 + 3, "terrain plus the whole fixture mesh");
     }
 
     #[test]
@@ -2805,6 +2967,7 @@ mod baker_tests {
         let (region, stats) = bake(&req, params).expect("a bake");
         assert_eq!(stats.faces, 18, "six faces per box");
         assert_eq!(stats.textured, 12, "the budget caps unique cells, not faces");
+        assert_eq!(stats.demoted, 6, "the green box's faces lose their cells");
         assert_eq!(stats.images, 2, "two images resolved");
         assert_eq!(stats.missed, 3, "the request's miss count flows through");
         assert_eq!(stats.capped, 5, "the request's capped count flows through");
@@ -2876,6 +3039,7 @@ mod baker_tests {
             faces: Vec::new(),
             images,
             container: false,
+            budget: None,
         }
     }
 
@@ -3194,8 +3358,8 @@ mod baker_tests {
         assert_eq!(far.max_tris, 10_000);
         assert_eq!(far.max_objects, 128);
         assert_eq!(far.ground_band, BakeParams::default().ground_band);
-        assert_eq!(BakeParams::default().max_textured_cells, 512, "cities wear hundreds of contents");
-        assert_eq!(far.max_textured_cells, 256);
+        assert_eq!(BakeParams::default().max_textured_cells, 2048, "tint fragments city cells");
+        assert_eq!(far.max_textured_cells, 512);
         // the same ground bakes smaller far away
         let req = test_request(64, 21.0, vec![test_box(4.0, [1.0, 0.0, 0.0, 1.0])]);
         let near = bake(&req, BakeParams::default()).expect("a bake").0.triangles;
