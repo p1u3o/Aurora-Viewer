@@ -2090,6 +2090,9 @@ impl World {
         let mut meshes = Vec::new();
         let mut boxes = Vec::new();
         let attempted: std::collections::HashSet<usize> = candidates.iter().take(region_impostors::MAX_MESH_SNAPSHOTS).copied().collect();
+        // Mesh objects baked as boxes, past the snapshot cap or after a
+        // failed snapshot: flat instead of shaped. Diagnostics only.
+        let mut mesh_box_fallbacks = 0usize;
         for (idx, _) in self.objects.iter().filter(|(_, o)| o.key.region == handle) {
             if attempted.contains(&idx) {
                 continue;
@@ -2106,8 +2109,17 @@ impl World {
                 }
                 continue;
             }
-            if let Some(one) = region_impostors::snapshot_object(&self.objects, idx, heightmap, band, &mut resolve) {
+            // A mesh past the snapshot cap still bakes its box below: flat
+            // instead of shaped, counted for the bake report.
+            let capped_mesh = !attempted.contains(&idx)
+                && self.objects.get(idx).is_some_and(|o| o.visual_volume().is_mesh());
+            if let Some(one) =
+                region_impostors::snapshot_object(&self.objects, idx, heightmap, band, mesh_dir.as_deref(), &mut resolve)
+            {
                 boxes.push(one);
+                if capped_mesh {
+                    mesh_box_fallbacks += 1;
+                }
             }
         }
         for idx in candidates.into_iter().take(region_impostors::MAX_MESH_SNAPSHOTS) {
@@ -2117,8 +2129,16 @@ impl World {
             match mesh {
                 Some(mesh) => meshes.push(mesh),
                 None => {
-                    if let Some(one) = region_impostors::snapshot_object(&self.objects, idx, heightmap, band, &mut resolve) {
+                    if let Some(one) = region_impostors::snapshot_object(
+                        &self.objects,
+                        idx,
+                        heightmap,
+                        band,
+                        mesh_dir.as_deref(),
+                        &mut resolve,
+                    ) {
                         boxes.push(one);
+                        mesh_box_fallbacks += 1;
                     }
                 }
             }
@@ -2171,6 +2191,7 @@ impl World {
             images_missed: missed,
             images_capped: capped,
             interiors_culled: interiors,
+            mesh_box_fallbacks,
         })
     }
 

@@ -452,6 +452,9 @@ pub struct BakeRequest {
     /// Objects dropped as a bigger shell's interior: their walls hide them.
     /// Diagnostics only, never encoded.
     pub interiors_culled: usize,
+    /// Mesh objects baked as boxes, past the snapshot cap or after a failed
+    /// snapshot: flat instead of shaped. Diagnostics only, never encoded.
+    pub mesh_box_fallbacks: usize,
 }
 
 /// How much of a bake wore texture pixels: reported with the bake so a
@@ -475,6 +478,8 @@ pub struct BakeStats {
     pub demoted: usize,
     /// Objects dropped as a bigger shell's interior.
     pub culled_interiors: usize,
+    /// Mesh objects baked as boxes: flat instead of shaped.
+    pub mesh_fallbacks: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -827,16 +832,59 @@ fn placement(store: &ObjectStore, idx: usize, hm: &Heightmap, band: f32) -> Opti
     Some((pos, rot))
 }
 
+/// The diffuse pixels and tint one face bakes with: the PBR base colour
+/// when the face wears a cached material, else the legacy texture entry.
+/// Faces default to the legacy map, but a PBR home wears a blank legacy
+/// texture and would bake white, so a cached material wins. An uncached
+/// material falls back the same way: its pixels would only arrive later.
+/// `mat_dir` is the cache's `mat` folder next to the mesh one; `None` (tests
+/// without a store) takes the legacy map. Only pixels cross into the
+/// request, never the material id.
+fn face_diffuse(
+    o: &Object,
+    face_no: usize,
+    mat_dir: Option<&std::path::Path>,
+    textures: &mut dyn FnMut(Uuid) -> Option<usize>,
+) -> ([f32; 4], Option<usize>) {
+    let legacy = o.visual_texture_face(face_no);
+    let Some(mat_id) = o.visual_material(face_no) else {
+        return (legacy.color, textures(legacy.texture));
+    };
+    if mat_id.is_nil() {
+        return (legacy.color, textures(legacy.texture));
+    }
+    let mat = mat_dir
+        .and_then(|dir| crate::cache::read(crate::cache::path(dir, "mat", &mat_id, "mat")).ok())
+        .and_then(|bytes| aurora_assets::parse_material_asset(&bytes).ok());
+    let Some(mat) = mat else {
+        return (legacy.color, textures(legacy.texture));
+    };
+    // GLTF_OVERRIDE_NULL_UUID clears the base texture: the factor colour
+    // stands alone.
+    let texture = match mat.base_color_texture {
+        Some(id) if id != aurora_assets::OVERRIDE_NULL_UUID => textures(id),
+        Some(_) => None,
+        None => textures(legacy.texture),
+    };
+    let mut tint = [0.0; 4];
+    for k in 0..4 {
+        tint[k] = legacy.color[k] * mat.base_color_factor[k];
+    }
+    (tint, texture)
+}
+
 /// The snapshot of one object for the baker, or `None` when it bakes to
 /// nothing (see `placement`). Mesh objects keep their box here: the request
 /// builder snapshots the cached ones as meshes first and only asks for the
 /// boxes of the rest. `textures` maps a face's texture id to the request's
 /// image (deduplicated and budgeted by the builder); `None` bakes solid.
+/// `mat_dir` feeds `face_diffuse` the material cache.
 pub fn snapshot_object(
     store: &ObjectStore,
     idx: usize,
     hm: &Heightmap,
     band: f32,
+    mat_dir: Option<&std::path::Path>,
     textures: &mut dyn FnMut(Uuid) -> Option<usize>,
 ) -> Option<BakeBox> {
     let o = store.get(idx)?;
@@ -850,7 +898,8 @@ pub fn snapshot_object(
     let (color, texture, shell) = if o.pcode == LL_PCODE_VOLUME {
         let face = o.visual_texture_face(0);
         let opaque = face.color[3] >= OPAQUE_ALPHA;
-        (face.color, textures(face.texture), !phantom && opaque)
+        let (color, texture) = face_diffuse(o, 0, mat_dir, textures);
+        (color, texture, !phantom && opaque)
     } else if o.pcode != LL_PCODE_LEGACY_TREE && o.is_tree() {
         ([0.25, 0.4, 0.18, 1.0], None, false)
     } else {
@@ -996,9 +1045,9 @@ pub fn snapshot_mesh(
     let mut colors = Vec::with_capacity(kept.len());
     let mut images = Vec::with_capacity(kept.len());
     for i in 0..kept.len() {
-        let face = o.visual_texture_face(i);
-        colors.push(face.color);
-        images.push(textures(face.texture));
+        let (color, image) = face_diffuse(o, i, Some(mesh_dir), textures);
+        colors.push(color);
+        images.push(image);
     }
     // A mesh shell hides its interior only when every submesh face is
     // opaque and the object itself is not phantom.
@@ -1671,24 +1720,32 @@ fn blit_image(src: &[u8], sw: u32, sh: u32, tint: [u8; 4], dst: &mut [u8], side:
         for x in 0..dw {
             let x0 = x * sw / dw;
             let x1 = ((x + 1) * sw).div_ceil(dw);
-            let mut sum = [0u32; 4];
+            // Alpha-weighted: transparent texels carry stale RGB (usually
+            // black), and unweighted averaging drags cutouts dark — a leaf
+            // card blitted small bakes black instead of green. Weight the
+            // colour by the alpha it rides with, like the coverage it has.
+            let mut rgb = [0u32; 3];
+            let mut alpha = 0u32;
             let mut n = 0u32;
             for sy in y0.min(sh.saturating_sub(1))..y1.min(sh) {
                 for sx in x0.min(sw.saturating_sub(1))..x1.min(sw) {
                     let p = (sy * sw + sx) as usize * 4;
                     if let Some(px) = src.get(p..p + 4) {
-                        for k in 0..4 {
-                            sum[k] += px[k] as u32;
+                        let a = px[3] as u32;
+                        for k in 0..3 {
+                            rgb[k] += px[k] as u32 * a;
                         }
+                        alpha += a;
                         n += 1;
                     }
                 }
             }
             let o = ((dy as usize + y as usize) * side as usize + dx as usize + x as usize) * 4;
             if let Some(cell) = dst.get_mut(o..o + 4) {
-                for k in 0..4 {
-                    cell[k] = ((sum[k] / n.max(1)) * tint[k] as u32 / 255) as u8;
+                for k in 0..3 {
+                    cell[k] = ((rgb[k] / alpha.max(1)) * tint[k] as u32 / 255) as u8;
                 }
+                cell[3] = ((alpha / n.max(1)) * tint[3] as u32 / 255) as u8;
             }
         }
     }
@@ -1840,8 +1897,20 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
     let mut faces: Vec<PaintFace> = Vec::new();
     for m in &meshes {
         let s = Vec3::from_array(m.scale).abs();
-        let area = (s.x * s.y).max(s.y * s.z).max(s.z * s.x);
-        for (face_no, _) in m.faces.iter().enumerate() {
+        for (face_no, face) in m.faces.iter().enumerate() {
+            // The face's world-space extent, not the object scale: a tree
+            // is metres tall on a sub-metre uniform scale, and a scaled-down
+            // unit model wears a mansion's footprint. Rotation preserves
+            // area, so the unrotated extents measure the cell it needs.
+            let mut lo = Vec3::splat(f32::MAX);
+            let mut hi = Vec3::splat(f32::MIN);
+            for p in &face.positions {
+                let v = Vec3::from_array(*p);
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+            let e = (hi - lo).max(Vec3::ZERO) * s;
+            let area = (e.x * e.y).max(e.y * e.z).max(e.z * e.x);
             let tint = m.colors.get(face_no).or(m.colors.last()).copied().unwrap_or([1.0; 4]);
             faces.push(PaintFace {
                 image: m.images.get(face_no).copied().flatten(),
@@ -1918,6 +1987,7 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
         capped: req.images_capped,
         demoted,
         culled_interiors: req.interiors_culled,
+        mesh_fallbacks: req.mesh_box_fallbacks,
     };
     let side = params.atlas_side.max(64);
     let splat = (side / 2).max(1);
@@ -2218,7 +2288,7 @@ mod baker_tests {
             images: Vec::new(),
             ground: [None; 4],
             images_missed: 0,
-            images_capped: 0, interiors_culled: 0,
+            images_capped: 0, interiors_culled: 0, mesh_box_fallbacks: 0,
         }
     }
 
@@ -2311,7 +2381,7 @@ mod baker_tests {
         let hm = flat_heights(256, 21.0);
         let params = BakeParams::default();
 
-        assert!(snapshot_object(&store, plain, &hm, params.ground_band, &mut |_| None).is_some());
+        assert!(snapshot_object(&store, plain, &hm, params.ground_band, None, &mut |_| None).is_some());
         for (idx, why) in [
             (avatar, "an avatar"),
             (worn, "a worn attachment"),
@@ -2320,7 +2390,7 @@ mod baker_tests {
             (skybox, "a skybox above the band"),
             (flat, "a degenerate size"),
         ] {
-            assert_eq!(snapshot_object(&store, idx, &hm, params.ground_band, &mut |_| None), None, "{why}");
+            assert_eq!(snapshot_object(&store, idx, &hm, params.ground_band, None, &mut |_| None), None, "{why}");
         }
     }
 
@@ -2338,7 +2408,7 @@ mod baker_tests {
         let hm = flat_heights(256, 21.0);
         let params = BakeParams::default();
 
-        let shot = snapshot_object(&store, child, &hm, params.ground_band, &mut |_| None).expect("the child bakes");
+        let shot = snapshot_object(&store, child, &hm, params.ground_band, None, &mut |_| None).expect("the child bakes");
         // a quarter turn about Z sends +X to +Y.
         assert!((shot.position[0] - 100.0).abs() < 1e-4, "{:?}", shot.position);
         assert!((shot.position[1] - 105.0).abs() < 1e-4, "{:?}", shot.position);
@@ -2347,7 +2417,7 @@ mod baker_tests {
         orphan.parent_id = 999;
         let orphan = store.upsert(7, orphan);
         assert_eq!(
-            snapshot_object(&store, orphan, &hm, params.ground_band, &mut |_| None),
+            snapshot_object(&store, orphan, &hm, params.ground_band, None, &mut |_| None),
             None,
             "no misplaced box"
         );
@@ -2366,7 +2436,7 @@ mod baker_tests {
         let hm = flat_heights(256, 21.0);
         let params = BakeParams::default();
 
-        let shot = snapshot_object(&store, idx, &hm, params.ground_band, &mut |_| None).expect("the prim bakes");
+        let shot = snapshot_object(&store, idx, &hm, params.ground_band, None, &mut |_| None).expect("the prim bakes");
         assert_eq!(shot.color, [1.0, 0.0, 0.0, 1.0]);
         let mut mesh = BakedMesh::default();
         push_box(&mut mesh, &shot, &[full_cell(); 6]);
@@ -2654,10 +2724,95 @@ mod baker_tests {
         );
         assert_eq!(shot.position, [10.0, 20.0, 21.9]);
         // Boxes never take trees: the box path stays empty for them.
-        assert!(snapshot_object(&store, idx, &hm, 100.0, &mut |_| None).is_none());
+        assert!(snapshot_object(&store, idx, &hm, 100.0, None, &mut |_| None).is_none());
         // ... and the tree snapshot refuses anything but a legacy tree.
         let prim = store.upsert(7, test_update(402));
         assert!(snapshot_tree(&store, prim, &hm, 100.0, &mut |_| None).is_none());
+    }
+
+    #[test]
+    fn faces_prefer_the_cached_pbr_base_colour() {
+        // A PBR face bakes its material's base colour texture, not the blank
+        // legacy one; an uncached material falls back to the legacy map.
+        use aurora_assets::PbrMaterial;
+        let base = Uuid::new_v4();
+        let mat_id = Uuid::new_v4();
+        let dir = std::env::temp_dir().join(format!("aurora-impostor-mat-{mat_id}"));
+        let mat = PbrMaterial {
+            base_color_texture: Some(base),
+            base_color_factor: [0.5, 1.0, 1.0, 1.0],
+            ..Default::default()
+        };
+        let bytes = mat.encode_asset().expect("a material encodes");
+        let path = crate::cache::path(&dir, "mat", &mat_id, "mat");
+        std::fs::create_dir_all(path.parent().expect("a mat folder")).expect("a mat folder");
+        std::fs::write(&path, &bytes).expect("the fixture file");
+        let mut store = ObjectStore::default();
+        let mut update = test_update(401);
+        update.extra.render_materials = vec![(0, mat_id)];
+        let idx = store.upsert(7, update);
+        let hm = flat_heights(256, 21.0);
+        let mut seen = Vec::new();
+        let shot = snapshot_object(
+            &store,
+            idx,
+            &hm,
+            100.0,
+            Some(dir.as_path()),
+            &mut |id| {
+                seen.push(id);
+                Some(seen.len() - 1)
+            },
+        )
+        .expect("the prim bakes");
+        assert_eq!(seen, vec![base], "the base colour resolves, not the legacy texture");
+        assert_eq!(shot.texture, Some(0));
+        assert_eq!(shot.color, [0.5, 1.0, 1.0, 1.0], "the factor folds into the tint");
+        // Without the material file the legacy map serves.
+        let legacy = store.upsert(7, test_update(402));
+        let shot = snapshot_object(&store, legacy, &hm, 100.0, Some(dir.as_path()), &mut |_| None)
+            .expect("the legacy prim bakes");
+        assert!(shot.texture.is_none(), "nothing cached, nothing textured");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mesh_faces_prefer_the_cached_pbr_base_colour() {
+        use aurora_assets::PbrMaterial;
+        let mesh_id = Uuid::new_v4();
+        let base = Uuid::new_v4();
+        let mat_id = Uuid::new_v4();
+        let dir = std::env::temp_dir().join(format!("aurora-impostor-meshmat-{mat_id}"));
+        write_mesh_fixture(&dir, &mesh_id);
+        let mat = PbrMaterial {
+            base_color_texture: Some(base),
+            ..Default::default()
+        };
+        let path = crate::cache::path(&dir, "mat", &mat_id, "mat");
+        std::fs::create_dir_all(path.parent().expect("a mat folder")).expect("a mat folder");
+        std::fs::write(&path, mat.encode_asset().expect("a material encodes")).expect("the fixture file");
+        let mut store = ObjectStore::default();
+        let mut update = mesh_update(401, mesh_id);
+        update.extra.render_materials = vec![(0, mat_id)];
+        let idx = store.upsert(7, update);
+        let hm = flat_heights(256, 21.0);
+        let mut seen = Vec::new();
+        let shot = snapshot_mesh(
+            &store,
+            idx,
+            &hm,
+            100.0,
+            &dir,
+            &mut |id| {
+                seen.push(id);
+                Some(seen.len() - 1)
+            },
+            MESH_LOD_DEFAULT as usize,
+        )
+        .expect("the mesh bakes");
+        assert_eq!(seen, vec![base], "the base colour resolves, not the legacy texture");
+        assert_eq!(shot.images, vec![Some(0)]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2677,8 +2832,9 @@ mod baker_tests {
             max_textured_cells: 64,
             atlas_side: 64,
         };
-        let (region, _) = bake(&req, params).expect("a bake");
+        let (region, stats) = bake(&req, params).expect("a bake");
         assert_eq!(region.triangles, 24 + 3, "terrain plus the whole fixture mesh");
+        assert_eq!(stats.mesh_fallbacks, 0, "meshes are not fallback boxes");
     }
 
     #[test]
@@ -3172,7 +3328,7 @@ mod baker_tests {
         update.texture_entry = Some(Arc::new(faces.clone()));
         let idx = store.upsert(7, update);
         let hm = flat_heights(256, 21.0);
-        let shot = snapshot_object(&store, idx, &hm, 100.0, &mut |_| None).expect("the prim bakes");
+        let shot = snapshot_object(&store, idx, &hm, 100.0, None, &mut |_| None).expect("the prim bakes");
         assert!(shot.container, "opaque volumes count as shells");
         // Glass shows the interior: a translucent face contains nothing.
         let mut glass = faces.clone();
@@ -3180,14 +3336,14 @@ mod baker_tests {
         let mut update = test_update(303);
         update.texture_entry = Some(Arc::new(glass));
         let idx = store.upsert(7, update);
-        let shot = snapshot_object(&store, idx, &hm, 100.0, &mut |_| None).expect("the glass bakes");
+        let shot = snapshot_object(&store, idx, &hm, 100.0, None, &mut |_| None).expect("the glass bakes");
         assert!(!shot.container, "translucent faces contain nothing");
         // Phantom walls are not really there.
         let mut update = test_update(304);
         update.texture_entry = Some(Arc::new(faces));
         update.update_flags = PRIM_PHANTOM;
         let idx = store.upsert(7, update);
-        let shot = snapshot_object(&store, idx, &hm, 100.0, &mut |_| None).expect("the phantom bakes");
+        let shot = snapshot_object(&store, idx, &hm, 100.0, None, &mut |_| None).expect("the phantom bakes");
         assert!(!shot.container, "phantom prims contain nothing");
     }
 
@@ -3227,6 +3383,7 @@ mod baker_tests {
             images_missed: 0,
             images_capped: 0,
             interiors_culled: 0,
+            mesh_box_fallbacks: 0,
         };
         let params = BakeParams {
             atlas_side: 64,
@@ -3281,7 +3438,7 @@ mod baker_tests {
             images: Vec::new(),
             ground: [None; 4],
             images_missed: 0,
-            images_capped: 0, interiors_culled: 0,
+            images_capped: 0, interiors_culled: 0, mesh_box_fallbacks: 0,
         };
         let params = BakeParams {
             atlas_side: 64,
