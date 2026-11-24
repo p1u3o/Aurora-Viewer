@@ -4044,9 +4044,12 @@ impl App {
             }
             let distance = self.sweep_distance(handle).unwrap_or(LOD_FULL_DISTANCE_M);
             let params = lod_params(distance);
-            let Some(req) = self.world.impostor_bake_request(handle, params.ground_band, &|id| {
-                crate::scene::region_impostor::bake_pixels(&self.scene.textures, &id)
-            }) else {
+            let Some(req) = self.world.impostor_bake_request(
+                handle,
+                params.ground_band,
+                &|id| crate::scene::region_impostor::bake_pixels(&self.scene.textures, &id),
+                self.settings.debug.region_impostor_mesh_lod as usize,
+            ) else {
                 continue;
             };
             log::info!("region sweep: baking {handle:#x} from {distance:.0} m");
@@ -4102,9 +4105,12 @@ impl App {
             return;
         };
         let params: BakeParams = lod_params(0.0);
-        let Some(req) = self.world.impostor_bake_request(main, params.ground_band, &|id| {
-            crate::scene::region_impostor::bake_pixels(&self.scene.textures, &id)
-        }) else {
+        let Some(req) = self.world.impostor_bake_request(
+            main,
+            params.ground_band,
+            &|id| crate::scene::region_impostor::bake_pixels(&self.scene.textures, &id),
+            self.settings.debug.region_impostor_mesh_lod as usize,
+        ) else {
             self.world.system_notice(
                 aurora_i18n::tr!("region-sweep-nothing-to-bake"),
                 crate::world::notice_topics::Topic::Info,
@@ -13585,6 +13591,7 @@ impl App {
             self.scene.max_avatars = self.settings.max_avatars as usize;
             self.scene.hidden_types = self.settings.debug.hidden_types;
             self.scene.region_impostor.set_range(self.settings.debug.region_impostor_range);
+            self.scene.region_impostor.set_mesh_lod(self.settings.debug.region_impostor_mesh_lod);
             self.scene.planet_radius = self.settings.planet_radius();
             if self.demo {
                 self.scene.max_avatars = crate::demo::impostor_flip(self.scene.max_avatars);

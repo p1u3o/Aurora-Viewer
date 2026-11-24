@@ -867,6 +867,12 @@ pub const MAX_MESH_SNAPSHOTS: usize = 128;
 /// Most triangles decoded per mesh object: the stride pass keeps a tenth of
 /// this at most, so decoding more only burns time.
 const MAX_MESH_DECODE_TRIS: usize = 2048;
+/// Highest mesh LOD the baker takes: 0 lowest … 3 high, like the asset
+/// (`MeshHeader::lods`). A debug knob, low by default like the live view.
+pub const MESH_LOD_MAX: u32 = 3;
+/// The mesh LOD the baker takes unless the knob says otherwise: low, what
+/// the live viewer draws at impostor distance and what past bakes hold.
+pub const MESH_LOD_DEFAULT: u32 = 1;
 
 /// The parts of a mesh cache file, by their start in the asset: a whole asset
 /// is one part at zero. Mirrors `scene::mesh_bytes` (canonical there), failing
@@ -899,11 +905,13 @@ fn mesh_cache_sections(file: &[u8]) -> Option<Vec<(u64, &[u8])>> {
     Some(parts)
 }
 
-/// The snapshot of one mesh object for the baker: the decoded low LOD from
-/// the local mesh cache, or `None` when the object is not a mesh, its asset
-/// is missing, or anything about the file looks off — the caller then bakes
-/// its box. The asset id fetches the bytes and never leaves this function.
-/// `textures` maps each submesh's texture id like the box snapshot's.
+/// The snapshot of one mesh object for the baker: the decoded LOD from the
+/// local mesh cache (a debug knob, low by default), or `None` when the
+/// object is not a mesh, its asset is missing, or anything about the file
+/// looks off — the caller then bakes its box. A missing LOD falls back like
+/// the live viewer: the next lower one, else the next higher one. The asset
+/// id fetches the bytes and never leaves this function. `textures` maps
+/// each submesh's texture id like the box snapshot's.
 pub fn snapshot_mesh(
     store: &ObjectStore,
     idx: usize,
@@ -911,6 +919,7 @@ pub fn snapshot_mesh(
     band: f32,
     mesh_dir: &std::path::Path,
     textures: &mut dyn FnMut(Uuid) -> Option<usize>,
+    lod: usize,
 ) -> Option<BakeMesh> {
     use aurora_assets::mesh::{decode_mesh_lod, parse_mesh_header};
     let o = store.get(idx)?;
@@ -927,11 +936,7 @@ pub fn snapshot_mesh(
     let parts = mesh_cache_sections(&file)?;
     let first = parts.iter().find(|(start, _)| *start == 0)?.1;
     let header = parse_mesh_header(first).ok()?;
-    // Low or lowest only: a bake never fetches medium or high.
-    let lod = header.actual_lod(1)?;
-    if lod > 1 {
-        return None;
-    }
+    let lod = header.actual_lod(lod)?;
     let (start, len) = header.lods[lod]?;
     if len == 0 {
         return None;
@@ -2358,7 +2363,7 @@ mod baker_tests {
         let hm = flat_heights(256, 21.0);
         let params = BakeParams::default();
 
-        let shot = snapshot_mesh(&store, idx, &hm, params.ground_band, &dir, &mut |_| None).expect("the cached mesh snapshots");
+        let shot = snapshot_mesh(&store, idx, &hm, params.ground_band, &dir, &mut |_| None, MESH_LOD_DEFAULT as usize).expect("the cached mesh snapshots");
         assert_eq!(shot.faces.len(), 1);
         assert_eq!(shot.faces[0].indices.len(), 3);
         // The asset id fetched the bytes and stays out of the snapshot.
@@ -2381,9 +2386,64 @@ mod baker_tests {
         // A missing file falls back to nothing here (the request builder
         // takes the box instead); a nil id never touches the disk.
         let missing = store.upsert(7, mesh_update(402, Uuid::new_v4()));
-        assert_eq!(snapshot_mesh(&store, missing, &hm, params.ground_band, &dir, &mut |_| None), None);
+        assert_eq!(snapshot_mesh(&store, missing, &hm, params.ground_band, &dir, &mut |_| None, MESH_LOD_DEFAULT as usize), None);
         let nil = store.upsert(7, mesh_update(403, Uuid::nil()));
-        assert_eq!(snapshot_mesh(&store, nil, &hm, params.ground_band, &dir, &mut |_| None), None);
+        assert_eq!(snapshot_mesh(&store, nil, &hm, params.ground_band, &dir, &mut |_| None, MESH_LOD_DEFAULT as usize), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_requested_mesh_lod_is_baked_with_live_fallback() {
+        use aurora_assets::mesh::{FixtureFace, fixture_low_lod, parse_mesh_header, section_bytes};
+        use aurora_llsd::{llsd_map, to_binary};
+        // Low: one triangle; medium: two. The snapshot takes the requested
+        // LOD, falling back like the live viewer when the asset lacks it.
+        let one = FixtureFace {
+            positions: vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]],
+            normals: None,
+            uvs: None,
+            indices: vec![0, 1, 2],
+        };
+        let two = FixtureFace {
+            positions: vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 2.0, 0.0], [0.0, 2.0, 0.0]],
+            normals: None,
+            uvs: None,
+            indices: vec![0, 1, 2, 0, 2, 3],
+        };
+        let section_of = |asset: &[u8]| {
+            let header = parse_mesh_header(asset).expect("a fixture header");
+            let (start, len) = header.lods[1].expect("the low section");
+            section_bytes(asset, (start, len)).expect("the section").to_vec()
+        };
+        let (low, med) = (section_of(&fixture_low_lod(&[one])), section_of(&fixture_low_lod(&[two])));
+        let header = to_binary(&llsd_map! {
+            "version" => 1,
+            "creator" => Uuid::nil(),
+            "low_lod" => llsd_map!{ "offset" => 0, "size" => low.len() as i32 },
+            "medium_lod" => llsd_map!{ "offset" => low.len() as i32, "size" => med.len() as i32 },
+        });
+        let mut asset = header;
+        asset.extend_from_slice(&low);
+        asset.extend_from_slice(&med);
+        let mesh_id = Uuid::new_v4();
+        let dir = std::env::temp_dir().join(format!("aurora-impostor-lod-{mesh_id}"));
+        let path = crate::cache::path(&dir, "mesh", &mesh_id, "mesh");
+        std::fs::create_dir_all(path.parent().expect("a mesh folder")).expect("a mesh folder");
+        std::fs::write(&path, &asset).expect("the fixture file");
+        let mut store = ObjectStore::default();
+        let hm = flat_heights(256, 21.0);
+        let mut tris = |lod: usize| {
+            let idx = store.upsert(7, mesh_update(401, mesh_id));
+            let shot = snapshot_mesh(&store, idx, &hm, 100.0, &dir, &mut |_| None, lod).expect("a snapshot");
+            assert_eq!(shot.faces.len(), 1);
+            shot.faces[0].indices.len() / 3
+        };
+        assert_eq!(tris(2), 2, "medium on request");
+        assert_eq!(tris(1), 1, "low on request");
+        // Lowest is missing: the next higher one, like the live viewer.
+        assert_eq!(tris(0), 1, "lowest falls back to low");
+        // High is missing: the next lower one.
+        assert_eq!(tris(3), 2, "high falls back to medium");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3026,7 +3086,7 @@ mod baker_tests {
         let shot = snapshot_mesh(&store, idx, &hm, 100.0, &dir, &mut |id| {
             seen.push(id);
             Some(0)
-        })
+        }, MESH_LOD_DEFAULT as usize)
         .expect("the cached mesh snapshots");
         assert!(!seen.is_empty(), "the face texture is resolved");
         let _ = std::fs::remove_dir_all(&dir);
@@ -3204,11 +3264,12 @@ mod flow_tests {
     #[test]
     fn bake_requests_need_a_grid_and_ground() {
         let (mut world, handle, _) = demo_world();
-        assert!(world.impostor_bake_request(handle, 100.0, &|_| None).is_some(), "demo ground bakes");
+        let lod = MESH_LOD_DEFAULT as usize;
+        assert!(world.impostor_bake_request(handle, 100.0, &|_| None, lod).is_some(), "demo ground bakes");
         world.grid_name.clear();
-        assert_eq!(world.impostor_bake_request(handle, 100.0, &|_| None), None, "no cache identity");
+        assert_eq!(world.impostor_bake_request(handle, 100.0, &|_| None, lod), None, "no cache identity");
         let fresh = super::super::World::new(Arc::new(AvatarLibrary::load()));
-        assert_eq!(fresh.impostor_bake_request(handle, 100.0, &|_| None), None, "no region");
+        assert_eq!(fresh.impostor_bake_request(handle, 100.0, &|_| None, lod), None, "no region");
     }
 
     #[test]
@@ -3218,7 +3279,9 @@ mod flow_tests {
         if let Some(region) = world.regions.get_mut(&handle) {
             region.heightmap.heights.fill(21.0);
         }
-        let req = world.impostor_bake_request(handle, 100.0, &|_| None).expect("demo ground bakes");
+        let req = world
+            .impostor_bake_request(handle, 100.0, &|_| None, MESH_LOD_DEFAULT as usize)
+            .expect("demo ground bakes");
         let (region, _) = bake(&req, BakeParams::default()).expect("a bake");
         assert!(region.triangles > 0);
         let dir = std::env::temp_dir().join(format!("aurora-region-flow-{}", Uuid::new_v4()));

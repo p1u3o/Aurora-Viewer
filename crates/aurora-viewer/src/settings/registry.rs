@@ -34,9 +34,17 @@
 //!
 //! Lists, per-account maps and values with no default are not listed: they
 //! have no single value to edit.
+//!
+//! Two session-only exceptions, `debug.region_impostor_range` and
+//! `debug.region_impostor_mesh_lod`, listed below by hand. The `debug`
+//! section skips serialisation (it resets at each launch), so the document
+//! walk would never see them; the entries below read the live values and
+//! `set` writes them back directly, and no settings file ever holds them.
 
 use super::Settings;
-use serde_json::{Map, Value};
+use crate::scene::region_impostor::{DEFAULT_RANGE_M, MAX_RANGE_M, MIN_RANGE_M};
+use crate::world::region_impostors::{MESH_LOD_DEFAULT, MESH_LOD_MAX};
+use serde_json::{Map, Value, json};
 
 /// Settings of the login and of this PC, or that another path has to change
 /// (the cache folder moves its files, the version drives the migrations).
@@ -192,6 +200,19 @@ pub fn entries(settings: &Settings, defaults: &Value) -> Vec<Entry> {
     if let (Value::Object(values), Value::Object(defaults)) = (&current, defaults) {
         walk("", values, defaults, &mut out);
     }
+    // The session-only exceptions above: the live values, the defaults.
+    out.push(Entry {
+        key: "debug.region_impostor_range".to_owned(),
+        kind: Kind::Float,
+        value: json!(settings.debug.region_impostor_range),
+        default: json!(DEFAULT_RANGE_M),
+    });
+    out.push(Entry {
+        key: "debug.region_impostor_mesh_lod".to_owned(),
+        kind: Kind::Int,
+        value: json!(settings.debug.region_impostor_mesh_lod),
+        default: json!(MESH_LOD_DEFAULT),
+    });
     out.sort_by(|a, b| a.key.cmp(&b.key));
     out
 }
@@ -242,7 +263,19 @@ fn patch(document: &mut Value, key: &str, value: Value) -> Result<(), String> {
 /// Sets one setting. `value` must be understood by the setting's type as a
 /// settings file would be: otherwise nothing changes and the reason comes
 /// back. The setting's bounds apply (`Settings::sanitized`), as for a file.
+/// The session-only `debug.region_impostor_*` keys write the live value
+/// instead: clamped like their overrides, and never reaching a file.
 pub fn set(settings: &mut Settings, key: &str, value: Value) -> Result<(), String> {
+    if key == "debug.region_impostor_range" {
+        let range = value.as_f64().ok_or_else(|| format!("{key} needs a number"))? as f32;
+        settings.debug.region_impostor_range = range.clamp(MIN_RANGE_M, MAX_RANGE_M);
+        return Ok(());
+    }
+    if key == "debug.region_impostor_mesh_lod" {
+        let lod = value.as_u64().ok_or_else(|| format!("{key} needs a whole number 0–3"))? as u32;
+        settings.debug.region_impostor_mesh_lod = lod.min(MESH_LOD_MAX);
+        return Ok(());
+    }
     if hidden(key) || shows_an_id(&value) {
         return Err(format!("{key} cannot be changed here"));
     }
@@ -469,6 +502,43 @@ mod tests {
         set(&mut s, "fps_limit", json!(1_000_000)).expect("set");
         assert_eq!(s.fps_limit, s.clone().sanitized().fps_limit);
         assert!(s.fps_limit < 1_000_000);
+    }
+
+    #[test]
+    fn the_impostor_range_is_listed_live_and_never_saved() {
+        let mut s = Settings::default();
+        let entry = entry_of(&s, "debug.region_impostor_range");
+        assert_eq!(entry.kind, Kind::Float);
+        assert!(!entry.changed());
+        // A number writes the live value, clamped like the override.
+        set(&mut s, "debug.region_impostor_range", json!(512.0)).expect("set");
+        assert_eq!(s.debug.region_impostor_range, 512.0);
+        assert!(entry_of(&s, "debug.region_impostor_range").changed());
+        set(&mut s, "debug.region_impostor_range", json!(1_000_000.0)).expect("set");
+        assert_eq!(s.debug.region_impostor_range, MAX_RANGE_M);
+        set(&mut s, "debug.region_impostor_range", json!("far")).expect_err("needs a number");
+        // The file never holds it: a save round trip resets it.
+        let json = serde_json::to_string(&s.to_saved()).expect("settings JSON");
+        assert!(!json.contains("region_impostor_range"), "never persisted");
+    }
+
+    #[test]
+    fn the_impostor_mesh_lod_is_listed_live_and_never_saved() {
+        let mut s = Settings::default();
+        let entry = entry_of(&s, "debug.region_impostor_mesh_lod");
+        assert_eq!(entry.kind, Kind::Int);
+        assert_eq!(entry.default, json!(MESH_LOD_DEFAULT));
+        assert!(!entry.changed());
+        // A whole number writes the live value, clamped to the asset's LODs.
+        set(&mut s, "debug.region_impostor_mesh_lod", json!(2)).expect("set");
+        assert_eq!(s.debug.region_impostor_mesh_lod, 2);
+        assert!(entry_of(&s, "debug.region_impostor_mesh_lod").changed());
+        set(&mut s, "debug.region_impostor_mesh_lod", json!(9)).expect("set");
+        assert_eq!(s.debug.region_impostor_mesh_lod, MESH_LOD_MAX);
+        set(&mut s, "debug.region_impostor_mesh_lod", json!(1.5)).expect_err("whole numbers only");
+        set(&mut s, "debug.region_impostor_mesh_lod", json!(-1)).expect_err("0–3 only");
+        let json = serde_json::to_string(&s.to_saved()).expect("settings JSON");
+        assert!(!json.contains("region_impostor_mesh_lod"), "never persisted");
     }
 
     #[test]

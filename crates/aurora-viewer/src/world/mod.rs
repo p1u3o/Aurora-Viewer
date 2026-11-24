@@ -2033,12 +2033,14 @@ impl World {
     /// without a grid name (no cache identity), a handshake, or ground.
     /// `textures` decodes a texture id to owned pixels on the calling
     /// thread; the worker only composites. Only asset ids ever reach it,
-    /// only pixels come back, so no id enters the request.
+    /// only pixels come back, so no id enters the request. `mesh_lod` is
+    /// the mesh LOD the snapshots take (a debug knob, low by default).
     pub fn impostor_bake_request(
         &self,
         handle: RegionHandle,
         band: f32,
         textures: &dyn Fn(Uuid) -> Option<region_impostors::BakeImage>,
+        mesh_lod: usize,
     ) -> Option<region_impostors::BakeRequest> {
         use std::collections::HashMap;
         let region = self.regions.get(&handle)?;
@@ -2099,7 +2101,7 @@ impl World {
         for idx in candidates.into_iter().take(region_impostors::MAX_MESH_SNAPSHOTS) {
             let mesh = mesh_dir
                 .as_deref()
-                .and_then(|dir| region_impostors::snapshot_mesh(&self.objects, idx, heightmap, band, dir, &mut resolve));
+                .and_then(|dir| region_impostors::snapshot_mesh(&self.objects, idx, heightmap, band, dir, &mut resolve, mesh_lod));
             match mesh {
                 Some(mesh) => meshes.push(mesh),
                 None => {

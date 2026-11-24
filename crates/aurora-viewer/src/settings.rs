@@ -620,6 +620,12 @@ pub struct DebugView {
     /// UI, never saved): the horizon density test knob. Clamped 256–4096,
     /// back to 1536 at each launch.
     pub region_impostor_range: f32,
+    /// Which mesh LOD region impostors bake (Developer only, the Debug
+    /// Settings window, never saved): 0 lowest … 3 high, like the asset;
+    /// low by default, what past bakes hold. A missing LOD falls back like
+    /// the live viewer. Medium (2) tests whether holes come from a bad low
+    /// LOD; higher LODs cost bigger cache reads.
+    pub region_impostor_mesh_lod: u32,
 }
 
 impl DebugView {
@@ -2792,6 +2798,7 @@ impl Default for Settings {
             world_overlays: Default::default(),
             debug: DebugView {
                 region_impostor_range: crate::scene::region_impostor::DEFAULT_RANGE_M,
+                region_impostor_mesh_lod: crate::world::region_impostors::MESH_LOD_DEFAULT,
                 ..Default::default()
             },
             dev_toolbox: None,

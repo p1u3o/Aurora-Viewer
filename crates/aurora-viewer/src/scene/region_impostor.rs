@@ -89,6 +89,7 @@ pub struct RegionImpostors {
     skipped: HashMap<RegionHandle, Instant>,
     preview: Option<ImpostorGpu>,
     range: f32,
+    mesh_lod: u32,
 }
 
 impl Default for RegionImpostors {
@@ -99,6 +100,7 @@ impl Default for RegionImpostors {
             skipped: HashMap::new(),
             preview: None,
             range: DEFAULT_RANGE_M,
+            mesh_lod: crate::world::region_impostors::MESH_LOD_DEFAULT,
         }
     }
 }
@@ -304,6 +306,13 @@ impl RegionImpostors {
         self.range = range.clamp(MIN_RANGE_M, MAX_RANGE_M);
     }
 
+    /// The mesh LOD test knob, from the debug settings (Developer only,
+    /// never saved): 0 lowest … 3 high. Clamped here so the baker never
+    /// sees a LOD the asset cannot name.
+    pub fn set_mesh_lod(&mut self, lod: u32) {
+        self.mesh_lod = lod.min(crate::world::region_impostors::MESH_LOD_MAX);
+    }
+
     /// Whether a preview is up (demo file or window).
     pub fn previewing(&self) -> bool {
         self.preview.is_some()
@@ -372,7 +381,7 @@ impl RegionImpostors {
                     Some((center - world.agent.position).length())
                 })
                 .map_or(BakeParams::default(), crate::world::region_impostors::lod_params);
-            if let Some(req) = world.impostor_bake_request(handle, params.ground_band, textures) {
+            if let Some(req) = world.impostor_bake_request(handle, params.ground_band, textures, self.mesh_lod as usize) {
                 // Detached: the worker seals the file on its own; the next
                 // sync draws it once the region drops.
                 let _bake = crate::world::region_impostors::spawn_bake_and_save(store.clone(), req, params);
