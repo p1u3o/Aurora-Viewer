@@ -5,10 +5,12 @@
 //!
 //! The mesh is region-local (the record carries the region's offset, as the
 //! terrain chunks do), lit like any matte face so that it takes the sun, the
-//! haze and the night with it, and opaque: it casts no shadow, shows in no
-//! reflection, probe or water pass, and is never picked (the picking tables
-//! only know objects). Its colours ride a small texture, one texel per
-//! vertex, because the mesh arena carries no vertex colours.
+//! haze and the night with it, and opaque apart from an alpha cutout (masked
+//! like a legacy face at 0.33, so cutout foliage keeps its holes): it casts
+//! no shadow, shows in no reflection, probe or water pass, and is never
+//! picked (the picking tables only know objects). Its colours ride a small
+//! texture, one texel per vertex, because the mesh arena carries no vertex
+//! colours.
 
 use super::CullView;
 use crate::world::World;
@@ -197,6 +199,11 @@ fn mip_levels(side: u32) -> u32 {
     levels
 }
 
+/// Alpha cutoff for the impostor's mask test: without a material LL uses
+/// 0.33 for PASS_ALPHA_MASK (llvovolume.cpp), so cutout foliage keeps its
+/// holes while solid geometry is untouched.
+const MASK_CUTOFF: f32 = 0.33;
+
 fn make_record(tex: u32, offset: Vec3, handle: RegionHandle) -> DrawRecord {
     DrawRecord {
         model: Mat4::from_translation(offset).to_cols_array_2d(),
@@ -207,7 +214,11 @@ fn make_record(tex: u32, offset: Vec3, handle: RegionHandle) -> DrawRecord {
             aurora_render::textures::WHITE,
             aurora_render::textures::WHITE,
         ],
-        flags: [flags::LEGACY_MAT, 0, 0, 0],
+        // Alpha-tested like a masked legacy face: cutout foliage (leaf
+        // planes with transparent texels) draws its holes instead of its
+        // quads. Solid faces carry full alpha and are unaffected.
+        flags: [flags::LEGACY_MAT | flags::ALPHA_MASK, 0, 0, 0],
+        params: [0.0, 0.0, 0.0, MASK_CUTOFF],
         identity: [
             aurora_render::oit_tie(*b"auroraregionimp!", (handle ^ (handle >> 32)) as u32),
             0,
@@ -462,6 +473,14 @@ mod tests {
 
     /// An impostor stands out past the draw distance: its range is the
     /// cache's own, a kilometre and a half.
+    #[test]
+    fn impostor_records_are_alpha_tested_but_not_blended() {
+        let record = make_record(7, Vec3::ZERO, PREVIEW_HANDLE);
+        assert_ne!(record.flags[0] & flags::ALPHA_MASK, 0, "cutout foliage draws its holes");
+        assert_eq!(record.flags[0] & flags::ALPHA_BLEND, 0, "still opaque blending");
+        assert_eq!(record.params[3], MASK_CUTOFF, "LL's no-material mask cutoff");
+    }
+
     #[test]
     fn an_impostor_is_drawn_past_the_draw_distance() {
         let eye = Vec3::ZERO;
