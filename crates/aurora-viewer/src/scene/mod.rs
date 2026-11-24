@@ -6082,18 +6082,20 @@ impl Scene {
         .unwrap_or_else(new_local);
         self.visit_tmp = visit;
         self.lists.opaque = result.opaque;
-        // Baked impostors of the dropped neighbouring regions: lit and
-        // opaque like any matte face, but in no other list (no shadow, no
-        // reflection, no probe, and nothing to pick).
-        // (none while the terrain hiding hides the impostors with it; their
-        // range is the cache's own, not the draw distance)
-        if !self.hidden_types.terrain {
-            self.region_impostor.append_visible(view, view.eye, &mut self.lists.opaque);
-        }
         self.lists.water_exclusion = result.water_exclusion;
         self.lists.opaque_two_sided = result.opaque2;
         self.lists.mask = result.mask;
         self.lists.mask_two_sided = result.mask2;
+        // Baked impostors of the dropped neighbouring regions: lit like any
+        // masked face (alpha-tested at the record's cutoff, so cutout
+        // foliage keeps its holes), but in no other list (no shadow, no
+        // reflection, no probe, and nothing to pick). Solid texels are
+        // unaffected: full alpha always passes the test.
+        // (none while the terrain hiding hides the impostors with it; their
+        // range is the cache's own, not the draw distance)
+        if !self.hidden_types.terrain {
+            self.region_impostor.append_visible(view, view.eye, &mut self.lists.mask);
+        }
         self.blend_tmp = result.blend;
         self.blend_tmp.extend(
             [

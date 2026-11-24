@@ -430,8 +430,9 @@ impl RegionImpostors {
         }
     }
 
-    /// The impostors in view, after the terrain: lit, opaque, and nothing
-    /// else (no shadow, reflection, probe or pick list takes them).
+    /// The impostors in view, after the terrain: into the caller's mask
+    /// list, so the record's alpha test applies. Nothing else takes them
+    /// (no shadow, reflection, probe or pick list).
     ///
     /// Their distance has nothing to do with the draw distance: a region's
     /// impostor is what shows it once that distance no longer streams it, so
