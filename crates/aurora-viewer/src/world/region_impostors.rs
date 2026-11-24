@@ -458,6 +458,9 @@ pub struct BakeRequest {
     /// Mesh objects baked as boxes, past the snapshot cap or after a failed
     /// snapshot: flat instead of shaped. Diagnostics only, never encoded.
     pub mesh_box_fallbacks: usize,
+    /// Mesh objects in the region when it baked: snapshots were attempted
+    /// for the first `MAX_MESH_SNAPSHOTS` biggest. Diagnostics only.
+    pub mesh_candidates: usize,
 }
 
 /// How much of a bake wore texture pixels: reported with the bake so a
@@ -483,6 +486,14 @@ pub struct BakeStats {
     pub culled_interiors: usize,
     /// Mesh objects baked as boxes: flat instead of shaped.
     pub mesh_fallbacks: usize,
+    /// Mesh objects baked as meshes (trees included).
+    pub meshes: usize,
+    /// Mesh objects in the region when it baked.
+    pub mesh_candidates: usize,
+    /// Boxes dropped by the object cap: smallest first, gone entirely.
+    pub boxes_dropped: usize,
+    /// Worker wall time for the whole bake, milliseconds.
+    pub bake_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1893,6 +1904,7 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
     };
     let mut boxes: Vec<BakeBox> = req.boxes.iter().copied().filter(keep_box).collect();
     boxes.sort_by(|a, b| box_volume(b).partial_cmp(&box_volume(a)).unwrap_or(std::cmp::Ordering::Equal));
+    let boxes_dropped = boxes.len().saturating_sub(params.max_objects);
     boxes.truncate(params.max_objects);
     let mut meshes: Vec<&BakeMesh> = req.meshes.iter().collect();
     meshes.sort_by(|a, b| mesh_volume(b).partial_cmp(&mesh_volume(a)).unwrap_or(std::cmp::Ordering::Equal));
@@ -1992,6 +2004,11 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
         demoted,
         culled_interiors: req.interiors_culled,
         mesh_fallbacks: req.mesh_box_fallbacks,
+        meshes: req.meshes.len(),
+        mesh_candidates: req.mesh_candidates,
+        boxes_dropped,
+        // Timed by the worker below.
+        bake_ms: 0,
     };
     let side = params.atlas_side.max(64);
     let splat = (side / 2).max(1);
@@ -2092,9 +2109,11 @@ pub fn spawn_bake_and_save(
     std::thread::Builder::new()
         .name("region-bake".to_owned())
         .spawn(move || {
-            let Some((region, stats)) = bake(&req, params) else {
+            let started = std::time::Instant::now();
+            let Some((region, mut stats)) = bake(&req, params) else {
                 return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "unusable bake request"));
             };
+            stats.bake_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
             save(&store, &region)?;
             Ok((region, stats))
         })
@@ -2292,7 +2311,7 @@ mod baker_tests {
             images: Vec::new(),
             ground: [None; 4],
             images_missed: 0,
-            images_capped: 0, interiors_culled: 0, mesh_box_fallbacks: 0,
+            images_capped: 0, interiors_culled: 0, mesh_box_fallbacks: 0, mesh_candidates: 0,
         }
     }
 
@@ -2839,6 +2858,9 @@ mod baker_tests {
         let (region, stats) = bake(&req, params).expect("a bake");
         assert_eq!(region.triangles, 24 + 3, "terrain plus the whole fixture mesh");
         assert_eq!(stats.mesh_fallbacks, 0, "meshes are not fallback boxes");
+        assert_eq!((stats.meshes, stats.mesh_candidates), (1, 0));
+        assert_eq!(stats.boxes_dropped, 0, "nothing truncated");
+        assert_eq!(stats.bake_ms, 0, "the worker stamps the time, not bake()");
     }
 
     #[test]
@@ -3388,6 +3410,7 @@ mod baker_tests {
             images_capped: 0,
             interiors_culled: 0,
             mesh_box_fallbacks: 0,
+            mesh_candidates: 0,
         };
         let params = BakeParams {
             atlas_side: 64,
@@ -3442,7 +3465,7 @@ mod baker_tests {
             images: Vec::new(),
             ground: [None; 4],
             images_missed: 0,
-            images_capped: 0, interiors_culled: 0, mesh_box_fallbacks: 0,
+            images_capped: 0, interiors_culled: 0, mesh_box_fallbacks: 0, mesh_candidates: 0,
         };
         let params = BakeParams {
             atlas_side: 64,

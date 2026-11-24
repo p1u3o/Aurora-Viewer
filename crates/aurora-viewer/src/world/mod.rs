@@ -2089,6 +2089,7 @@ impl World {
         });
         let mut meshes = Vec::new();
         let mut boxes = Vec::new();
+        let mesh_candidates = candidates.len();
         let attempted: std::collections::HashSet<usize> = candidates.iter().take(region_impostors::MAX_MESH_SNAPSHOTS).copied().collect();
         // Mesh objects baked as boxes, past the snapshot cap or after a
         // failed snapshot: flat instead of shaped. Diagnostics only.
@@ -2192,6 +2193,7 @@ impl World {
             images_capped: capped,
             interiors_culled: interiors,
             mesh_box_fallbacks,
+            mesh_candidates,
         })
     }
 
