@@ -317,9 +317,12 @@ impl Default for BakeParams {
     fn default() -> Self {
         Self {
             terrain_step: 4,
-            max_tris: 40_000,
+            // Sized for a city, not a village: a few thousand boxes and a
+            // few hundred meshes decimate into ~100k triangles, a few MB
+            // of mesh and a 5 MB atlas, baked in seconds on the worker.
+            max_tris: 100_000,
             ground_band: 100.0,
-            max_objects: 512,
+            max_objects: 2048,
             mesh_tris_per_object: 150,
             // A textured city wears thousands of faces over hundreds of
             // unique contents, fragmented further by tint: sharing cells
@@ -925,8 +928,9 @@ const MAX_MESH_FILE_BYTES: u64 = 1024 * 1024;
 pub const MAX_IMAGES_PER_BAKE: usize = 512;
 /// Most mesh snapshots per bake request, biggest objects first: bounds the
 /// snapshot thread's reads, and the triangle budget keeps about this many
-/// anyway. The rest fall back to their boxes.
-pub const MAX_MESH_SNAPSHOTS: usize = 128;
+/// anyway. The rest fall back to their boxes (counted as boxed meshes in
+/// the bake report).
+pub const MAX_MESH_SNAPSHOTS: usize = 256;
 /// Most triangles decoded per mesh object: the stride pass keeps a tenth of
 /// this at most, so decoding more only burns time.
 const MAX_MESH_DECODE_TRIS: usize = 2048;
