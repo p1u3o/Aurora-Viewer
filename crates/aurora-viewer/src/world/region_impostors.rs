@@ -868,6 +868,22 @@ pub const MAX_MESH_SNAPSHOTS: usize = 128;
 /// Most triangles decoded per mesh object: the stride pass keeps a tenth of
 /// this at most, so decoding more only burns time.
 const MAX_MESH_DECODE_TRIS: usize = 2048;
+/// Most triangles decoded per mesh object at this LOD: the stride pass keeps
+/// about a tenth of the decode, so the cap grows with the keep budget below.
+/// Four times per level above low like the budget, capped so the snapshot
+/// reads stay bounded on a downtown region.
+pub fn max_mesh_decode_tris(lod: u32) -> usize {
+    (MAX_MESH_DECODE_TRIS << (2 * lod.saturating_sub(1))).min(8192)
+}
+
+/// Triangles of decimated mesh geometry kept per object at this mesh LOD:
+/// higher LODs decode denser meshes, so a fixed budget would keep every Nth
+/// triangle of a dense mesh — a disconnected shard soup. Four times per level
+/// above low (lod 1), the level both the near and the far params are tuned
+/// for; lower levels keep the base budget.
+pub fn mesh_tris_for_lod(base: u32, lod: u32) -> u32 {
+    base.saturating_mul(4u32.saturating_pow(lod.saturating_sub(1)))
+}
 /// Highest mesh LOD the baker takes: 0 lowest … 3 high, like the asset
 /// (`MeshHeader::lods`). A debug knob, low by default like the live view.
 pub const MESH_LOD_MAX: u32 = 3;
@@ -949,12 +965,13 @@ pub fn snapshot_mesh(
     let faces = decode_mesh_lod(section).ok()?;
     let mut kept = Vec::new();
     let mut tris = 0;
+    let decode_cap = max_mesh_decode_tris(lod.min(MESH_LOD_MAX as usize) as u32);
     for face in faces {
         let face_tris = face.indices.len() / 3;
         if face_tris == 0 || face.positions.is_empty() {
             continue;
         }
-        if tris + face_tris > MAX_MESH_DECODE_TRIS {
+        if tris + face_tris > decode_cap {
             break;
         }
         tris += face_tris;
@@ -2485,6 +2502,21 @@ mod baker_tests {
         // High is missing: the next lower one.
         assert_eq!(tris(3), 2, "high falls back to medium");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn higher_lods_keep_more_triangles_per_object() {
+        // The keep budget grows with the decoded LOD: a fixed budget would
+        // keep every Nth triangle of a dense high LOD, a shard soup.
+        assert_eq!(mesh_tris_for_lod(150, 0), 150, "lowest keeps the base");
+        assert_eq!(mesh_tris_for_lod(150, 1), 150, "low keeps the base");
+        assert_eq!(mesh_tris_for_lod(150, 2), 600, "medium quadruples");
+        assert_eq!(mesh_tris_for_lod(150, 3), 2400, "high quadruples again");
+        assert_eq!(mesh_tris_for_lod(40, 3), 640, "the far base scales too");
+        assert_eq!(max_mesh_decode_tris(0), 2048, "lowest decodes the base");
+        assert_eq!(max_mesh_decode_tris(1), 2048, "low decodes the base");
+        assert_eq!(max_mesh_decode_tris(2), 8192, "medium decodes more");
+        assert_eq!(max_mesh_decode_tris(3), 8192, "high stays bounded");
     }
 
     #[test]

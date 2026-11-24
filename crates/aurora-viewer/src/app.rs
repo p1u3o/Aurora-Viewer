@@ -4043,12 +4043,14 @@ impl App {
                 continue;
             }
             let distance = self.sweep_distance(handle).unwrap_or(LOD_FULL_DISTANCE_M);
-            let params = lod_params(distance);
+            let mut params = lod_params(distance);
+            let mesh_lod = self.settings.debug.region_impostor_mesh_lod;
+            params.mesh_tris_per_object = crate::world::region_impostors::mesh_tris_for_lod(params.mesh_tris_per_object, mesh_lod);
             let Some(req) = self.world.impostor_bake_request(
                 handle,
                 params.ground_band,
                 &|id| crate::scene::region_impostor::bake_pixels(&self.scene.textures, &id),
-                self.settings.debug.region_impostor_mesh_lod as usize,
+                mesh_lod as usize,
             ) else {
                 continue;
             };
@@ -4096,7 +4098,7 @@ impl App {
     /// full detail, whatever the sweep would choose. The worker reports
     /// back through the poll below.
     fn bake_current_region(&mut self) {
-        use crate::world::region_impostors::{BakeParams, lod_params, spawn_bake_and_save};
+        use crate::world::region_impostors::{BakeParams, lod_params, mesh_tris_for_lod, spawn_bake_and_save};
         let Some(main) = self.world.main_region else {
             self.world.system_notice(
                 aurora_i18n::tr!("region-sweep-nothing-to-bake"),
@@ -4104,12 +4106,14 @@ impl App {
             );
             return;
         };
-        let params: BakeParams = lod_params(0.0);
+        let mut params: BakeParams = lod_params(0.0);
+        let mesh_lod = self.settings.debug.region_impostor_mesh_lod;
+        params.mesh_tris_per_object = mesh_tris_for_lod(params.mesh_tris_per_object, mesh_lod);
         let Some(req) = self.world.impostor_bake_request(
             main,
             params.ground_band,
             &|id| crate::scene::region_impostor::bake_pixels(&self.scene.textures, &id),
-            self.settings.debug.region_impostor_mesh_lod as usize,
+            mesh_lod as usize,
         ) else {
             self.world.system_notice(
                 aurora_i18n::tr!("region-sweep-nothing-to-bake"),
