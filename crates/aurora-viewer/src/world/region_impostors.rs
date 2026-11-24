@@ -271,8 +271,8 @@ pub fn save(store: &Path, region: &BakedRegion) -> std::io::Result<()> {
 // per static object near the ground, coloured by its face colour — and the
 // decimated low LOD of mesh objects whose asset sits in the local cache,
 // coloured per submesh by its face colour. One texture atlas rides along
-// (the textured ground splat plus resampled diffuse texels per textured
-// face, solid-colour cells past the face budget): asset ids only fetch on
+// (the textured ground splat plus resampled diffuse texels per shared
+// cell, solid-colour cells past the cell budget): asset ids only fetch on
 // the main thread and only owned pixels cross into the request, so the
 // 2026-11-22 no-export-filter decision covers decimated mesh vertices and
 // resampled texels under these exact constraints (lossy,
@@ -302,9 +302,11 @@ pub struct BakeParams {
     /// LOD, biggest objects first); boxes keep whatever the meshes leave of
     /// the object half of `max_tris`.
     pub mesh_tris_per_object: u32,
-    /// Most faces textured from cached pixels (biggest first); the rest get
-    /// solid-colour cells. Bounds the snapshot thread's decodes.
-    pub max_textured_faces: usize,
+    /// Most unique textured cells from cached pixels (biggest first; faces
+    /// sharing an image and tint share one cell, so hundreds of faces fit
+    /// hundreds of contents); the rest get solid-colour cells. Bounds the
+    /// snapshot thread's decodes.
+    pub max_textured_cells: usize,
     /// Atlas side in texels (square, mipmapped at upload).
     pub atlas_side: u16,
 }
@@ -317,12 +319,11 @@ impl Default for BakeParams {
             ground_band: 100.0,
             max_objects: 512,
             mesh_tris_per_object: 150,
-            // A textured city wears hundreds of faces: white base colours
-            // read blank past this, and the overflow demotes gracefully.
-            // The 32 px tier for small faces keeps the 1024 atlas (and its
-            // ~5 MB) enough for about twice the old budget; image decodes
-            // stay capped by `MAX_IMAGES_PER_BAKE`.
-            max_textured_faces: 512,
+            // A textured city wears hundreds of faces but far fewer unique
+            // contents: sharing cells by image and tint fits them in the
+            // 1024 atlas (and its ~5 MB); image decodes stay capped by
+            // `MAX_IMAGES_PER_BAKE`.
+            max_textured_cells: 512,
             atlas_side: 1024,
         }
     }
@@ -347,7 +348,7 @@ pub fn lod_params(distance_m: f32) -> BakeParams {
             ground_band: BakeParams::default().ground_band,
             max_objects: 128,
             mesh_tris_per_object: 40,
-            max_textured_faces: 256,
+            max_textured_cells: 256,
             atlas_side: 1024,
         }
     }
@@ -1433,6 +1434,17 @@ struct PaintFace {
     area: f32,
 }
 
+/// One atlas cell's content: every face with this image and tint samples
+/// it, so a repeated window texture is painted once, not per window.
+#[derive(Clone, Copy, Debug)]
+struct PaintCell {
+    /// Index into the request's images (`None`: solid-colour cell).
+    image: Option<usize>,
+    tint: [u8; 4],
+    /// Largest face area in the group in square metres: picks the cell size.
+    area: f32,
+}
+
 /// Shelf allocator for the atlas: deterministic for a face order.
 struct AtlasPacker {
     side: u16,
@@ -1475,12 +1487,12 @@ fn cell_side(area: f32, textured: bool) -> u16 {
     }
 }
 
-/// Lay the faces out in the atlas after the terrain splat, biggest first as
-/// emitted: textured faces past the budget and any overflow demote to solid
-/// 4x4 cells, so every face lands somewhere. Solid 4x4 cells always fit the
-/// face counts the snapshot caps allow, so this always succeeds. Returns the
-/// splat's rect first, then one rect per face.
-fn pack_faces(side: u16, splat: u16, faces: &mut [PaintFace]) -> (UvRect, Vec<UvRect>) {
+/// Lay the cells out in the atlas after the terrain splat, biggest first as
+/// emitted: textured cells past the budget and any overflow demote to solid
+/// 4x4 cells, so every cell lands somewhere. Solid 4x4 cells always fit the
+/// cell counts sharing allows, so this always succeeds. Returns the splat's
+/// rect first, then one rect per cell.
+fn pack_faces(side: u16, splat: u16, faces: &mut [PaintCell]) -> (UvRect, Vec<UvRect>) {
     loop {
         let mut packer = AtlasPacker {
             side,
@@ -1518,7 +1530,7 @@ fn pack_faces(side: u16, splat: u16, faces: &mut [PaintFace]) -> (UvRect, Vec<Uv
         if ok {
             return (splat_rect, rects);
         }
-        // Demote the smallest textured face (last in emission order) and
+        // Demote the smallest textured cell (last in emission order) and
         // lay out again.
         if faces.iter_mut().rev().find_map(|f| f.image.take()).is_none() {
             // Unreachable: solid 4x4 cells always fit the capped face counts.
@@ -1755,12 +1767,39 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
             });
         }
     }
-    let mut textured = 0;
-    for face in faces.iter_mut() {
-        if face.image.is_some() {
-            textured += 1;
-            if textured > params.max_textured_faces {
-                face.image = None;
+    // Faces sharing an image and tint share one atlas cell: the budget
+    // counts unique textured cells, biggest first, and a face whose content
+    // missed the budget falls back to the solid cell of its tint.
+    let mut cells: Vec<PaintCell> = Vec::new();
+    let mut cell_of: Vec<usize> = Vec::with_capacity(faces.len());
+    {
+        let mut index: std::collections::HashMap<(Option<usize>, [u8; 4]), usize> = std::collections::HashMap::new();
+        let mut textured = 0;
+        for face in faces.iter_mut() {
+            if face.image.is_some() {
+                let key = (face.image, face.tint);
+                if let Some(&found) = index.get(&key) {
+                    cells[found].area = cells[found].area.max(face.area);
+                    cell_of.push(found);
+                    continue;
+                }
+                if textured >= params.max_textured_cells {
+                    face.image = None;
+                } else {
+                    textured += 1;
+                    index.insert(key, cells.len());
+                    cells.push(PaintCell { image: face.image, tint: face.tint, area: face.area });
+                    cell_of.push(cells.len() - 1);
+                    continue;
+                }
+            }
+            let key = (None, face.tint);
+            if let Some(&found) = index.get(&key) {
+                cell_of.push(found);
+            } else {
+                index.insert(key, cells.len());
+                cells.push(PaintCell { image: None, tint: face.tint, area: 0.0 });
+                cell_of.push(cells.len() - 1);
             }
         }
     }
@@ -1774,8 +1813,9 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
     };
     let side = params.atlas_side.max(64);
     let splat = (side / 2).max(1);
-    let (splat_rect, rects) = pack_faces(side, splat, &mut faces);
-    debug_assert_eq!(rects.len(), faces.len());
+    let (splat_rect, rects) = pack_faces(side, splat, &mut cells);
+    debug_assert_eq!(rects.len(), cells.len());
+    let face_cells: Vec<UvRect> = cell_of.iter().map(|&cell| rects[cell]).collect();
     let object_budget = params.max_tris / 2;
     let mut kept_tris = 0u32;
     let mut step = params.terrain_step.max(1);
@@ -1794,17 +1834,17 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
             if left == 0 {
                 break;
             }
-            let end = (face + m.faces.len()).min(rects.len());
-            kept_tris += push_mesh(&mut mesh, m, params.mesh_tris_per_object.min(left), &rects[face..end]);
+            let end = (face + m.faces.len()).min(face_cells.len());
+            kept_tris += push_mesh(&mut mesh, m, params.mesh_tris_per_object.min(left), &face_cells[face..end]);
             face = end;
         }
         for b in &boxes {
             if kept_tris + 12 > object_budget {
                 break;
             }
-            let end = (face + 6).min(rects.len());
+            let end = (face + 6).min(face_cells.len());
             if end - face == 6
-                && let Ok(cells) = rects[face..end].try_into()
+                && let Ok(cells) = face_cells[face..end].try_into()
             {
                 push_box(&mut mesh, b, cells);
                 kept_tris += 12;
@@ -1814,7 +1854,7 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
         if mesh.triangles() <= params.max_tris || step >= req.size.0.max(req.size.1).max(1) {
             let mut rgba = vec![0u8; side as usize * side as usize * 4];
             paint_splat(&mut rgba, side, splat, &hm, &comp, req.water_height, req.size, &req.ground, &req.images);
-            for (paint, rect) in faces.iter().zip(rects.iter()) {
+            for (paint, rect) in cells.iter().zip(rects.iter()) {
                 let dx = (rect.u0 * side as f32).round() as u16;
                 let dy = (rect.v0 * side as f32).round() as u16;
                 let dw = ((rect.u1 - rect.u0) * side as f32).round().max(1.0) as u16;
@@ -2321,7 +2361,7 @@ mod baker_tests {
             ground_band: 100.0,
             max_objects: 64,
             mesh_tris_per_object: 150,
-            max_textured_faces: 64,
+            max_textured_cells: 64,
             atlas_side: 1024,
         };
         let (region, _) = bake(&req, params).expect("a bake");
@@ -2375,7 +2415,7 @@ mod baker_tests {
             ground_band: 100.0,
             max_objects: 64,
             mesh_tris_per_object: 150,
-            max_textured_faces: 64,
+            max_textured_cells: 64,
             atlas_side: 1024,
         };
         let (region, _) = bake(&req, params).expect("a bake");
@@ -2507,7 +2547,7 @@ mod baker_tests {
             ground_band: 100.0,
             max_objects: 64,
             mesh_tris_per_object: 150,
-            max_textured_faces: 64,
+            max_textured_cells: 64,
             atlas_side: 1024,
         };
         let (region, _) = bake(&req, params).expect("a bake");
@@ -2621,8 +2661,8 @@ mod baker_tests {
         assert_eq!(decode_mesh(&bad_index), None, "an index past the verts");
     }
 
-    fn paint_cell(textured: bool) -> PaintFace {
-        PaintFace {
+    fn paint_cell(textured: bool) -> PaintCell {
+        PaintCell {
             image: textured.then_some(0),
             tint: [255, 255, 255, 255],
             area: if textured { 100.0 } else { 1.0 },
@@ -2674,10 +2714,10 @@ mod baker_tests {
         let side = 512;
         let splat = 256;
         let mut faces = vec![
-            PaintFace { image: Some(0), tint: [255, 255, 255, 255], area: 100.0 },
-            PaintFace { image: Some(1), tint: [255, 255, 255, 255], area: 9.0 },
-            PaintFace { image: Some(2), tint: [255, 255, 255, 255], area: 1.0 },
-            PaintFace { image: None, tint: [255, 255, 255, 255], area: 1.0 },
+            PaintCell { image: Some(0), tint: [255, 255, 255, 255], area: 100.0 },
+            PaintCell { image: Some(1), tint: [255, 255, 255, 255], area: 9.0 },
+            PaintCell { image: Some(2), tint: [255, 255, 255, 255], area: 1.0 },
+            PaintCell { image: None, tint: [255, 255, 255, 255], area: 1.0 },
         ];
         let (_, rects) = pack_faces(side, splat, &mut faces);
         assert_eq!(rects.len(), 4);
@@ -2689,46 +2729,51 @@ mod baker_tests {
     }
 
     #[test]
-    fn textured_faces_past_the_budget_bake_solid() {
+    fn textured_cells_are_shared_and_past_the_budget_bake_solid() {
         // Red-blue checker, white tint: the cell keeps the texels as they are.
         #[rustfmt::skip]
         let image = BakeImage { size: [2, 2], rgba: vec![
             255, 0, 0, 255,   0, 0, 255, 255,
               0, 0, 255, 255, 255, 0, 0, 255,
         ] };
+        let blue = BakeImage { size: [1, 1], rgba: vec![0, 0, 255, 255] };
         let mut req = test_request(16, 21.0, Vec::new());
-        req.images = vec![image];
+        req.images = vec![image, blue];
         req.images_missed = 3;
         req.images_capped = 5;
         req.interiors_culled = 7;
+        // The first two boxes share image and tint: one cell for all twelve
+        // faces. The third box's content misses the one-cell budget and its
+        // faces fall back to the solid cell of their green tint.
+        let white = |position: [f32; 3]| BakeBox {
+            position,
+            rotation: Quat::IDENTITY.to_array(),
+            scale: [2.0, 2.0, 2.0],
+            color: [1.0, 1.0, 1.0, 1.0],
+            texture: Some(0),
+            container: false,
+        };
         req.boxes = vec![
+            white([4.0, 4.0, 22.0]),
+            white([12.0, 12.0, 22.0]),
             BakeBox {
-                position: [4.0, 4.0, 22.0],
-                rotation: Quat::IDENTITY.to_array(),
-                scale: [2.0, 2.0, 2.0],
-                color: [1.0, 1.0, 1.0, 1.0],
-                texture: Some(0),
-                container: false,
-            },
-            BakeBox {
-                position: [12.0, 12.0, 22.0],
+                position: [8.0, 8.0, 22.0],
                 rotation: Quat::IDENTITY.to_array(),
                 scale: [2.0, 2.0, 2.0],
                 color: [0.0, 1.0, 0.0, 1.0],
-                texture: Some(0),
+                texture: Some(1),
                 container: false,
             },
         ];
-        // Six textured faces fit the first box; the second box's six go solid.
         let params = BakeParams {
-            max_textured_faces: 6,
+            max_textured_cells: 1,
             atlas_side: 512,
             ..BakeParams::default()
         };
         let (region, stats) = bake(&req, params).expect("a bake");
-        assert_eq!(stats.faces, 12, "six faces per box");
-        assert_eq!(stats.textured, 6, "the budget caps the textured cells");
-        assert_eq!(stats.images, 1, "one image resolved");
+        assert_eq!(stats.faces, 18, "six faces per box");
+        assert_eq!(stats.textured, 12, "the budget caps unique cells, not faces");
+        assert_eq!(stats.images, 2, "two images resolved");
         assert_eq!(stats.missed, 3, "the request's miss count flows through");
         assert_eq!(stats.capped, 5, "the request's capped count flows through");
         assert_eq!(stats.culled_interiors, 7, "the request's culled count flows through");
@@ -2737,7 +2782,7 @@ mod baker_tests {
         assert_eq!(atlas.side, 512);
         // One box face is 4 verts / 2 tris, after the terrain: each face's
         // verts share one cell.
-        let base = mesh.verts.len() - 2 * 6 * 4;
+        let base = mesh.verts.len() - 3 * 6 * 4;
         let face_uvs = |face: usize| {
             mesh.verts[base + face * 4..base + face * 4 + 4]
                 .iter()
@@ -2751,7 +2796,9 @@ mod baker_tests {
             .fold([f32::INFINITY, f32::NEG_INFINITY], |[a, b], x| [a.min(x), b.max(x)]);
         // Cell widths survive u16 uv quantization (1/65535).
         assert!((du[1] - du[0] - 64.0 / 512.0).abs() < 1e-3, "one 64-texel cell: {textured:?}");
-        let solid = face_uvs(6);
+        // The second box's faces sample that same shared cell.
+        assert_eq!(face_uvs(6), textured, "shared image and tint share the cell");
+        let solid = face_uvs(12);
         let su = solid
             .iter()
             .map(|uv| uv[0])
@@ -3115,8 +3162,8 @@ mod baker_tests {
         assert_eq!(far.max_tris, 10_000);
         assert_eq!(far.max_objects, 128);
         assert_eq!(far.ground_band, BakeParams::default().ground_band);
-        assert_eq!(BakeParams::default().max_textured_faces, 512, "cities wear hundreds of faces");
-        assert_eq!(far.max_textured_faces, 256);
+        assert_eq!(BakeParams::default().max_textured_cells, 512, "cities wear hundreds of contents");
+        assert_eq!(far.max_textured_cells, 256);
         // the same ground bakes smaller far away
         let req = test_request(64, 21.0, vec![test_box(4.0, [1.0, 0.0, 0.0, 1.0])]);
         let near = bake(&req, BakeParams::default()).expect("a bake").0.triangles;
