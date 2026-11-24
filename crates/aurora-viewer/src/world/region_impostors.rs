@@ -318,7 +318,10 @@ impl Default for BakeParams {
             mesh_tris_per_object: 150,
             // A textured city wears hundreds of faces: white base colours
             // read blank past this, and the overflow demotes gracefully.
-            max_textured_faces: 256,
+            // The 32 px tier for small faces keeps the 1024 atlas (and its
+            // ~5 MB) enough for about twice the old budget; image decodes
+            // stay capped by `MAX_IMAGES_PER_BAKE`.
+            max_textured_faces: 512,
             atlas_side: 1024,
         }
     }
@@ -343,7 +346,7 @@ pub fn lod_params(distance_m: f32) -> BakeParams {
             ground_band: BakeParams::default().ground_band,
             max_objects: 128,
             mesh_tris_per_object: 40,
-            max_textured_faces: 128,
+            max_textured_faces: 256,
             atlas_side: 1024,
         }
     }
@@ -1451,8 +1454,12 @@ fn cell_side(area: f32, textured: bool) -> u16 {
         4
     } else if area >= 16.0 {
         128
-    } else {
+    } else if area >= 4.0 {
         64
+    } else {
+        // Small trim, windows and doors: a 32 px cell reads at impostor
+        // distance and quadruples how many of them fit the atlas.
+        32
     }
 }
 
@@ -2507,6 +2514,25 @@ mod baker_tests {
     }
 
     #[test]
+    fn small_textured_faces_take_32_texel_cells() {
+        let side = 512;
+        let splat = 256;
+        let mut faces = vec![
+            PaintFace { image: Some(0), tint: [255, 255, 255, 255], area: 100.0 },
+            PaintFace { image: Some(1), tint: [255, 255, 255, 255], area: 9.0 },
+            PaintFace { image: Some(2), tint: [255, 255, 255, 255], area: 1.0 },
+            PaintFace { image: None, tint: [255, 255, 255, 255], area: 1.0 },
+        ];
+        let (_, rects) = pack_faces(side, splat, &mut faces);
+        assert_eq!(rects.len(), 4);
+        let width = |r: &UvRect| ((r.u1 - r.u0) * side as f32).round() as u16;
+        assert_eq!(width(&rects[0]), 128, "a wall");
+        assert_eq!(width(&rects[1]), 64, "a door");
+        assert_eq!(width(&rects[2]), 32, "window trim");
+        assert_eq!(width(&rects[3]), 4, "solid stays tiny");
+    }
+
+    #[test]
     fn textured_faces_past_the_budget_bake_solid() {
         // Red-blue checker, white tint: the cell keeps the texels as they are.
         #[rustfmt::skip]
@@ -2865,8 +2891,8 @@ mod baker_tests {
         assert_eq!(far.max_tris, 10_000);
         assert_eq!(far.max_objects, 128);
         assert_eq!(far.ground_band, BakeParams::default().ground_band);
-        assert_eq!(BakeParams::default().max_textured_faces, 256, "cities wear hundreds of faces");
-        assert_eq!(far.max_textured_faces, 128);
+        assert_eq!(BakeParams::default().max_textured_faces, 512, "cities wear hundreds of faces");
+        assert_eq!(far.max_textured_faces, 256);
         // the same ground bakes smaller far away
         let req = test_request(64, 21.0, vec![test_box(4.0, [1.0, 0.0, 0.0, 1.0])]);
         let near = bake(&req, BakeParams::default()).expect("a bake").0.triangles;
