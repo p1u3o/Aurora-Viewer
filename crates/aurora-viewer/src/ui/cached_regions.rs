@@ -24,6 +24,7 @@ pub enum CachedRegionsAction {
     Delete(PathBuf),
     Preview(PathBuf),
     ClosePreview,
+    BakeCurrent,
 }
 
 fn size_label(bytes: u64) -> String {
@@ -79,6 +80,19 @@ pub fn show(
     let mut floater = Floater::new(WINDOW, aurora_i18n::tr!("cached-regions-title"), pos, Vec2::new(420.0, 300.0));
     floater.min_size = Vec2::new(360.0, 200.0);
     floater.show(ctx, p, open, |ui| {
+        if widgets::action_button(
+            ui,
+            p,
+            "database-filled",
+            aurora_i18n::tr!("region-sweep-bake-current"),
+            ActionKind::Flat,
+            Vec2::new(0.0, 28.0),
+        )
+        .clicked()
+        {
+            action = Some(CachedRegionsAction::BakeCurrent);
+        }
+        widgets::divider(ui, p);
         if rows.is_empty() {
             ui.label(aurora_i18n::tr!("cached-regions-empty"));
             return;
@@ -93,6 +107,8 @@ pub fn show(
                         ui.label(&row.name);
                         ui.label(details(&row.entry, now));
                     });
+                    // A zero width fits the content: 28 px is the icon-only
+                    // size and clips these text labels.
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if widgets::action_button(
                             ui,
@@ -100,7 +116,7 @@ pub fn show(
                             "trash-filled",
                             aurora_i18n::tr!("cached-regions-delete"),
                             ActionKind::Flat,
-                            Vec2::new(28.0, 28.0),
+                            Vec2::new(0.0, 28.0),
                         )
                         .clicked()
                         {
@@ -119,7 +135,7 @@ pub fn show(
                                 CachedRegionsAction::Preview(row.entry.file.clone()),
                             )
                         };
-                        if widgets::action_button(ui, p, "eye-filled", label, kind, Vec2::new(28.0, 28.0)).clicked() {
+                        if widgets::action_button(ui, p, "eye-filled", label, kind, Vec2::new(0.0, 28.0)).clicked() {
                             action = Some(preview_action);
                         }
                     });

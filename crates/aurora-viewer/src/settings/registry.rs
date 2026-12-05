@@ -35,8 +35,9 @@
 //! Lists, per-account maps and values with no default are not listed: they
 //! have no single value to edit.
 //!
-//! Two session-only exceptions, `debug.region_impostor_range` and
-//! `debug.region_impostor_mesh_lod`, listed below by hand. The `debug`
+//! Two session-only exceptions, `debug.region_impostor_range`,
+//! `debug.region_impostor_mesh_lod` and `debug.region_impostor_cull_interiors`,
+//! listed below by hand. The `debug`
 //! section skips serialisation (it resets at each launch), so the document
 //! walk would never see them; the entries below read the live values and
 //! `set` writes them back directly, and no settings file ever holds them.
@@ -213,6 +214,12 @@ pub fn entries(settings: &Settings, defaults: &Value) -> Vec<Entry> {
         value: json!(settings.debug.region_impostor_mesh_lod),
         default: json!(MESH_LOD_DEFAULT),
     });
+    out.push(Entry {
+        key: "debug.region_impostor_cull_interiors".to_owned(),
+        kind: Kind::Bool,
+        value: json!(settings.debug.region_impostor_cull_interiors),
+        default: json!(true),
+    });
     out.sort_by(|a, b| a.key.cmp(&b.key));
     out
 }
@@ -274,6 +281,11 @@ pub fn set(settings: &mut Settings, key: &str, value: Value) -> Result<(), Strin
     if key == "debug.region_impostor_mesh_lod" {
         let lod = value.as_u64().ok_or_else(|| format!("{key} needs a whole number 0–3"))? as u32;
         settings.debug.region_impostor_mesh_lod = lod.min(MESH_LOD_MAX);
+        return Ok(());
+    }
+    if key == "debug.region_impostor_cull_interiors" {
+        let cull = value.as_bool().ok_or_else(|| format!("{key} needs true or false"))?;
+        settings.debug.region_impostor_cull_interiors = cull;
         return Ok(());
     }
     if hidden(key) || shows_an_id(&value) {
@@ -539,6 +551,21 @@ mod tests {
         set(&mut s, "debug.region_impostor_mesh_lod", json!(-1)).expect_err("0–3 only");
         let json = serde_json::to_string(&s.to_saved()).expect("settings JSON");
         assert!(!json.contains("region_impostor_mesh_lod"), "never persisted");
+    }
+
+    #[test]
+    fn the_impostor_cull_toggle_is_listed_live_and_never_saved() {
+        let mut s = Settings::default();
+        let entry = entry_of(&s, "debug.region_impostor_cull_interiors");
+        assert_eq!(entry.kind, Kind::Bool);
+        assert_eq!(entry.default, json!(true));
+        assert!(!entry.changed());
+        set(&mut s, "debug.region_impostor_cull_interiors", json!(false)).expect("set");
+        assert!(!s.debug.region_impostor_cull_interiors);
+        assert!(entry_of(&s, "debug.region_impostor_cull_interiors").changed());
+        set(&mut s, "debug.region_impostor_cull_interiors", json!("yes")).expect_err("true or false only");
+        let json = serde_json::to_string(&s.to_saved()).expect("settings JSON");
+        assert!(!json.contains("region_impostor_cull_interiors"), "never persisted");
     }
 
     #[test]

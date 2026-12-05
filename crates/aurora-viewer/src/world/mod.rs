@@ -2041,6 +2041,8 @@ impl World {
         band: f32,
         textures: &dyn Fn(Uuid) -> Option<region_impostors::BakeImage>,
         mesh_lod: usize,
+        max_mesh_snapshots: usize,
+        cull_interiors: bool,
     ) -> Option<region_impostors::BakeRequest> {
         use std::collections::HashMap;
         let region = self.regions.get(&handle)?;
@@ -2058,8 +2060,15 @@ impl World {
         // the store happened to iterate first.
         let mut order_ids: Vec<Uuid> = Vec::new();
         let mut seen: HashMap<Uuid, usize> = HashMap::new();
+        let mut blank_skipped = 0usize;
         let mut resolve = |id: Uuid| -> Option<usize> {
             if id.is_nil() {
+                return None;
+            }
+            if id == aurora_prim::te::BLANK_TEXTURE {
+                // Blank is white pixels: a solid tint cell is identical
+                // and spends no image decode or atlas budget on it.
+                blank_skipped += 1;
                 return None;
             }
             if let Some(&known) = seen.get(&id) {
@@ -2090,7 +2099,7 @@ impl World {
         let mut meshes = Vec::new();
         let mut boxes = Vec::new();
         let mesh_candidates = candidates.len();
-        let attempted: std::collections::HashSet<usize> = candidates.iter().take(region_impostors::MAX_MESH_SNAPSHOTS).copied().collect();
+        let attempted: std::collections::HashSet<usize> = candidates.iter().take(max_mesh_snapshots).copied().collect();
         // Mesh objects baked as boxes, past the snapshot cap or after a
         // failed snapshot: flat instead of shaped. Diagnostics only.
         let mut mesh_box_fallbacks = 0usize;
@@ -2111,26 +2120,30 @@ impl World {
                 continue;
             }
             // A mesh past the snapshot cap still bakes its box below: flat
-            // instead of shaped, counted for the bake report.
+            // instead of shaped, counted for the bake report. A fallback
+            // box never contains: the mesh it stands in for may be smaller
+            // or pierced, so its box shell would swallow neighbours the
+            // real shape shows.
             let capped_mesh = !attempted.contains(&idx)
                 && self.objects.get(idx).is_some_and(|o| o.visual_volume().is_mesh());
-            if let Some(one) =
+            if let Some(mut one) =
                 region_impostors::snapshot_object(&self.objects, idx, heightmap, band, mesh_dir.as_deref(), &mut resolve)
             {
-                boxes.push(one);
                 if capped_mesh {
+                    one.container = false;
                     mesh_box_fallbacks += 1;
                 }
+                boxes.push(one);
             }
         }
-        for idx in candidates.into_iter().take(region_impostors::MAX_MESH_SNAPSHOTS) {
+        for idx in candidates.into_iter().take(max_mesh_snapshots) {
             let mesh = mesh_dir
                 .as_deref()
                 .and_then(|dir| region_impostors::snapshot_mesh(&self.objects, idx, heightmap, band, dir, &mut resolve, mesh_lod));
             match mesh {
                 Some(mesh) => meshes.push(mesh),
                 None => {
-                    if let Some(one) = region_impostors::snapshot_object(
+                    if let Some(mut one) = region_impostors::snapshot_object(
                         &self.objects,
                         idx,
                         heightmap,
@@ -2138,6 +2151,9 @@ impl World {
                         mesh_dir.as_deref(),
                         &mut resolve,
                     ) {
+                        // A failed mesh snapshot falls back to a flat box
+                        // that never contains, for the same reason as above.
+                        one.container = false;
                         boxes.push(one);
                         mesh_box_fallbacks += 1;
                     }
@@ -2145,8 +2161,20 @@ impl World {
             }
         }
         // Drop the interior first: a culled object's texture never spends
-        // the image budget, and its faces never take textured cells.
-        let (mut boxes, mut meshes, interiors) = region_impostors::cull_interiors(boxes, meshes);
+        // the image budget, and its faces never take textured cells. The
+        // debug toggle skips this for one bake, to tell culled interiors
+        // apart from objects that never baked at all.
+        let (mut boxes, mut meshes, interiors) = if cull_interiors {
+            region_impostors::cull_interiors(boxes, meshes)
+        } else {
+            (boxes, meshes, 0)
+        };
+        // Under the terrain bakes nothing for the same reason: the opaque
+        // ground hides it, so its texture must not spend the image budget
+        // either. Unstreamed ground keeps the box (see `buried`).
+        let buried_before = boxes.len();
+        boxes.retain(|b| !region_impostors::buried(b, heightmap));
+        let buried_culled = buried_before - boxes.len();
         // The ground decodes before any face: it covers the most pixels.
         let ground: [Option<usize>; 4] = std::array::from_fn(|i| resolve(info.terrain_detail[i]));
         // Biggest faces decode first; a failure falls through to the next
@@ -2167,7 +2195,9 @@ impl World {
         );
         let final_index = |temp: Option<usize>| temp.and_then(|temp| remap[temp]);
         for one in &mut boxes {
-            one.texture = final_index(one.texture);
+            for tex in one.textures.iter_mut() {
+                *tex = final_index(*tex);
+            }
         }
         for mesh in &mut meshes {
             for image in &mut mesh.images {
@@ -2175,6 +2205,34 @@ impl World {
             }
         }
         let ground = ground.map(final_index);
+        // PBR faces whose material file has not arrived bake from their
+        // (usually blank) legacy map: white, yet counted as textured. Scan
+        // the region's referenced materials so the report tells
+        // white-from-blank apart from honest white paint. Mirrors the lookup
+        // in `face_diffuse`; keep them together.
+        let mut missing_mats = std::collections::HashSet::new();
+        let mut mats_checked = std::collections::HashSet::new();
+        let mut check_mat = |id: Uuid, dir: &std::path::Path| {
+            if id.is_nil() || !mats_checked.insert(id) {
+                return;
+            }
+            if std::fs::metadata(crate::cache::path(dir, "mat", &id, "mat")).is_err() {
+                missing_mats.insert(id);
+            }
+        };
+        if let Some(dir) = mesh_dir.as_deref() {
+            for (_, o) in self.objects.iter().filter(|(_, o)| o.key.region == handle) {
+                for (_, mat_id) in o.extra.render_materials.iter() {
+                    check_mat(*mat_id, dir);
+                }
+                for face in 0..6 {
+                    if let Some(id) = o.visual_material(face) {
+                        check_mat(id, dir);
+                    }
+                }
+            }
+        }
+        let materials_missed = missing_mats.len();
         Some(region_impostors::BakeRequest {
             region_id: info.region_id,
             handle,
@@ -2192,8 +2250,11 @@ impl World {
             images_missed: missed,
             images_capped: capped,
             interiors_culled: interiors,
+            buried_culled,
             mesh_box_fallbacks,
             mesh_candidates,
+            materials_missed,
+            blank_skipped,
         })
     }
 

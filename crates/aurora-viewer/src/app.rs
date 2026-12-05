@@ -3989,24 +3989,40 @@ impl App {
         dx * dx + dy * dy <= (radius_m as f64) * (radius_m as f64)
     }
 
+    /// This region's fresh baked file, if any: baked recently enough to
+    /// count, for the region and grid now connected. The sweep and the tour
+    /// share the lookup; they differ only in what counts as good enough.
+    fn fresh_baked_file(&self, handle: aurora_net::RegionHandle) -> Option<crate::world::region_impostors::BakedRegion> {
+        use crate::world::region_impostors::{cache_key, grid_hash, load};
+        let region = self.world.regions.get(&handle)?;
+        let info = region.info.as_ref()?;
+        if self.world.grid_name.is_empty() {
+            return None;
+        }
+        let store = self.world.cache_dir.clone()?;
+        let key = cache_key(info.region_id, handle, grid_hash(&self.world.grid_name));
+        let baked = load(&store, key)?;
+        (baked.is_for(info.region_id, handle, baked.grid_hash, baked.size)
+            && baked
+                .age_at(std::time::SystemTime::now())
+                .is_some_and(|age| age <= crate::world::region_sweep::FRESH_AGE))
+        .then_some(baked)
+    }
+
     /// This region has a file baked recently enough to count: the sweep
     /// never re-bakes what the scene already keeps fresh.
     fn sweep_file_fresh(&self, handle: aurora_net::RegionHandle) -> bool {
-        use crate::world::region_impostors::{cache_key, grid_hash, load};
-        let Some(region) = self.world.regions.get(&handle) else {
-            return false;
-        };
-        let Some(info) = region.info.as_ref() else { return false };
-        if self.world.grid_name.is_empty() {
-            return false;
-        }
-        let Some(store) = self.world.cache_dir.clone() else { return false };
-        let key = cache_key(info.region_id, handle, grid_hash(&self.world.grid_name));
-        let Some(baked) = load(&store, key) else { return false };
-        baked.is_for(info.region_id, handle, baked.grid_hash, baked.size)
-            && baked
-                .age_at(std::time::SystemTime::now())
-                .is_some_and(|age| age <= crate::world::region_sweep::FRESH_AGE)
+        self.fresh_baked_file(handle).is_some()
+    }
+
+    /// This region has a file good enough to skip the tour's visit bake:
+    /// fresh like the sweep's, and never a coarse distance bake. The sweep
+    /// bakes regions the agent may never enter (far tier, few cached
+    /// textures), so its blocky or white file must not count once the visit
+    /// sees every face and texture up close and can bake them in full.
+    fn tour_file_fresh(&self, handle: aurora_net::RegionHandle) -> bool {
+        self.fresh_baked_file(handle)
+            .is_some_and(|baked| baked.triangles > crate::world::region_impostors::FAR_MAX_TRIS)
     }
 
     /// Count the queued regions whose file is already fresh: the sweep
@@ -4051,6 +4067,8 @@ impl App {
                 params.ground_band,
                 &|id| crate::scene::region_impostor::bake_pixels(&self.scene.textures, &id),
                 mesh_lod as usize,
+                params.max_mesh_snapshots,
+                self.settings.debug.region_impostor_cull_interiors,
             ) else {
                 continue;
             };
@@ -4070,23 +4088,8 @@ impl App {
         }
         let (handle, bake) = self.pending_sweep_bake.take().expect("polled sweep bake");
         match bake.join() {
-            Ok(Ok((baked, stats))) => {
-                log::info!(
-                    "region sweep: baked {handle:#x}: {} triangles, {}/{} faces textured ({} images, {} missed, {} capped, {} demoted, {}/{} boxed meshes, {} culled, {} boxes dropped, {} ms, {} KB)",
-                    baked.triangles,
-                    stats.textured,
-                    stats.faces,
-                    stats.images,
-                    stats.missed,
-                    stats.capped,
-                    stats.demoted,
-                    stats.mesh_fallbacks,
-                    stats.mesh_candidates,
-                    stats.culled_interiors,
-                    stats.boxes_dropped,
-                    stats.bake_ms,
-                    baked.payload.len() / 1024,
-                );
+            Ok(Ok((_baked, _stats))) => {
+                // The worker already logged the full bake line.
                 self.region_sweep.note_baked(handle);
             }
             Ok(Err(e)) => {
@@ -4120,6 +4123,8 @@ impl App {
             params.ground_band,
             &|id| crate::scene::region_impostor::bake_pixels(&self.scene.textures, &id),
             mesh_lod as usize,
+            params.max_mesh_snapshots,
+            self.settings.debug.region_impostor_cull_interiors,
         ) else {
             self.world.system_notice(
                 aurora_i18n::tr!("region-sweep-nothing-to-bake"),
@@ -4140,6 +4145,9 @@ impl App {
         let result = self.pending_region_bake.take().expect("polled bake").join();
         match result {
             Ok(Ok((region, stats))) => {
+                self.note_bake_landed();
+                // The notice stays short (and translated); the worker
+                // already logged the full diagnostics.
                 self.world.system_notice(
                     aurora_i18n::tr!(
                         "region-sweep-baked-3",
@@ -4397,11 +4405,12 @@ impl App {
                 log::info!("region tour: teleport to {} refused", target.name);
             }
         }
-        // A settled visit with a fresh file counts without a re-bake.
+        // A settled visit with a fresh full-detail file counts without a
+        // re-bake; a coarse distance bake never does (`tour_file_fresh`).
         if self.region_tour.settling()
             && let Some(handle) = main
         {
-            if self.sweep_file_fresh(handle) {
+            if self.tour_file_fresh(handle) {
                 log::info!("region tour: {handle:#x} already fresh");
                 self.region_tour.note_fresh_file();
             } else if self.region_tour.take_bake_turn(now).is_some() {
@@ -13602,6 +13611,7 @@ impl App {
             self.scene.hidden_types = self.settings.debug.hidden_types;
             self.scene.region_impostor.set_range(self.settings.debug.region_impostor_range);
             self.scene.region_impostor.set_mesh_lod(self.settings.debug.region_impostor_mesh_lod);
+            self.scene.region_impostor.set_cull_interiors(self.settings.debug.region_impostor_cull_interiors);
             self.scene.planet_radius = self.settings.planet_radius();
             if self.demo {
                 self.scene.max_avatars = crate::demo::impostor_flip(self.scene.max_avatars);
@@ -14037,6 +14047,7 @@ impl App {
                         self.previewed_region_file = None;
                     }
                     crate::ui::cached_regions::CachedRegionsAction::Delete(_) => {}
+                    crate::ui::cached_regions::CachedRegionsAction::BakeCurrent => {}
                 }
             }
             // A real baked file on the demo plaza's east step for bake
@@ -24145,6 +24156,9 @@ impl App {
                         Some(action @ crate::ui::cached_regions::CachedRegionsAction::Preview(_))
                         | Some(action @ crate::ui::cached_regions::CachedRegionsAction::ClosePreview) => {
                             self.preview_bake_pending = Some(action);
+                        }
+                        Some(crate::ui::cached_regions::CachedRegionsAction::BakeCurrent) => {
+                            self.bake_current_region();
                         }
                         None => {}
                     }

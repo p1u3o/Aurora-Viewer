@@ -616,9 +616,10 @@ pub struct DebugView {
     /// Advanced › Rendering types: what is not drawn (the Legacy Viewer's
     /// render types, not saved there either).
     pub hidden_types: crate::scene::render_types::Hidden,
-    /// How far cached region impostors draw, in metres (Developer only, no
-    /// UI, never saved): the horizon density test knob. Clamped 256–4096,
-    /// back to 1536 at each launch.
+    /// How far cached region impostors draw, in metres (Developer only, the
+    /// Debug Settings window, never saved): the horizon density test knob.
+    /// Clamped 256–20000, back to 1536 at each launch.
+
     pub region_impostor_range: f32,
     /// Which mesh LOD region impostors bake (Developer only, the Debug
     /// Settings window, never saved): 0 lowest … 3 high, like the asset;
@@ -626,6 +627,12 @@ pub struct DebugView {
     /// the live viewer. Medium (2) tests whether holes come from a bad low
     /// LOD; higher LODs cost bigger cache reads.
     pub region_impostor_mesh_lod: u32,
+    /// Whether a bake drops objects hidden inside bigger opaque shells
+    /// (Developer only, the Debug Settings window, never saved): on by
+    /// default, what every shipped bake holds. Turning it off for one bake
+    /// shows whether missing buildings were culled interiors or never
+    /// baked at all.
+    pub region_impostor_cull_interiors: bool,
 }
 
 impl DebugView {
@@ -2799,6 +2806,7 @@ impl Default for Settings {
             debug: DebugView {
                 region_impostor_range: crate::scene::region_impostor::DEFAULT_RANGE_M,
                 region_impostor_mesh_lod: crate::world::region_impostors::MESH_LOD_DEFAULT,
+                region_impostor_cull_interiors: true,
                 ..Default::default()
             },
             dev_toolbox: None,

@@ -3436,8 +3436,15 @@ impl Scene {
 
         step(&mut slow, "origin");
         self.sync_terrain(renderer, world, view.eye);
-        self.region_impostor
-            .sync(renderer, world, &|id| region_impostor::bake_pixels(&self.textures, &id));
+        // The scene's first bake of a region waits for its textures (a cold
+        // cache bakes faces solid white); later refreshes never wait.
+        let textures_idle = self.textures.pending_in_view() == 0;
+        self.region_impostor.sync(
+            renderer,
+            world,
+            &|id| region_impostor::bake_pixels(&self.textures, &id),
+            textures_idle,
+        );
         self.water.sync(renderer, world, view.eye, self.planet_radius);
         step(&mut slow, "terrain");
 

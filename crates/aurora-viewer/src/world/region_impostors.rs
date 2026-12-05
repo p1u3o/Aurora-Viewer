@@ -302,6 +302,11 @@ pub struct BakeParams {
     /// LOD, biggest objects first); boxes keep whatever the meshes leave of
     /// the object half of `max_tris`.
     pub mesh_tris_per_object: u32,
+    /// Most mesh snapshots per bake, biggest objects first: bounds the
+    /// snapshot thread's disk reads. The triangle budget, not this cap,
+    /// should decide what survives: a city holds thousands of meshes and
+    /// the rest fall back to flat boxes. Far bakes keep it small.
+    pub max_mesh_snapshots: usize,
     /// Most unique textured cells from cached pixels (biggest first; faces
     /// sharing an image and tint share one cell, so thousands of faces fit
     /// hundreds of contents); the rest get solid-colour cells. Tint
@@ -323,7 +328,8 @@ impl Default for BakeParams {
             max_tris: 100_000,
             ground_band: 100.0,
             max_objects: 2048,
-            mesh_tris_per_object: 150,
+            mesh_tris_per_object: 800,
+            max_mesh_snapshots: 8192,
             // A textured city wears thousands of faces over hundreds of
             // unique contents, fragmented further by tint: sharing cells
             // by image and tint fits them in the 1024 atlas (and its
@@ -340,6 +346,18 @@ impl Default for BakeParams {
 /// walk to.
 pub const LOD_FULL_DISTANCE_M: f32 = 384.0;
 
+/// Most triangles a bake past `LOD_FULL_DISTANCE_M` holds: the tour treats a
+/// fresh file at or below this as a coarse distance bake and re-bakes the
+/// visit in full, so a far sweep never freezes a region blocky or white.
+pub const FAR_MAX_TRIS: u32 = 10_000;
+
+/// Most vertices a baked mesh holds: the uploader draws with 16-bit indices,
+/// and the flat mesh path spends three vertices a triangle, so a dense bake
+/// would otherwise cross the cliff and draw nothing at all. Emission stops
+/// here biggest-first; one object can still overshoot by its own budget, and
+/// the margin to 65,535 holds it.
+pub const MAX_BAKE_VERTS: usize = 60_000;
+
 /// Bake parameters for a region this far from the agent: full detail up
 /// close, a quarter of the triangles and an 8 m terrain step past
 /// `LOD_FULL_DISTANCE_M`. The ground band never changes: far skyboxes stay
@@ -350,10 +368,11 @@ pub fn lod_params(distance_m: f32) -> BakeParams {
     } else {
         BakeParams {
             terrain_step: 8,
-            max_tris: 10_000,
+            max_tris: FAR_MAX_TRIS,
             ground_band: BakeParams::default().ground_band,
             max_objects: 128,
             mesh_tris_per_object: 40,
+            max_mesh_snapshots: 256,
             max_textured_cells: 512,
             atlas_side: 1024,
         }
@@ -381,19 +400,20 @@ pub const MIN_CONTAINER_VOLUME: f32 = 48.0;
 const OPAQUE_ALPHA: f32 = 0.999;
 
 /// One static object as the baker sees it: an owned snapshot, so the bake
-/// can run on a worker after the scene moved on. The colour is the prim's
-/// face colour, never a texture or material id; `texture` indexes the
-/// request's images (the face's diffuse map, if cached) or is `None` for a
-/// solid-colour cell. `container` marks an opaque, non-phantom shell (never
-/// foliage): it may swallow smaller objects inside it.
+/// can run on a worker after the scene moved on. Colours are the prim's per-
+/// face colours (six box sides, in `BOX_FACES` order), never texture or
+/// material ids; `textures` indexes the request's images per side (the face's
+/// diffuse map, if cached) or is `None` for a solid-colour cell.
+/// `container` marks an opaque, non-phantom shell (never foliage): it may
+/// swallow smaller objects inside it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BakeBox {
     pub position: [f32; 3],
     /// glam order (x, y, z, w).
     pub rotation: [f32; 4],
     pub scale: [f32; 3],
-    pub color: [f32; 4],
-    pub texture: Option<usize>,
+    pub colors: [[f32; 4]; 6],
+    pub textures: [Option<usize>; 6],
     pub container: bool,
 }
 
@@ -455,12 +475,25 @@ pub struct BakeRequest {
     /// Objects dropped as a bigger shell's interior: their walls hide them.
     /// Diagnostics only, never encoded.
     pub interiors_culled: usize,
+    /// Boxes fully under the terrain: the opaque ground hides them.
+    /// Diagnostics only, never encoded.
+    pub buried_culled: usize,
     /// Mesh objects baked as boxes, past the snapshot cap or after a failed
     /// snapshot: flat instead of shaped. Diagnostics only, never encoded.
     pub mesh_box_fallbacks: usize,
     /// Mesh objects in the region when it baked: snapshots were attempted
-    /// for the first `MAX_MESH_SNAPSHOTS` biggest. Diagnostics only.
+    /// for the biggest up to the params cap. Diagnostics only.
     pub mesh_candidates: usize,
+    /// Face-sides wearing the blank texture (white paint with a blank map,
+    /// or PBR fallback to blank): baked as solid tint, spending no image
+    /// decode or atlas budget. With `materials_missed` low, these are
+    /// honest white prims. Diagnostics only, never encoded.
+    pub blank_skipped: usize,
+    /// PBR materials referenced but missing from the local cache: those faces
+    /// fell back to their (usually blank) legacy map. White-from-blank hides
+    /// in `textured` otherwise; this tells it apart from honest white paint.
+    /// Diagnostics only, never encoded.
+    pub materials_missed: usize,
 }
 
 /// How much of a bake wore texture pixels: reported with the bake so a
@@ -484,12 +517,27 @@ pub struct BakeStats {
     pub demoted: usize,
     /// Objects dropped as a bigger shell's interior.
     pub culled_interiors: usize,
+    /// Boxes fully under the terrain.
+    pub buried_culled: usize,
     /// Mesh objects baked as boxes: flat instead of shaped.
     pub mesh_fallbacks: usize,
     /// Mesh objects baked as meshes (trees included).
     pub meshes: usize,
     /// Mesh objects in the region when it baked.
     pub mesh_candidates: usize,
+    /// Vertices in the emitted mesh: the uploader draws with 16-bit indices,
+    /// so emission stops at `MAX_BAKE_VERTS` biggest-first.
+    pub verts: usize,
+    /// Mesh objects that survived the triangle and vertex budgets.
+    pub meshes_kept: usize,
+    /// Boxes that survived the triangle and vertex budgets.
+    pub boxes_kept: usize,
+    /// Boxes considered for emission (after the object-count truncation).
+    pub boxes_total: usize,
+    /// Face-sides skipped as blank texture (solid tint instead).
+    pub blank_skipped: usize,
+    /// PBR materials referenced but missing from the local cache.
+    pub materials_missed: usize,
     /// Boxes dropped by the object cap: smallest first, gone entirely.
     pub boxes_dropped: usize,
     /// Worker wall time for the whole bake, milliseconds.
@@ -909,13 +957,21 @@ pub fn snapshot_object(
     // procedural mesh instead. Only an opaque, non-phantom volume counts as
     // a shell: foliage and glass show the interior, so they contain nothing.
     let phantom = o.update_flags & PRIM_PHANTOM != 0;
-    let (color, texture, shell) = if o.pcode == LL_PCODE_VOLUME {
-        let face = o.visual_texture_face(0);
-        let opaque = face.color[3] >= OPAQUE_ALPHA;
-        let (color, texture) = face_diffuse(o, 0, mat_dir, textures);
-        (color, texture, !phantom && opaque)
+    let (colors, textures_per_face, shell) = if o.pcode == LL_PCODE_VOLUME {
+        let mut colors = [[1.0; 4]; 6];
+        let mut textures_per_face = [None; 6];
+        let mut opaque = true;
+        for side in 0..6 {
+            let (color, texture) = face_diffuse(o, side, mat_dir, textures);
+            if color[3] < OPAQUE_ALPHA {
+                opaque = false;
+            }
+            colors[side] = color;
+            textures_per_face[side] = texture;
+        }
+        (colors, textures_per_face, !phantom && opaque)
     } else if o.pcode != LL_PCODE_LEGACY_TREE && o.is_tree() {
-        ([0.25, 0.4, 0.18, 1.0], None, false)
+        ([[0.25, 0.4, 0.18, 1.0]; 6], [None; 6], false)
     } else {
         return None;
     };
@@ -923,25 +979,20 @@ pub fn snapshot_object(
         position: pos.to_array(),
         rotation: rot.to_array(),
         scale: o.scale.to_array(),
-        color,
-        texture,
+        colors,
+        textures: textures_per_face,
         container: shell,
     })
 }
 
 /// Biggest mesh cache file the baker opens: low LODs are small, and anything
-/// larger falls back to its box. Bounds the snapshot thread's reads for a
-/// downtown region.
-const MAX_MESH_FILE_BYTES: u64 = 1024 * 1024;
+/// larger falls back to its box. 2 MB keeps big city buildings meshed;
+/// bounds the snapshot thread's reads for a downtown region.
+const MAX_MESH_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// Most unique textures decoded per bake request: the cell budget picks
 /// which faces keep pixels, this one bounds the main thread's decodes.
 /// Raised for textured cities; watch the bake hitch with `AURORA_PROFILE=1`.
 pub const MAX_IMAGES_PER_BAKE: usize = 512;
-/// Most mesh snapshots per bake request, biggest objects first: bounds the
-/// snapshot thread's reads, and the triangle budget keeps about this many
-/// anyway. The rest fall back to their boxes (counted as boxed meshes in
-/// the bake report).
-pub const MAX_MESH_SNAPSHOTS: usize = 256;
 /// Most triangles decoded per mesh object: the stride pass keeps a tenth of
 /// this at most, so decoding more only burns time.
 const MAX_MESH_DECODE_TRIS: usize = 2048;
@@ -1040,6 +1091,15 @@ pub fn snapshot_mesh(
         (s <= start && s + p.len() >= start + len).then(|| &p[start - s..start - s + len])
     })?;
     let faces = decode_mesh_lod(section).ok()?;
+    // A corrupt asset bakes nothing as a mesh: one non-finite vertex would
+    // poison the payload's position bounds and the whole file would refuse
+    // to decode. The caller falls back to the object's box instead.
+    if faces.iter().any(|f| {
+        f.positions.iter().any(|p| !p.iter().all(|c| c.is_finite()))
+            || f.indices.iter().any(|i| (*i as usize) >= f.positions.len())
+    }) {
+        return None;
+    }
     let mut kept = Vec::new();
     let mut tris = 0;
     let decode_cap = max_mesh_decode_tris(lod.min(MESH_LOD_MAX as usize) as u32);
@@ -1308,13 +1368,13 @@ fn push_box(mesh: &mut BakedMesh, b: &BakeBox, cells: &[UvRect; 6]) {
     let pos = Vec3::from_array(b.position);
     let rot = Quat::from_array(b.rotation).normalize();
     let scale = Vec3::from_array(b.scale);
-    let color = [
-        to_u8_channel(b.color[0]),
-        to_u8_channel(b.color[1]),
-        to_u8_channel(b.color[2]),
-        to_u8_channel(b.color[3]),
-    ];
-    for ((corners, n), cell) in BOX_FACES.iter().zip(cells.iter()) {
+    for (((corners, n), cell), face_color) in BOX_FACES.iter().zip(cells.iter()).zip(b.colors.iter()) {
+        let color = [
+            to_u8_channel(face_color[0]),
+            to_u8_channel(face_color[1]),
+            to_u8_channel(face_color[2]),
+            to_u8_channel(face_color[3]),
+        ];
         let base = mesh.verts.len() as u32;
         let normal = (rot * Vec3::from_array(*n)).to_array();
         for (k, c) in corners.iter().enumerate() {
@@ -1350,6 +1410,33 @@ fn keep_box(b: &BakeBox) -> bool {
         && Vec3::from_array(b.scale).max_element() <= 1024.0
 }
 
+/// Ground above a box point by this still reads as buried: the bilinear
+/// slope tilts between samples, so a grazing top stays.
+const BURIED_MARGIN: f32 = 0.05;
+
+/// Whether a box sits fully under the terrain: its centre and every corner
+/// below the heightfield. Foundations and half-buried walls keep baking;
+/// only what the opaque ground hides everywhere bakes nothing. Water stays
+/// out of it: drowned ground still shows through. Unstreamed or
+/// out-of-region ground keeps the box: burying against zero-fill would erase
+/// what the next patch raises.
+pub fn buried(b: &BakeBox, hm: &Heightmap) -> bool {
+    let pos = Vec3::from_array(b.position);
+    let rot = Quat::from_array(b.rotation).normalize();
+    let scale = Vec3::from_array(b.scale);
+    if !pos.is_finite() || !rot.is_finite() || !scale.is_finite() {
+        return false;
+    }
+    let corners = BOX_CORNERS.iter().map(|c| pos + rot * (Vec3::from_array(*c) * scale));
+    corners.chain(std::iter::once(pos)).all(|p| {
+        p.x >= 0.0
+            && p.y >= 0.0
+            && hm
+                .received_height(p.x as u32, p.y as u32)
+                .is_some_and(|ground| ground > p.z + BURIED_MARGIN)
+    })
+}
+
 /// Temporary image indices in the order the baker emits their faces
 /// (meshes biggest first, then boxes, deduplicated): decode in this order
 /// and the image budget serves the faces that keep textured cells, instead
@@ -1370,9 +1457,9 @@ pub fn image_decode_order(boxes: &[BakeBox], meshes: &[BakeMesh]) -> Vec<usize> 
             }
         }
     }
-    for index in ordered_boxes.iter().filter_map(|b| b.texture) {
-        if seen.insert(index) {
-            order.push(index);
+    for index in ordered_boxes.iter().flat_map(|b| b.textures.iter().flatten()) {
+        if seen.insert(*index) {
+            order.push(*index);
         }
     }
     order
@@ -1422,10 +1509,38 @@ fn centre_inside(position: [f32; 3], rotation: [f32; 4], scale: [f32; 3], point:
     local.x.abs() <= half.x && local.y.abs() <= half.y && local.z.abs() <= half.z
 }
 
-/// Drop the interior: objects whose centre sits inside a strictly bigger
-/// opaque, non-phantom shell bake nothing — its walls hide them — so
+/// Whether an object's whole extent sits inside an oriented shell box: its
+/// centre and every corner of its scale box, in world space. A wall or roof
+/// whose end pokes through the shell is visible from outside and must bake;
+/// only what the opaque shell hides on every side bakes nothing. For meshes
+/// the scale box stands in for the geometry, the same approximation the
+/// shells themselves use.
+fn fully_inside(
+    shell_position: [f32; 3],
+    shell_rotation: [f32; 4],
+    shell_scale: [f32; 3],
+    position: [f32; 3],
+    rotation: [f32; 4],
+    scale: [f32; 3],
+) -> bool {
+    let pos = Vec3::from_array(position);
+    let rot = Quat::from_array(rotation).normalize();
+    let extents = Vec3::from_array(scale).abs() * 0.5;
+    if !pos.is_finite() || !rot.is_finite() || !extents.is_finite() {
+        return false;
+    }
+    let corners = BOX_CORNERS.iter().map(|c| pos + rot * (Vec3::from_array(*c) * extents * 2.0));
+    corners.chain(std::iter::once(pos)).all(|p| {
+        centre_inside(shell_position, shell_rotation, shell_scale, p.to_array())
+    })
+}
+
+/// Drop the interior: objects whose whole extent sits inside a strictly
+/// bigger opaque, non-phantom shell bake nothing — its walls hide them — so
 /// furniture stops stealing textured cells and image decodes from walls
-/// and roofs. Returns the survivors (order kept) and the culled count.
+/// and roofs. Centre alone is not enough: a wall or roof poking through the
+/// shell is visible from outside. Returns the survivors (order kept) and the
+/// culled count.
 /// Only shells of at least `MIN_CONTAINER_VOLUME` contain, so sheds and
 /// fences never swallow their neighbours; a shell inside a bigger shell
 /// still swallows what is inside it. Degenerate boxes stay out of both
@@ -1461,18 +1576,20 @@ pub fn cull_interiors(boxes: Vec<BakeBox>, meshes: Vec<BakeMesh>) -> (Vec<BakeBo
     // Biggest first: only strictly bigger shells contain, so equal volumes
     // never cull each other, and each survivor is tested against few shells.
     shells.sort_by(|a, b| b.volume.partial_cmp(&a.volume).unwrap_or(std::cmp::Ordering::Equal));
-    let swallowed = |position: [f32; 3], volume: f32| {
-        shells
-            .iter()
-            .take_while(|shell| shell.volume > volume)
-            .any(|shell| centre_inside(shell.position, shell.rotation, shell.scale, position))
+    let swallowed = |position: [f32; 3], rotation: [f32; 4], scale: [f32; 3], volume: f32| {
+        shells.iter().take_while(|shell| shell.volume > volume).any(|shell| {
+            fully_inside(shell.position, shell.rotation, shell.scale, position, rotation, scale)
+        })
     };
     let before = boxes.len() + meshes.len();
     let kept_boxes: Vec<BakeBox> = boxes
         .into_iter()
-        .filter(|b| !keep_box(b) || !swallowed(b.position, box_volume(b)))
+        .filter(|b| !keep_box(b) || !swallowed(b.position, b.rotation, b.scale, box_volume(b)))
         .collect();
-    let kept_meshes: Vec<BakeMesh> = meshes.into_iter().filter(|m| !swallowed(m.position, mesh_volume(m))).collect();
+    let kept_meshes: Vec<BakeMesh> = meshes
+        .into_iter()
+        .filter(|m| !swallowed(m.position, m.rotation, m.scale, mesh_volume(m)))
+        .collect();
     let culled = before - (kept_boxes.len() + kept_meshes.len());
     (kept_boxes, kept_meshes, culled)
 }
@@ -1878,15 +1995,19 @@ fn paint_splat(
 /// Reduce a region to its impostor mesh, or `None` when the request itself
 /// is unusable (no size, heights that do not fill it, a bad water level).
 /// The mesh never holds more than `params.max_tris` triangles: objects keep
-/// up to half the budget — decimated meshes first, biggest first, then boxes
-/// with whatever remains — and the terrain step doubles until the rest fits.
+/// up to half the budget — boxes first (exact cost, always fits, so the
+/// architecture always bakes), then decimated meshes biggest first with
+/// whatever remains — and the terrain step doubles until the rest fits.
 /// The packed atlas always accompanies the mesh (payload v3); version 2
 /// files still decode colour-only.
 pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeStats)> {
     if req.size.0 == 0 || req.size.1 == 0 {
         return None;
     }
-    if req.heights.len() != (req.size.0 * req.size.1) as usize || !req.water_height.is_finite() {
+    if req.heights.len() != (req.size.0 * req.size.1) as usize
+        || !req.water_height.is_finite()
+        || req.heights.iter().any(|h| !h.is_finite())
+    {
         return None;
     }
     let hm = Heightmap {
@@ -1903,6 +2024,11 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
         origin_y: req.origin.1,
     };
     let mut boxes: Vec<BakeBox> = req.boxes.iter().copied().filter(keep_box).collect();
+    // Under the terrain bakes nothing: the opaque ground hides it, and its
+    // faces would steal textured cells and image decodes from what shows.
+    let buried_before = boxes.len();
+    boxes.retain(|b| !buried(b, &hm));
+    let buried_culled = buried_before - boxes.len();
     boxes.sort_by(|a, b| box_volume(b).partial_cmp(&box_volume(a)).unwrap_or(std::cmp::Ordering::Equal));
     let boxes_dropped = boxes.len().saturating_sub(params.max_objects);
     boxes.truncate(params.max_objects);
@@ -1943,15 +2069,15 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
     for b in &boxes {
         let s = Vec3::from_array(b.scale).abs();
         let area = (s.x * s.y).max(s.y * s.z).max(s.z * s.x);
-        let tint = [
-            to_u8_channel(b.color[0]),
-            to_u8_channel(b.color[1]),
-            to_u8_channel(b.color[2]),
-            to_u8_channel(b.color[3]),
-        ];
-        for _ in 0..6 {
+        for side in 0..6 {
+            let tint = [
+                to_u8_channel(b.colors[side][0]),
+                to_u8_channel(b.colors[side][1]),
+                to_u8_channel(b.colors[side][2]),
+                to_u8_channel(b.colors[side][3]),
+            ];
             faces.push(PaintFace {
-                image: b.texture,
+                image: b.textures[side],
                 tint,
                 area,
             });
@@ -1995,7 +2121,7 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
             }
         }
     }
-    let stats = BakeStats {
+    let mut stats = BakeStats {
         faces: faces.len(),
         textured: faces.iter().filter(|f| f.image.is_some()).count(),
         images: req.images.len(),
@@ -2003,9 +2129,16 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
         capped: req.images_capped,
         demoted,
         culled_interiors: req.interiors_culled,
+        buried_culled,
         mesh_fallbacks: req.mesh_box_fallbacks,
         meshes: req.meshes.len(),
         mesh_candidates: req.mesh_candidates,
+        verts: 0,
+        meshes_kept: 0,
+        boxes_kept: 0,
+        boxes_total: 0,
+        blank_skipped: req.blank_skipped,
+        materials_missed: req.materials_missed,
         boxes_dropped,
         // Timed by the worker below.
         bake_ms: 0,
@@ -2016,7 +2149,21 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
     debug_assert_eq!(rects.len(), cells.len());
     let face_cells: Vec<UvRect> = cell_of.iter().map(|&cell| rects[cell]).collect();
     let object_budget = params.max_tris / 2;
+    // Share the mesh budget by volume: a flat per-object cap turns every
+    // tower into the same shard soup. Giants take a volume share for density
+    // while minis keep every triangle (the floor is the whole object, up to
+    // the flat cap), so small decor stays whole instead of sparsified.
+    let total_mesh_vol: f32 = meshes.iter().map(|m| mesh_volume(m)).sum();
+    let mesh_share = |m: &BakeMesh| -> u32 {
+        if total_mesh_vol <= 0.0 {
+            return params.mesh_tris_per_object;
+        }
+        let faces: usize = m.faces.iter().map(|f| f.indices.len() / 3).sum();
+        let share = (object_budget as f32 * mesh_volume(m) / total_mesh_vol) as u32;
+        faces.min((params.mesh_tris_per_object as usize).max(share as usize)) as u32
+    };
     let mut kept_tris = 0u32;
+    stats.boxes_total = boxes.len();
     let mut step = params.terrain_step.max(1);
     let (mesh, atlas) = loop {
         let mut mesh = bake_terrain(&hm, &comp, req.water_height, step);
@@ -2027,30 +2174,54 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
             v.uv[0] = splat_rect.u0 + v.uv[0] * (splat_rect.u1 - splat_rect.u0);
             v.uv[1] = splat_rect.v0 + (1.0 - v.uv[1]) * (splat_rect.v1 - splat_rect.v0);
         }
+        // Boxes first: a box costs exactly 24 verts and 12 tris, so the
+        // whole vector always fits the caps by construction (at most
+        // `max_objects` of them), and the architecture they carry — walls,
+        // trim, prim builds — always bakes. Meshes cost what they cost and
+        // fill whatever remains, biggest first.
+        let mesh_face_count: usize = meshes.iter().map(|m| m.faces.len()).sum();
+        let mut box_face = mesh_face_count;
+        let mut meshes_kept = 0usize;
+        let mut boxes_kept = 0usize;
+        for b in &boxes {
+            if mesh.verts.len() >= MAX_BAKE_VERTS {
+                break;
+            }
+            if kept_tris + 12 > object_budget {
+                break;
+            }
+            let end = (box_face + 6).min(face_cells.len());
+            if end - box_face == 6
+                && let Ok(cells) = face_cells[box_face..end].try_into()
+            {
+                push_box(&mut mesh, b, cells);
+                kept_tris += 12;
+                boxes_kept += 1;
+            }
+            box_face = end;
+        }
         let mut face = 0;
         for m in &meshes {
+            // The uploader draws with 16-bit indices: stop before the cliff,
+            // biggest first so the survivors are the landmarks. One object
+            // can overshoot by its own budget (a flat mesh spends three
+            // verts a tri), and the margin below still holds it.
+            if mesh.verts.len() >= MAX_BAKE_VERTS {
+                break;
+            }
             let left = object_budget.saturating_sub(kept_tris);
             if left == 0 {
                 break;
             }
             let end = (face + m.faces.len()).min(face_cells.len());
-            let per = m.budget.unwrap_or(params.mesh_tris_per_object).min(left);
+            let per = m.budget.unwrap_or_else(|| mesh_share(m)).min(left);
             kept_tris += push_mesh(&mut mesh, m, per, &face_cells[face..end]);
+            meshes_kept += 1;
             face = end;
         }
-        for b in &boxes {
-            if kept_tris + 12 > object_budget {
-                break;
-            }
-            let end = (face + 6).min(face_cells.len());
-            if end - face == 6
-                && let Ok(cells) = face_cells[face..end].try_into()
-            {
-                push_box(&mut mesh, b, cells);
-                kept_tris += 12;
-            }
-            face = end;
-        }
+        stats.meshes_kept = meshes_kept;
+        stats.boxes_kept = boxes_kept;
+        stats.verts = mesh.verts.len();
         if mesh.triangles() <= params.max_tris || step >= req.size.0.max(req.size.1).max(1) {
             let mut rgba = vec![0u8; side as usize * side as usize * 4];
             paint_splat(&mut rgba, side, splat, &hm, &comp, req.water_height, req.size, &req.ground, &req.images);
@@ -2092,6 +2263,13 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
     mesh.atlas = Some(atlas);
     let triangles = mesh.triangles();
     let payload = encode_mesh(&mesh);
+    // Never seal a file the loader would refuse: a corrupt vertex that
+    // slipped the snapshots would freeze the region imageless until the next
+    // interval. The worker bakes again next time instead.
+    decode_mesh(&payload)?;
+    if mesh.verts.len() > u16::MAX as usize {
+        return None;
+    }
     Some((
         BakedRegion::new(req.region_id, req.handle, req.grid_hash, req.size, triangles, payload),
         stats,
@@ -2099,8 +2277,9 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
 }
 
 /// Bake on a worker and seal the result into the store: the caller hands over
-/// owned snapshots and gets the baked region back. Pure logic so far: the
-/// scene path that feeds it live regions arrives next.
+/// owned snapshots and gets the baked region back. The worker logs the same
+/// bake line the sweep once logged in its poll, so scene, sweep and tour
+/// bakes all report textured ratios even when the caller detaches.
 pub fn spawn_bake_and_save(
     store: PathBuf,
     req: BakeRequest,
@@ -2110,10 +2289,35 @@ pub fn spawn_bake_and_save(
         .name("region-bake".to_owned())
         .spawn(move || {
             let started = std::time::Instant::now();
+            let handle = req.handle;
             let Some((region, mut stats)) = bake(&req, params) else {
                 return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "unusable bake request"));
             };
             stats.bake_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+            log::info!(
+                "region bake: baked {handle:#x}: {} triangles ({} verts), {}/{} faces textured ({} images, {} missed, {} capped, {} demoted, {} mats missed, {} blank, {}/{} boxed meshes, {}/{} meshes kept, {}/{} boxes kept, {} culled, {} buried, {} boxes dropped, {} ms, {} KB)",
+                region.triangles,
+                stats.verts,
+                stats.textured,
+                stats.faces,
+                stats.images,
+                stats.missed,
+                stats.capped,
+                stats.demoted,
+                stats.materials_missed,
+                stats.blank_skipped,
+                stats.mesh_fallbacks,
+                stats.mesh_candidates,
+                stats.meshes_kept,
+                stats.meshes,
+                stats.boxes_kept,
+                stats.boxes_total,
+                stats.culled_interiors,
+                stats.buried_culled,
+                stats.boxes_dropped,
+                stats.bake_ms,
+                region.payload.len() / 1024,
+            );
             save(&store, &region)?;
             Ok((region, stats))
         })
@@ -2311,7 +2515,13 @@ mod baker_tests {
             images: Vec::new(),
             ground: [None; 4],
             images_missed: 0,
-            images_capped: 0, interiors_culled: 0, mesh_box_fallbacks: 0, mesh_candidates: 0,
+            images_capped: 0,
+            interiors_culled: 0,
+            buried_culled: 0,
+            mesh_box_fallbacks: 0,
+            mesh_candidates: 0,
+            materials_missed: 0,
+            blank_skipped: 0,
         }
     }
 
@@ -2460,12 +2670,14 @@ mod baker_tests {
         let params = BakeParams::default();
 
         let shot = snapshot_object(&store, idx, &hm, params.ground_band, None, &mut |_| None).expect("the prim bakes");
-        assert_eq!(shot.color, [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(shot.colors[0], [1.0, 0.0, 0.0, 1.0], "face 0 keeps its colour");
+        assert!(shot.colors[1..].iter().all(|c| *c == [1.0; 4]), "other faces keep theirs");
         let mut mesh = BakedMesh::default();
         push_box(&mut mesh, &shot, &[full_cell(); 6]);
         assert_eq!(mesh.verts.len(), 24);
         assert_eq!(mesh.indices.len(), 36);
-        assert!(mesh.verts.iter().all(|v| v.color == [255, 0, 0, 255]));
+        assert!(mesh.verts[0..4].iter().all(|v| v.color == [255, 0, 0, 255]), "face 0 bakes red");
+        assert!(mesh.verts[4..].iter().all(|v| v.color == [255, 255, 255, 255]), "other faces bake white");
 
         let payload = encode_mesh(&mesh);
         let id: &[u8] = texture.as_bytes();
@@ -2552,27 +2764,29 @@ mod baker_tests {
     }
 
     #[test]
-    fn meshes_come_before_boxes_in_half_the_budget() {
+    fn boxes_come_before_meshes_in_half_the_budget() {
         // 24 terrain triangles (8 grid + 16 skirt) at step 32, like the box
-        // budget test: a budget of 28 leaves 14 for objects, so the 3-tri
-        // mesh fits and the 12-tri box does not — with no step doubling.
+        // budget test: a budget of 40 leaves 20 for objects, so the 12-tri
+        // box bakes whole and the 3-tri mesh keeps all of its own — boxes
+        // first, with whatever the meshes leave, and no step doubling.
         let biggest = test_mesh(8.0, vec![[1.0, 0.0, 1.0, 1.0], [1.0, 0.0, 1.0, 1.0]]);
         let mut req = test_request(64, 21.0, vec![test_box(1.0, [1.0, 0.0, 0.0, 1.0])]);
         req.meshes = vec![biggest];
         let params = BakeParams {
             terrain_step: 32,
-            max_tris: 28,
+            max_tris: 40,
             ground_band: 100.0,
             max_objects: 64,
             mesh_tris_per_object: 150,
+            max_mesh_snapshots: 2048,
             max_textured_cells: 64,
             atlas_side: 1024,
         };
         let (region, _) = bake(&req, params).expect("a bake");
-        assert_eq!(region.triangles, 24 + 3, "terrain plus the mesh, no box");
+        assert_eq!(region.triangles, 24 + 12 + 3, "terrain plus the whole box and mesh");
         let mesh = decode_mesh(&region.payload).expect("the payload still decodes");
         assert!(mesh.verts.iter().any(|v| v.color == [255, 0, 255, 255]), "the mesh stays");
-        assert!(mesh.verts.iter().all(|v| v.color != [255, 0, 0, 255]), "no room for the box");
+        assert!(mesh.verts.iter().any(|v| v.color == [255, 0, 0, 255]), "room for the box too");
     }
 
     fn mesh_update(local_id: u32, mesh_id: Uuid) -> ObjectUpdate {
@@ -2619,6 +2833,7 @@ mod baker_tests {
             ground_band: 100.0,
             max_objects: 64,
             mesh_tris_per_object: 150,
+            max_mesh_snapshots: 2048,
             max_textured_cells: 64,
             atlas_side: 1024,
         };
@@ -2788,14 +3003,15 @@ mod baker_tests {
             },
         )
         .expect("the prim bakes");
-        assert_eq!(seen, vec![base], "the base colour resolves, not the legacy texture");
-        assert_eq!(shot.texture, Some(0));
-        assert_eq!(shot.color, [0.5, 1.0, 1.0, 1.0], "the factor folds into the tint");
+        assert_eq!(seen[0], base, "face 0 resolves the base colour, not the legacy texture");
+        assert_eq!(seen.len(), 6, "all six sides resolve");
+        assert_eq!(shot.textures[0], Some(0), "face 0 wears the base colour");
+        assert_eq!(shot.colors[0], [0.5, 1.0, 1.0, 1.0], "the factor folds into the tint");
         // Without the material file the legacy map serves.
         let legacy = store.upsert(7, test_update(402));
         let shot = snapshot_object(&store, legacy, &hm, 100.0, Some(dir.as_path()), &mut |_| None)
             .expect("the legacy prim bakes");
-        assert!(shot.texture.is_none(), "nothing cached, nothing textured");
+        assert!(shot.textures.iter().all(|t| t.is_none()), "nothing cached, nothing textured");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2852,6 +3068,7 @@ mod baker_tests {
             ground_band: 100.0,
             max_objects: 64,
             mesh_tris_per_object: 1,
+            max_mesh_snapshots: 2048,
             max_textured_cells: 64,
             atlas_side: 64,
         };
@@ -2869,8 +3086,8 @@ mod baker_tests {
             position: [0.0, 0.0, 30.0],
             rotation: Quat::IDENTITY.to_array(),
             scale: [2.0, 4.0, 6.0],
-            color: [1.0; 4],
-            texture: None,
+            colors: [[1.0; 4]; 6],
+            textures: [None; 6],
             container: false,
         };
         let mut mesh = BakedMesh::default();
@@ -2899,8 +3116,8 @@ mod baker_tests {
             position: [10.0, 10.0, 22.0],
             rotation: Quat::IDENTITY.to_array(),
             scale: [scale, scale, scale],
-            color,
-            texture: None,
+            colors: [color; 6],
+            textures: [None; 6],
             container: false,
         }
     }
@@ -2923,6 +3140,7 @@ mod baker_tests {
             ground_band: 100.0,
             max_objects: 64,
             mesh_tris_per_object: 150,
+            max_mesh_snapshots: 2048,
             max_textured_cells: 64,
             atlas_side: 1024,
         };
@@ -2971,6 +3189,71 @@ mod baker_tests {
         // a degenerate box never sinks the bake, it is just left out
         let req = test_request(16, 21.0, vec![test_box(0.0, [1.0, 0.0, 0.0, 1.0])]);
         assert!(bake(&req, params).is_some());
+        // non-finite ground never seals: it would poison the payload bounds
+        // and the file would refuse to decode
+        let mut req = test_request(16, 21.0, Vec::new());
+        req.heights[0] = f32::NAN;
+        assert_eq!(bake(&req, params), None, "no NaN ground");
+    }
+
+    #[test]
+    fn a_corrupt_mesh_asset_never_yields_a_rotten_snapshot() {
+        use aurora_assets::mesh::{FixtureFace, fixture_low_lod};
+        let mesh_id = Uuid::new_v4();
+        let dir = std::env::temp_dir().join(format!("aurora-impostor-rotten-{mesh_id}"));
+        // One vertex off the rails: whatever the decoder makes of it, the
+        // snapshot the baker emits holds only finite positions, so a corrupt
+        // asset can never poison the payload bounds and seal an undecodable
+        // file. The builder bakes the object's box for the rest.
+        let asset = fixture_low_lod(&[FixtureFace {
+            positions: vec![[0.0, 0.0, 0.0], [f32::NAN, 0.0, 0.0], [0.0, 2.0, 0.0]],
+            normals: None,
+            uvs: None,
+            indices: vec![0, 1, 2],
+        }]);
+        let path = crate::cache::path(&dir, "mesh", &mesh_id, "mesh");
+        std::fs::create_dir_all(path.parent().expect("a mesh folder")).expect("a mesh folder");
+        std::fs::write(&path, &asset).expect("the fixture file");
+        let mut store = ObjectStore::default();
+        let idx = store.upsert(7, mesh_update(401, mesh_id));
+        let hm = flat_heights(256, 21.0);
+        if let Some(shot) = snapshot_mesh(&store, idx, &hm, 100.0, &dir, &mut |_| None, MESH_LOD_DEFAULT as usize) {
+            assert!(
+                shot.faces
+                    .iter()
+                    .flat_map(|f| &f.positions)
+                    .all(|p| p.iter().all(|c| c.is_finite())),
+                "finite vertices only"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vertex_excess_truncates_before_the_u16_upload_cliff() {
+        // 3,000 boxes would spend 72,000 vertices, past what the uploader
+        // draws with 16-bit indices: emission stops biggest-first instead of
+        // sealing a file that draws nothing.
+        let boxes: Vec<BakeBox> = (0..3000)
+            .map(|i| BakeBox {
+                position: [((i % 64) as f32) * 4.0, (((i / 64) % 64) as f32) * 4.0, 22.0],
+                rotation: Quat::IDENTITY.to_array(),
+                scale: [2.0, 2.0, 2.0],
+                colors: [[1.0; 4]; 6],
+                textures: [None; 6],
+                container: false,
+            })
+            .collect();
+        let req = test_request(256, 21.0, boxes);
+        let params = BakeParams {
+            max_tris: 1_000_000,
+            max_objects: 10_000,
+            ..BakeParams::default()
+        };
+        let (region, _) = bake(&req, params).expect("a bake");
+        let mesh = decode_mesh(&region.payload).expect("the payload still decodes");
+        assert!(mesh.verts.len() <= u16::MAX as usize, "drawable: {}", mesh.verts.len());
+        assert!(mesh.verts.len() < 72_000, "truncated, not cliffed: {}", mesh.verts.len());
     }
 
     /// A decoded mesh against the mesh it came from: positions within a
@@ -3125,8 +3408,8 @@ mod baker_tests {
             position,
             rotation: Quat::IDENTITY.to_array(),
             scale: [2.0, 2.0, 2.0],
-            color: [1.0, 1.0, 1.0, 1.0],
-            texture: Some(0),
+            colors: [[1.0, 1.0, 1.0, 1.0]; 6],
+            textures: [Some(0); 6],
             container: false,
         };
         req.boxes = vec![
@@ -3136,8 +3419,8 @@ mod baker_tests {
                 position: [8.0, 8.0, 22.0],
                 rotation: Quat::IDENTITY.to_array(),
                 scale: [2.0, 2.0, 2.0],
-                color: [0.0, 1.0, 0.0, 1.0],
-                texture: Some(1),
+                colors: [[0.0, 1.0, 0.0, 1.0]; 6],
+                textures: [Some(1); 6],
                 container: false,
             },
         ];
@@ -3206,8 +3489,8 @@ mod baker_tests {
             position: [10.0, 10.0, 22.0],
             rotation: Quat::IDENTITY.to_array(),
             scale: [scale, scale, scale],
-            color: [1.0; 4],
-            texture,
+            colors: [[1.0; 4]; 6],
+            textures: [texture; 6],
             container: false,
         }
     }
@@ -3268,8 +3551,8 @@ mod baker_tests {
             position,
             rotation: Quat::IDENTITY.to_array(),
             scale,
-            color: [1.0; 4],
-            texture: None,
+            colors: [[1.0; 4]; 6],
+            textures: [None; 6],
             container: true,
         }
     }
@@ -3279,8 +3562,8 @@ mod baker_tests {
             position,
             rotation: Quat::IDENTITY.to_array(),
             scale,
-            color: [1.0; 4],
-            texture: None,
+            colors: [[1.0; 4]; 6],
+            textures: [None; 6],
             container: false,
         }
     }
@@ -3332,6 +3615,19 @@ mod baker_tests {
     }
 
     #[test]
+    fn protruding_objects_survive_their_shell() {
+        // A beam longer than the house it crosses: its centre sits inside,
+        // but its ends show outside, so it must bake. A cushion fully
+        // inside still goes.
+        let house = shell_at([0.0, 0.0, 22.0], [10.0, 10.0, 10.0]);
+        let beam = clutter_at([0.0, 0.0, 22.0], [14.0, 1.0, 1.0]);
+        let cushion = clutter_at([1.0, 0.0, 22.0], [2.0, 2.0, 2.0]);
+        let (boxes, _, culled) = cull_interiors(vec![house, beam, cushion], Vec::new());
+        assert_eq!(culled, 1, "only the cushion goes");
+        assert!(boxes.iter().any(|b| b.scale == [14.0, 1.0, 1.0]), "the beam stays");
+    }
+
+    #[test]
     fn nested_shells_cull_inward_and_mesh_shells_swallow_boxes() {
         let mut mall = order_mesh(20.0, Vec::new());
         mall.position = [0.0, 0.0, 22.0];
@@ -3342,6 +3638,33 @@ mod baker_tests {
         assert_eq!(culled, 2, "the house and the sofa are both interior");
         assert!(boxes.is_empty(), "only the mall stands");
         assert_eq!(meshes.len(), 1);
+    }
+
+    #[test]
+    fn buried_boxes_leave_the_bake_while_foundations_stay() {
+        let hm = flat_heights(64, 21.0);
+        // A cellar fully under flat ground: its top below the heightfield.
+        let cellar = clutter_at([10.0, 10.0, 18.0], [4.0, 4.0, 4.0]);
+        assert!(buried(&cellar, &hm), "top at 20 under ground at 21");
+        // A foundation whose top clears the ground keeps baking.
+        let foundation = clutter_at([20.0, 10.0, 19.5], [4.0, 4.0, 4.0]);
+        assert!(!buried(&foundation, &hm), "top at 21.5 above ground");
+        // A grazing top stays: coplanar faces would flicker, not hide.
+        let grazing = clutter_at([30.0, 10.0, 19.0], [4.0, 4.0, 4.0]);
+        assert!(!buried(&grazing, &hm), "top at 21 within the margin");
+        // A tilted box with one end out keeps baking.
+        let mut tilted = clutter_at([40.0, 10.0, 20.0], [8.0, 2.0, 2.0]);
+        tilted.rotation = Quat::from_rotation_y(0.3).to_array();
+        assert!(!buried(&tilted, &hm), "the raised end shows");
+        // Unstreamed ground keeps the box: zero-fill is not burial.
+        let mut patchy = flat_heights(64, 21.0);
+        patchy.patch_received.iter_mut().for_each(|r| *r = false);
+        assert!(!buried(&cellar, &patchy), "no patch, no burial");
+        // And the bake counts what it drops.
+        let req = test_request(64, 21.0, vec![cellar, foundation]);
+        let (region, stats) = bake(&req, BakeParams::default()).expect("a bake");
+        assert_eq!(stats.buried_culled, 1, "only the cellar goes");
+        decode_mesh(&region.payload).expect("the payload still decodes");
     }
 
     #[test]
@@ -3409,8 +3732,11 @@ mod baker_tests {
             images_missed: 0,
             images_capped: 0,
             interiors_culled: 0,
+            buried_culled: 0,
             mesh_box_fallbacks: 0,
             mesh_candidates: 0,
+            materials_missed: 0,
+            blank_skipped: 0,
         };
         let params = BakeParams {
             atlas_side: 64,
@@ -3465,7 +3791,13 @@ mod baker_tests {
             images: Vec::new(),
             ground: [None; 4],
             images_missed: 0,
-            images_capped: 0, interiors_culled: 0, mesh_box_fallbacks: 0, mesh_candidates: 0,
+            images_capped: 0,
+            interiors_culled: 0,
+            buried_culled: 0,
+            mesh_box_fallbacks: 0,
+            mesh_candidates: 0,
+            materials_missed: 0,
+            blank_skipped: 0,
         };
         let params = BakeParams {
             atlas_side: 64,
@@ -3539,7 +3871,8 @@ mod baker_tests {
         assert_eq!(lod_params(LOD_FULL_DISTANCE_M), BakeParams::default());
         let far = lod_params(LOD_FULL_DISTANCE_M + 1.0);
         assert_eq!(far.terrain_step, 8);
-        assert_eq!(far.max_tris, 10_000);
+        assert_eq!(far.max_tris, FAR_MAX_TRIS);
+        assert!(FAR_MAX_TRIS < BakeParams::default().max_tris, "the tour's coarse-file line needs a far tier below the full one");
         assert_eq!(far.max_objects, 128);
         assert_eq!(far.ground_band, BakeParams::default().ground_band);
         assert_eq!(BakeParams::default().max_textured_cells, 2048, "tint fragments city cells");
@@ -3692,11 +4025,11 @@ mod flow_tests {
     fn bake_requests_need_a_grid_and_ground() {
         let (mut world, handle, _) = demo_world();
         let lod = MESH_LOD_DEFAULT as usize;
-        assert!(world.impostor_bake_request(handle, 100.0, &|_| None, lod).is_some(), "demo ground bakes");
+        assert!(world.impostor_bake_request(handle, 100.0, &|_| None, lod, BakeParams::default().max_mesh_snapshots, true).is_some(), "demo ground bakes");
         world.grid_name.clear();
-        assert_eq!(world.impostor_bake_request(handle, 100.0, &|_| None, lod), None, "no cache identity");
+        assert_eq!(world.impostor_bake_request(handle, 100.0, &|_| None, lod, BakeParams::default().max_mesh_snapshots, true), None, "no cache identity");
         let fresh = super::super::World::new(Arc::new(AvatarLibrary::load()));
-        assert_eq!(fresh.impostor_bake_request(handle, 100.0, &|_| None, lod), None, "no region");
+        assert_eq!(fresh.impostor_bake_request(handle, 100.0, &|_| None, lod, BakeParams::default().max_mesh_snapshots, true), None, "no region");
     }
 
     #[test]
@@ -3707,7 +4040,7 @@ mod flow_tests {
             region.heightmap.heights.fill(21.0);
         }
         let req = world
-            .impostor_bake_request(handle, 100.0, &|_| None, MESH_LOD_DEFAULT as usize)
+            .impostor_bake_request(handle, 100.0, &|_| None, MESH_LOD_DEFAULT as usize, BakeParams::default().max_mesh_snapshots, true)
             .expect("demo ground bakes");
         let (region, _) = bake(&req, BakeParams::default()).expect("a bake");
         assert!(region.triangles > 0);

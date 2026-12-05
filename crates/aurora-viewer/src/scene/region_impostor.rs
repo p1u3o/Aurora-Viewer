@@ -35,7 +35,7 @@ pub const DEFAULT_RANGE_M: f32 = 1536.0;
 /// itself.
 pub const MIN_RANGE_M: f32 = 256.0;
 /// Furthest it goes: horizon density against the fog, for the test of it.
-pub const MAX_RANGE_M: f32 = 4096.0;
+pub const MAX_RANGE_M: f32 = 20_000.0;
 
 /// Whether an impostor of this centre and radius is drawn from `eye`: the
 /// cache's own range, whatever the draw distance is.
@@ -45,6 +45,21 @@ fn in_range(center: Vec3, eye: Vec3, radius: f32, range: f32) -> bool {
 /// How long a missing or damaged file is left alone before it is tried
 /// again: the sweep of the next task writes it while the region is down.
 const RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Whether a baked impostor leaves the GPU: its region streams again (live
+/// replaces baked, so a reconnected region would otherwise draw its old bake
+/// over itself) or it went away for good (in neither map). A region that is
+/// only dropped keeps its impostor.
+fn should_evict_gpu(in_regions: bool, in_dropped: bool) -> bool {
+    in_regions || !in_dropped
+}
+
+/// Whether the scene's opportunistic bake of this region waits: only the
+/// first bake, and only while textures still stream in. A cold cache bakes
+/// faces solid white; the sweep and the tour bake on demand and never wait.
+fn wait_for_textures(first_bake: bool, textures_idle: bool) -> bool {
+    first_bake && !textures_idle
+}
 
 /// Owned pixels for one texture id, decoded on the calling thread: the bake
 /// request's resolver. `None` (uncached, undecodable) bakes the face solid.
@@ -90,6 +105,7 @@ pub struct RegionImpostors {
     preview: Option<ImpostorGpu>,
     range: f32,
     mesh_lod: u32,
+    cull_interiors: bool,
 }
 
 impl Default for RegionImpostors {
@@ -101,6 +117,7 @@ impl Default for RegionImpostors {
             preview: None,
             range: DEFAULT_RANGE_M,
             mesh_lod: crate::world::region_impostors::MESH_LOD_DEFAULT,
+            cull_interiors: true,
         }
     }
 }
@@ -313,6 +330,13 @@ impl RegionImpostors {
         self.mesh_lod = lod.min(crate::world::region_impostors::MESH_LOD_MAX);
     }
 
+    /// The interior-cull test knob, from the debug settings (Developer only,
+    /// never saved): off for one bake shows whether missing buildings were
+    /// culled interiors or never baked at all.
+    pub fn set_cull_interiors(&mut self, cull: bool) {
+        self.cull_interiors = cull;
+    }
+
     /// Whether a preview is up (demo file or window).
     pub fn previewing(&self) -> bool {
         self.preview.is_some()
@@ -333,11 +357,15 @@ impl RegionImpostors {
         renderer: &mut Renderer,
         world: &mut World,
         textures: &dyn Fn(Uuid) -> Option<crate::world::region_impostors::BakeImage>,
+        textures_idle: bool,
     ) {
+        // Live regions evict too, not just forgotten ones: the handshake
+        // puts a reconnected region back in `regions` while its bake is
+        // still on the GPU, and it would draw over the streaming region.
         let stale: Vec<RegionHandle> = self
             .gpu
             .keys()
-            .filter(|h| !world.regions.contains_key(*h) && !world.dropped_regions.contains_key(*h))
+            .filter(|h| should_evict_gpu(world.regions.contains_key(*h), world.dropped_regions.contains_key(*h)))
             .copied()
             .collect();
         for handle in stale {
@@ -369,7 +397,13 @@ impl RegionImpostors {
             .filter(|h| world.impostor_bake_ready(**h))
             .copied()
             .next();
-        if let Some(handle) = due {
+        // The first bake of a region waits for its textures: a cold cache
+        // bakes faces solid white, and the white file then counts as fresh.
+        // Later refreshes heal anyway, so they never wait. Skipping leaves
+        // the region due, and the dropped-region load below still runs.
+        if let Some(handle) = due
+            && !wait_for_textures(!self.last_bake.contains_key(&handle), textures_idle)
+        {
             // Detail follows distance: the sweep reaches regions the agent
             // may never walk to, and they bake coarse.
             let params = world
@@ -381,7 +415,7 @@ impl RegionImpostors {
                     Some((center - world.agent.position).length())
                 })
                 .map_or(BakeParams::default(), crate::world::region_impostors::lod_params);
-            if let Some(req) = world.impostor_bake_request(handle, params.ground_band, textures, self.mesh_lod as usize) {
+            if let Some(req) = world.impostor_bake_request(handle, params.ground_band, textures, self.mesh_lod as usize, params.max_mesh_snapshots, self.cull_interiors) {
                 // Detached: the worker seals the file on its own; the next
                 // sync draws it once the region drops.
                 let _bake = crate::world::region_impostors::spawn_bake_and_save(store.clone(), req, params);
@@ -507,10 +541,30 @@ mod tests {
         assert_eq!(impostors.range, DEFAULT_RANGE_M);
         impostors.set_range(100.0);
         assert_eq!(impostors.range, MIN_RANGE_M);
-        impostors.set_range(9000.0);
+        impostors.set_range(30_000.0);
         assert_eq!(impostors.range, MAX_RANGE_M);
         impostors.set_range(512.0);
         assert_eq!(impostors.range, 512.0);
+    }
+
+    /// A reconnected region must not keep its bake on the GPU: the handshake
+    /// puts it back in `regions` while the impostor is still uploaded, and
+    /// the stale sweep used to free only handles in neither map, so the old
+    /// bake drew over the streaming region.
+    #[test]
+    fn a_live_region_evicts_its_impostor_while_a_dropped_one_keeps_it() {
+        assert!(should_evict_gpu(true, false), "reconnected region frees its bake");
+        assert!(should_evict_gpu(true, true), "live wins while both maps hold it");
+        assert!(!should_evict_gpu(false, true), "a dropped region keeps its bake");
+        assert!(should_evict_gpu(false, false), "a forgotten region frees its bake");
+    }
+
+    #[test]
+    fn only_the_first_bake_waits_for_textures() {
+        assert!(wait_for_textures(true, false), "cold first bake waits");
+        assert!(!wait_for_textures(true, true), "quiet cache bakes at once");
+        assert!(!wait_for_textures(false, false), "refreshes heal anyway");
+        assert!(!wait_for_textures(false, true), "a quiet refresh bakes");
     }
     use crate::world::region_impostors::{BakeBox, BakedMesh, BakedVert, encode_mesh};
 
@@ -623,15 +677,21 @@ mod tests {
                 position: [8.0, 8.0, 22.0],
                 rotation: glam::Quat::IDENTITY.to_array(),
                 scale: [2.0, 2.0, 2.0],
-                color: [1.0, 0.0, 0.0, 1.0],
-                texture: None,
+                colors: [[1.0, 0.0, 0.0, 1.0]; 6],
+                textures: [None; 6],
                 container: false,
             }],
             meshes: Vec::new(),
             images: Vec::new(),
             ground: [None; 4],
             images_missed: 0,
-            images_capped: 0, interiors_culled: 0, mesh_box_fallbacks: 0, mesh_candidates: 0,
+            images_capped: 0,
+            interiors_culled: 0,
+            buried_culled: 0,
+            mesh_box_fallbacks: 0,
+            mesh_candidates: 0,
+            materials_missed: 0,
+            blank_skipped: 0,
         };
         let (region, _) = crate::world::region_impostors::bake(&req, BakeParams::default()).expect("a bake");
         let mesh = decode_mesh(&region.payload).expect("the payload decodes");
