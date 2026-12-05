@@ -711,7 +711,16 @@ mod tests {
         for v in &mesh.verts {
             assert!((Vec3::from_array(v.pos) - center).length() <= radius + 1e-3);
         }
-        assert_eq!(encode_mesh(&mesh), region.payload, "still the baker's payload");
+        // The atlas rides as BC7, so re-encoding a decoded bake is not byte
+        // identical; it must still decode to the same geometry.
+        let again = decode_mesh(&encode_mesh(&mesh)).expect("re-encodes");
+        assert_eq!(again.indices, mesh.indices, "same triangles");
+        assert_eq!(again.verts.len(), mesh.verts.len(), "same vertices");
+        assert_eq!(
+            again.atlas.as_ref().map(|a| a.side),
+            mesh.atlas.as_ref().map(|a| a.side),
+            "same atlas side"
+        );
     }
 
     #[test]

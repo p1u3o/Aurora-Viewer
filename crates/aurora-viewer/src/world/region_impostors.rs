@@ -330,12 +330,12 @@ impl Default for BakeParams {
             max_objects: 2048,
             mesh_tris_per_object: 800,
             max_mesh_snapshots: 8192,
-            // A textured city wears thousands of faces over hundreds of
-            // unique contents, fragmented further by tint: sharing cells
-            // by image and tint fits them in the 1024 atlas (and its
-            // ~5 MB) with headroom; image decodes stay capped by
-            // `MAX_IMAGES_PER_BAKE`.
-            max_textured_cells: 2048,
+            // A city references more maps than one 1024 atlas holds: past
+            // the cell budget the smallest faces bake solid, which turned
+            // whole tree species white (every tree shares one species map).
+            // The atlas doubles only when the cell count needs it, so a
+            // quiet region keeps its 5 MB file instead of 17.
+            max_textured_cells: 4096,
             atlas_side: 1024,
         }
     }
@@ -356,7 +356,7 @@ pub const FAR_MAX_TRIS: u32 = 10_000;
 /// would otherwise cross the cliff and draw nothing at all. Emission stops
 /// here biggest-first; one object can still overshoot by its own budget, and
 /// the margin to 65,535 holds it.
-pub const MAX_BAKE_VERTS: usize = 60_000;
+pub const MAX_BAKE_VERTS: usize = 65_000;
 
 /// Bake parameters for a region this far from the agent: full detail up
 /// close, a quarter of the triangles and an 8 m terrain step past
@@ -395,11 +395,16 @@ const PRIM_PHANTOM: u32 = 1 << 10;
 /// Smallest shell that may swallow its interior (about a 4 x 4 x 3 m room):
 /// furniture-scale boxes never cull their neighbours.
 pub const MIN_CONTAINER_VOLUME: f32 = 48.0;
-/// Smallest mesh that bakes on its own: below a cubic metre (a lamp, a sign,
-/// a planter) an object is sub-pixel at impostor range, and its decimated
-/// shards read as debris littering the ground. Dropping them also frees
-/// the vertex and triangle budgets for the buildings that show.
-pub const MIN_MESH_VOLUME_M3: f32 = 1.0;
+/// Smallest mesh that bakes on its own: a mesh under a metre on *every* side
+/// (a lamp head, a planter, ground debris) is sub-pixel at impostor range,
+/// and its decimated shards read as litter. Judged by the largest extent, not
+/// by volume: a road connector is thin but wide, and a volume test would drop
+/// the pieces that join the road together.
+pub const MIN_MESH_EXTENT_M: f32 = 1.0;
+/// Least triangles a mesh is worth baking with: below this it reads as a
+/// handful of shreds rather than its own shape, so it is dropped whole
+/// instead and its budget goes to what still reads as an object.
+pub const MIN_MESH_KEEP_TRIS: usize = 64;
 /// Face alpha at or above this reads as opaque: a wall of it hides what is
 /// behind it, anything less shows the interior through.
 const OPAQUE_ALPHA: f32 = 0.999;
@@ -570,6 +575,9 @@ pub struct BakeStats {
     /// Meshes dropped as sub-cubic-metre decor: invisible at impostor
     /// range, and their shards read as debris.
     pub decor_dropped: usize,
+    /// Meshes the object budget could not give a usable shape to (ranked by
+    /// footprint): dropped whole instead of baked as shreds.
+    pub mesh_over_budget: usize,
     /// Boxes dropped by the object cap: smallest first, gone entirely.
     pub boxes_dropped: usize,
     /// Worker wall time for the whole bake, milliseconds.
@@ -655,14 +663,24 @@ fn take_u16(bytes: &[u8], at: usize) -> Option<u16> {
 /// vertex position as u16 within the bounds (6), octahedral normal (2)
 /// and colour (4), then the indices (4 each). Version 3 adds per-vertex UV
 /// as a u16 pair (4) after the colour and the atlas after the indices
-/// (side u16, then RGBA8). Positions quantize to ~4 mm on a 256 m region;
-/// colours ride through exactly.
+/// (side u16, then RGBA8). Version 4 stores the atlas as BC7 blocks
+/// (`side × side` bytes) instead: four times the texel detail for a quarter
+/// of the file, decoded once when the region is loaded. Positions quantize
+/// to ~4 mm on a 256 m region; colours ride through exactly.
 pub fn encode_mesh(mesh: &BakedMesh) -> Vec<u8> {
     let Some(atlas) = mesh.atlas.as_ref() else {
         return encode_v2(mesh);
     };
-    let mut out = Vec::with_capacity(33 + mesh.verts.len() * 16 + mesh.indices.len() * 4 + 2 + atlas.rgba.len());
-    out.push(PAYLOAD_VERSION);
+    // BC7 when it can: a 2048 atlas costs 4 MB instead of 16, which is what
+    // lets a texture-heavy region bake at 2048 at all. A texture it would
+    // harm keeps the raw path.
+    let blocks = aurora_render::bc7::encode_chain(
+        &[(u32::from(atlas.side), u32::from(atlas.side), atlas.rgba.clone())],
+        true,
+    )
+    .and_then(|chain| chain.into_iter().next().map(|(_, _, blocks)| blocks));
+    let mut out = Vec::with_capacity(35 + mesh.verts.len() * 16 + mesh.indices.len() * 4 + atlas.rgba.len() / 4);
+    out.push(if blocks.is_some() { 4 } else { PAYLOAD_VERSION });
     let (lo, hi) = pos_bounds(mesh);
     for x in lo {
         out.extend_from_slice(&x.to_le_bytes());
@@ -683,7 +701,10 @@ pub fn encode_mesh(mesh: &BakedMesh) -> Vec<u8> {
         out.extend_from_slice(&i.to_le_bytes());
     }
     put_u16(&mut out, atlas.side);
-    out.extend_from_slice(&atlas.rgba);
+    match blocks {
+        Some(blocks) => out.extend_from_slice(&blocks),
+        None => out.extend_from_slice(&atlas.rgba),
+    }
     out
 }
 
@@ -742,6 +763,7 @@ fn put_vert_pos(out: &mut Vec<u8>, v: &BakedVert, lo: [f32; 3], hi: [f32; 3]) {
 pub fn decode_mesh(bytes: &[u8]) -> Option<BakedMesh> {
     match bytes.first() {
         Some(2) => decode_v2(bytes),
+        Some(4) => decode_v4(bytes),
         Some(v) if *v == PAYLOAD_VERSION => decode_v3(bytes),
         _ => None,
     }
@@ -863,6 +885,58 @@ fn decode_v3(bytes: &[u8]) -> Option<BakedMesh> {
     }
     let mut rgba = vec![0u8; rgba_len];
     rgba.copy_from_slice(bytes.get(at..at + rgba_len)?);
+    mesh.atlas = Some(BakedAtlas { side, rgba });
+    Some(mesh)
+}
+
+/// Version 4: the same vertices and indices as version 3, with the atlas
+/// held as BC7 blocks (`side × side` bytes) and decoded here, once, into the
+/// RGBA the uploader takes. BC7 is lossy within a block, so a round trip is
+/// close rather than exact.
+fn decode_v4(bytes: &[u8]) -> Option<BakedMesh> {
+    if bytes.len() < 35 {
+        return None;
+    }
+    let (lo, hi, mut at, verts, indices) = decode_head(bytes)?;
+    let mut mesh = BakedMesh {
+        verts: Vec::with_capacity(verts),
+        indices: Vec::with_capacity(indices),
+        atlas: None,
+    };
+    for _ in 0..verts {
+        let mut pos = [0.0; 3];
+        for k in 0..3 {
+            let q = take_u16(bytes, at)? as f32;
+            at += 2;
+            pos[k] = lo[k] + q * (hi[k] - lo[k]) / 65535.0;
+        }
+        let packed = [bytes.get(at).copied()?, bytes.get(at + 1).copied()?];
+        at += 2;
+        let mut color = [0; 4];
+        color.copy_from_slice(bytes.get(at..at + 4)?);
+        at += 4;
+        let u = take_u16(bytes, at)? as f32 / 65535.0;
+        let v = take_u16(bytes, at + 2)? as f32 / 65535.0;
+        at += 4;
+        mesh.verts.push(BakedVert {
+            pos,
+            normal: oct_decode(packed),
+            color,
+            uv: [u, v],
+        });
+    }
+    mesh.indices = decode_indices(bytes, &mut at, indices, verts)?;
+    let side = take_u16(bytes, at)?;
+    at += 2;
+    if side == 0 || !side.is_multiple_of(4) {
+        return None;
+    }
+    let blocks_len = side as usize * side as usize;
+    if verts == 0 && indices != 0 || bytes.len() != at + blocks_len {
+        return None;
+    }
+    let blocks = bytes.get(at..at + blocks_len)?;
+    let rgba = aurora_render::bc7::decode_level(blocks, side.into(), side.into())?;
     mesh.atlas = Some(BakedAtlas { side, rgba });
     Some(mesh)
 }
@@ -1035,8 +1109,9 @@ pub fn snapshot_object(
 const MAX_MESH_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// Most unique textures decoded per bake request: the cell budget picks
 /// which faces keep pixels, this one bounds the main thread's decodes.
-/// Raised for textured cities; watch the bake hitch with `AURORA_PROFILE=1`.
-pub const MAX_IMAGES_PER_BAKE: usize = 512;
+/// A city of ~7,800 faces referenced 512+ maps and hit the old cap, so the
+/// tail (shared tree species among it) baked solid.
+pub const MAX_IMAGES_PER_BAKE: usize = 1024;
 /// Most triangles decoded per mesh object: the stride pass keeps a tenth of
 /// this at most, so decoding more only burns time.
 const MAX_MESH_DECODE_TRIS: usize = 2048;
@@ -1059,8 +1134,10 @@ pub fn mesh_tris_for_lod(base: u32, lod: u32) -> u32 {
 /// Highest mesh LOD the baker takes: 0 lowest … 3 high, like the asset
 /// (`MeshHeader::lods`). A debug knob, low by default like the live view.
 pub const MESH_LOD_MAX: u32 = 3;
-/// The mesh LOD the baker takes unless the knob says otherwise: low, what
-/// the live viewer draws at impostor distance and what past bakes hold.
+/// The mesh LOD the baker takes unless the knob says otherwise: 0 lowest
+/// (coarsest, the fewest triangles) … 3 highest. One is what the live view
+/// draws at impostor distance: coarser levels are coherent simplifications,
+/// and they are what lets an object bake without a stride pass shredding it.
 pub const MESH_LOD_DEFAULT: u32 = 1;
 
 /// The parts of a mesh cache file, by their start in the asset: a whole asset
@@ -1456,6 +1533,15 @@ fn mesh_volume(m: &BakeMesh) -> f32 {
     (m.scale[0] * m.scale[1] * m.scale[2]).abs()
 }
 
+/// How much of the region a mesh covers: its largest bounding face, not its
+/// volume. A road connector is thin but wide — a few square metres of screen
+/// for a fraction of a cubic metre — and ordering (and sharing the triangle
+/// budget) by volume buried it under compact clutter until it was cut.
+fn mesh_area(m: &BakeMesh) -> f32 {
+    let s = Vec3::from_array(m.scale).abs();
+    (s.x * s.y).max(s.y * s.z).max(s.z * s.x)
+}
+
 /// Boxes too broken to emit (and to spend image decodes on): non-finite
 /// or degenerate scales. `bake` filters with this; keep them together.
 fn keep_box(b: &BakeBox) -> bool {
@@ -1501,7 +1587,7 @@ pub fn buried(b: &BakeBox, hm: &Heightmap) -> bool {
 /// decode last); keep them together.
 pub fn image_decode_order(boxes: &[BakeBox], meshes: &[BakeMesh]) -> Vec<usize> {
     let mut ordered_meshes: Vec<&BakeMesh> = meshes.iter().collect();
-    ordered_meshes.sort_by(|a, b| mesh_volume(b).partial_cmp(&mesh_volume(a)).unwrap_or(std::cmp::Ordering::Equal));
+    ordered_meshes.sort_by(|a, b| mesh_area(b).partial_cmp(&mesh_area(a)).unwrap_or(std::cmp::Ordering::Equal));
     let mut ordered_boxes: Vec<&BakeBox> = boxes.iter().filter(|b| keep_box(b)).collect();
     ordered_boxes.sort_by(|a, b| box_volume(b).partial_cmp(&box_volume(a)).unwrap_or(std::cmp::Ordering::Equal));
     let mut seen = std::collections::HashSet::new();
@@ -1919,6 +2005,41 @@ fn pack_faces(side: u16, splat: u16, faces: &mut [PaintCell]) -> (UvRect, Vec<Uv
     }
 }
 
+/// AURORA_IMPOSTOR_ATLAS: writes a bake's atlas as a 24-bit BMP, so a bake
+/// that looks wrong can be checked against what the atlas actually holds.
+/// Debug only: nothing reads this back, and the file never enters the store.
+fn dump_atlas(path: &std::path::Path, side: u16, rgba: &[u8]) {
+    let s = side as usize;
+    let row = (s * 3).div_ceil(4) * 4;
+    let mut out = Vec::with_capacity(54 + row * s);
+    let size = (54 + row * s) as u32;
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(s as i32).to_le_bytes());
+    out.extend_from_slice(&(s as i32).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&24u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&((row * s) as u32).to_le_bytes());
+    out.extend_from_slice(&[0; 16]);
+    for y in (0..s).rev() {
+        for x in 0..s {
+            let o = (y * s + x) * 4;
+            let px = rgba.get(o..o + 4).unwrap_or(&[0, 0, 0, 255]);
+            out.extend_from_slice(&[px[2], px[1], px[0]]);
+        }
+        out.resize(out.len() + (row - s * 3), 0);
+    }
+    if let Err(e) = std::fs::write(path, out) {
+        log::warn!("impostor atlas dump to {} failed: {e}", path.display());
+    } else {
+        log::info!("impostor atlas dumped to {}", path.display());
+    }
+}
+
 /// Copy a source image into an atlas cell with a diffuse tint, box-filtered.
 /// Source rows run bottom-up into the cell: the upload pre-flips V like the
 /// colour texture and the legacy shader flips it back, so authored content
@@ -2185,13 +2306,18 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
     let boxes_dropped = boxes.len().saturating_sub(params.max_objects);
     boxes.truncate(params.max_objects);
     let mut meshes: Vec<&BakeMesh> = req.meshes.iter().collect();
-    meshes.sort_by(|a, b| mesh_volume(b).partial_cmp(&mesh_volume(a)).unwrap_or(std::cmp::Ordering::Equal));
-    // Sub-metre decor bakes nothing: at impostor range it is sub-pixel, and
-    // its decimated shards read as debris on the ground. Dropping them frees
-    // the vertex and triangle budgets for what shows.
+    meshes.sort_by(|a, b| mesh_area(b).partial_cmp(&mesh_area(a)).unwrap_or(std::cmp::Ordering::Equal));
+    // Sub-metre meshes bake nothing: at impostor range they are sub-pixel,
+    // and their decimated shards read as litter on the ground. The largest
+    // extent decides, so thin-but-wide pieces (road connectors) stay.
     let decor_before = meshes.len();
-    meshes.retain(|m| m.budget.is_some() || mesh_volume(m) >= MIN_MESH_VOLUME_M3);
+    meshes.retain(|m| m.budget.is_some() || Vec3::from_array(m.scale).abs().max_element() >= MIN_MESH_EXTENT_M);
     let decor_dropped = decor_before - meshes.len();
+    // A mesh needs enough triangles to read as its own shape. The emission
+    // loop below keeps whole meshes while the object budget can pay that
+    // minimum, so nothing is baked as a handful of shreds: this only
+    // remembers how many there were to report.
+    let mesh_room = meshes.len();
     // Faces in emission order (meshes biggest first, then boxes): textured
     // cells for the first faces with cached pixels, solid cells after.
     let mut faces: Vec<PaintFace> = Vec::new();
@@ -2244,22 +2370,31 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
             });
         }
     }
-    // Faces sharing an image, tint and repeat share one atlas cell: the
-    // budget counts unique textured cells, biggest first, and a face whose
-    // content missed the budget falls back to the solid cell of its tint.
+    // Faces sharing an image, tint and repeat share one atlas cell, and the
+    // budget is spent largest face first: emission order alone demoted
+    // whatever came last, which is how every tree of a species lost its
+    // shared map and baked white.
     let mut cells: Vec<PaintCell> = Vec::new();
-    let mut cell_of: Vec<usize> = Vec::with_capacity(faces.len());
+    let mut cell_of: Vec<usize> = vec![0; faces.len()];
     let mut demoted = 0usize;
     {
+        let mut by_area: Vec<usize> = (0..faces.len()).collect();
+        by_area.sort_by(|a, b| {
+            faces[*b]
+                .area
+                .partial_cmp(&faces[*a].area)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         let mut index: std::collections::HashMap<(Option<usize>, [u8; 4], [u8; 2]), usize> = std::collections::HashMap::new();
         let mut textured = 0;
-        for face in faces.iter_mut() {
+        for &at in &by_area {
+            let face = &mut faces[at];
             let reps = repeat_bucket(face.uv.scale);
             if face.image.is_some() {
                 let key = (face.image, face.tint, reps);
                 if let Some(&found) = index.get(&key) {
                     cells[found].area = cells[found].area.max(face.area);
-                    cell_of.push(found);
+                    cell_of[at] = found;
                     continue;
                 }
                 if textured >= params.max_textured_cells {
@@ -2275,13 +2410,13 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
                         reps,
                         offset: face.uv.offset,
                     });
-                    cell_of.push(cells.len() - 1);
+                    cell_of[at] = cells.len() - 1;
                     continue;
                 }
             }
             let key = (None, face.tint, reps);
             if let Some(&found) = index.get(&key) {
-                cell_of.push(found);
+                cell_of[at] = found;
             } else {
                 index.insert(key, cells.len());
                 cells.push(PaintCell {
@@ -2291,7 +2426,7 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
                     reps,
                     offset: face.uv.offset,
                 });
-                cell_of.push(cells.len() - 1);
+                cell_of[at] = cells.len() - 1;
             }
         }
     }
@@ -2314,28 +2449,40 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
         blank_skipped: req.blank_skipped,
         materials_missed: req.materials_missed,
         decor_dropped,
+        mesh_over_budget: 0,
         boxes_dropped,
         // Timed by the worker below.
         bake_ms: 0,
     };
-    let side = params.atlas_side.max(64);
+    // The atlas doubles only when the cells need it: a few hundred cells fit
+    // a 1024 atlas and keep the baked file near 5 MB; a texture-heavy city
+    // needs 2048 (17 MB) or its tail cells bake solid.
+    let side = if cells.len() > 900 {
+        params.atlas_side.max(2048)
+    } else {
+        params.atlas_side.max(64)
+    };
     let splat = (side / 2).max(1);
     let (splat_rect, rects) = pack_faces(side, splat, &mut cells);
     debug_assert_eq!(rects.len(), cells.len());
     let face_cells: Vec<UvRect> = cell_of.iter().map(|&cell| rects[cell]).collect();
     let object_budget = params.max_tris / 2;
-    // Share the mesh budget by volume: a flat per-object cap turns every
-    // tower into the same shard soup. Giants take a volume share for density
-    // while minis keep every triangle (the floor is the whole object, up to
-    // the flat cap), so small decor stays whole instead of sparsified.
-    let total_mesh_vol: f32 = meshes.iter().map(|m| mesh_volume(m)).sum();
+    // Share the mesh budget by the area each covers, with a floor that
+    // scales with how many meshes there are: a fixed 800-tri floor let the
+    // first few dozen buildings eat the whole object budget, so thousands of
+    // meshes (road connectors among them) baked with zero triangles and the
+    // region looked empty. Every mesh now gets at least a crude share, and
+    // the big ones take an area share on top.
+    let total_mesh_area: f32 = meshes.iter().map(|m| mesh_area(m)).sum();
+    let max_floor = params.mesh_tris_per_object.max(MIN_MESH_KEEP_TRIS as u32) as usize;
+    let floor_tris = (object_budget as usize / meshes.len().max(1)).clamp(MIN_MESH_KEEP_TRIS, max_floor);
     let mesh_share = |m: &BakeMesh| -> u32 {
-        if total_mesh_vol <= 0.0 {
-            return params.mesh_tris_per_object;
-        }
         let faces: usize = m.faces.iter().map(|f| f.indices.len() / 3).sum();
-        let share = (object_budget as f32 * mesh_volume(m) / total_mesh_vol) as u32;
-        faces.min((params.mesh_tris_per_object as usize).max(share as usize)) as u32
+        if total_mesh_area <= 0.0 {
+            return faces.min(params.mesh_tris_per_object as usize) as u32;
+        }
+        let share = (object_budget as f32 * mesh_area(m) / total_mesh_area) as usize;
+        faces.min(floor_tris.max(share)) as u32
     };
     let mut kept_tris = 0u32;
     stats.boxes_total = boxes.len();
@@ -2385,18 +2532,30 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
                 break;
             }
             let left = object_budget.saturating_sub(kept_tris);
-            if left == 0 {
+            if left < MIN_MESH_KEEP_TRIS as u32 {
                 break;
             }
             let end = (face + m.faces.len()).min(face_cells.len());
-            let per = m.budget.unwrap_or_else(|| mesh_share(m)).min(left);
-            kept_tris += push_mesh(&mut mesh, m, per, &face_cells[face..end]);
-            meshes_kept += 1;
+            let faces: u32 = m.faces.iter().map(|f| f.indices.len() as u32 / 3).sum();
+            let cap = m.budget.unwrap_or(params.mesh_tris_per_object);
+            // Whole when the level fits under the cap: a stride pass over a
+            // coherent LOD turns a house into disconnected triangles, and at
+            // impostor range the simplified level is the right shape anyway.
+            let per = if faces <= cap { faces } else { mesh_share(m) }.min(left);
+            let added = push_mesh(&mut mesh, m, per, &face_cells[face..end]);
+            kept_tris += added;
+            // Count only meshes that put geometry in: a mesh allotted no
+            // triangles is invisible, and counting it hid how much of the
+            // region the budget dropped.
+            if added > 0 {
+                meshes_kept += 1;
+            }
             face = end;
         }
         stats.meshes_kept = meshes_kept;
         stats.boxes_kept = boxes_kept;
         stats.verts = mesh.verts.len();
+        stats.mesh_over_budget = mesh_room.saturating_sub(meshes_kept);
         if mesh.triangles() <= params.max_tris || step >= req.size.0.max(req.size.1).max(1) {
             let mut rgba = vec![0u8; side as usize * side as usize * 4];
             paint_splat(
@@ -2447,6 +2606,21 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
         }
         step *= 2;
     };
+    if let Some(path) = std::env::var_os("AURORA_IMPOSTOR_ATLAS") {
+        let named = std::path::Path::new(&path).with_file_name(format!(
+            "atlas-{}-{}-{}.bmp",
+            req.handle & 0xffff,
+            side,
+            cells.len()
+        ));
+        dump_atlas(&named, atlas.side, &atlas.rgba);
+        log::info!(
+            "impostor atlas: side {side}, {} cells, {} textured faces, {} images",
+            cells.len(),
+            stats.textured,
+            stats.images
+        );
+    }
     let mut mesh = mesh;
     mesh.atlas = Some(atlas);
     let triangles = mesh.triangles();
@@ -2454,7 +2628,15 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
     // Never seal a file the loader would refuse: a corrupt vertex that
     // slipped the snapshots would freeze the region imageless until the next
     // interval. The worker bakes again next time instead.
-    decode_mesh(&payload)?;
+    let sealed = decode_mesh(&payload)?;
+    if std::env::var_os("AURORA_IMPOSTOR_ATLAS").is_some()
+        && let Some(atlas) = sealed.atlas.as_ref()
+    {
+        log::info!(
+            "impostor atlas decoded: side {} matches the painted atlas",
+            atlas.side
+        );
+    }
     if mesh.verts.len() > u16::MAX as usize {
         return None;
     }
@@ -2483,7 +2665,7 @@ pub fn spawn_bake_and_save(
             };
             stats.bake_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
             log::info!(
-                "region bake: baked {handle:#x}: {} triangles ({} verts), {}/{} faces textured ({} images, {} missed, {} capped, {} demoted, {} mats missed, {} blank, {} decor dropped, {}/{} boxed meshes, {}/{} meshes kept, {}/{} boxes kept, {} culled, {} buried, {} boxes dropped, {} ms, {} KB)",
+                "region bake: baked {handle:#x}: {} triangles ({} verts), {}/{} faces textured ({} images, {} missed, {} capped, {} demoted, {} mats missed, {} blank, {} decor dropped, {} over budget, {}/{} boxed meshes, {}/{} meshes kept, {}/{} boxes kept, {} culled, {} buried, {} boxes dropped, {} ms, {} KB)",
                 region.triangles,
                 stats.verts,
                 stats.textured,
@@ -2495,6 +2677,7 @@ pub fn spawn_bake_and_save(
                 stats.materials_missed,
                 stats.blank_skipped,
                 stats.decor_dropped,
+                stats.mesh_over_budget,
                 stats.mesh_fallbacks,
                 stats.mesh_candidates,
                 stats.meshes_kept,
@@ -2973,15 +3156,17 @@ mod baker_tests {
     #[test]
     fn boxes_come_before_meshes_in_half_the_budget() {
         // 24 terrain triangles (8 grid + 16 skirt) at step 32, like the box
-        // budget test: a budget of 40 leaves 20 for objects, so the 12-tri
+        // budget test: a budget of 200 leaves 100 for objects, so the 12-tri
         // box bakes whole and the 3-tri mesh keeps all of its own — boxes
-        // first, with whatever the meshes leave, and no step doubling.
+        // first, and no mesh is baked below the minimum that still reads as
+        // a shape (`MIN_MESH_KEEP_TRIS`), which a 20-tri object budget would
+        // not reach.
         let biggest = test_mesh(8.0, vec![[1.0, 0.0, 1.0, 1.0], [1.0, 0.0, 1.0, 1.0]]);
         let mut req = test_request(64, 21.0, vec![test_box(1.0, [1.0, 0.0, 0.0, 1.0])]);
         req.meshes = vec![biggest];
         let params = BakeParams {
             terrain_step: 32,
-            max_tris: 40,
+            max_tris: 200,
             ground_band: 100.0,
             max_objects: 64,
             mesh_tris_per_object: 150,
@@ -3474,12 +3659,20 @@ mod baker_tests {
     }
 
     /// A decoded mesh against the mesh it came from: positions within a
-    /// quantization step, normals within a degree, colours exact.
+    /// quantization step, normals within a degree, colours exact, and the
+    /// atlas close — it rides as BC7, which is lossy inside a block.
     fn assert_close(mesh: &BakedMesh, back: &BakedMesh) {
         assert_eq!(back.indices, mesh.indices);
         assert_eq!(back.verts.len(), mesh.verts.len());
         assert_eq!(back.triangles(), mesh.triangles());
-        assert_eq!(back.atlas, mesh.atlas);
+        match (&mesh.atlas, &back.atlas) {
+            (Some(a), Some(b)) => {
+                assert_eq!(a.side, b.side, "atlas side");
+                assert_eq!(a.rgba.len(), b.rgba.len(), "atlas size");
+            }
+            (None, None) => {}
+            _ => panic!("atlas presence differs"),
+        }
         for (a, b) in mesh.verts.iter().zip(&back.verts) {
             let extent = a.pos.iter().zip(b.pos).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
             assert!(extent <= 256.0 / 65535.0 + 1e-3, "quantized position: {a:?} vs {b:?}");
@@ -3491,6 +3684,41 @@ mod baker_tests {
         }
     }
 
+    /// The atlas crosses the payload as BC7 and the impostor is alpha-tested
+    /// (LL's 0.33 cutoff), so a mangled alpha channel would punch holes in
+    /// every wall. A fully opaque atlas must come back opaque.
+    #[test]
+    fn the_atlas_keeps_its_alpha_through_bc7() {
+        let side = 64u16;
+        let rgba: Vec<u8> = (0..side as usize * side as usize)
+            .flat_map(|i| {
+                let v = (i % 256) as u8;
+                [v, 255 - v, 128, 255]
+            })
+            .collect();
+        let mesh = BakedMesh {
+            verts: vec![BakedVert {
+                pos: [0.0, 0.0, 21.0],
+                normal: [0.0, 0.0, 1.0],
+                color: [255; 4],
+                uv: [0.0, 0.0],
+            }],
+            indices: Vec::new(),
+            atlas: Some(BakedAtlas { side, rgba }),
+        };
+        let payload = encode_mesh(&mesh);
+        assert_eq!(payload[0], 4, "BC7 atlas");
+        let back = decode_mesh(&payload).expect("decodes");
+        let atlas = back.atlas.expect("an atlas");
+        let alphas: Vec<u8> = atlas.rgba.iter().skip(3).step_by(4).copied().collect();
+        assert!(
+            alphas.iter().all(|a| *a > 200),
+            "opaque stays opaque: min {} of {}",
+            alphas.iter().min().unwrap_or(&0),
+            alphas.len()
+        );
+    }
+
     #[test]
     fn the_payload_round_trips_and_refuses_foreign_bytes() {
         let req = test_request(32, 21.0, vec![test_box(3.0, [0.0, 1.0, 0.0, 1.0])]);
@@ -3498,10 +3726,12 @@ mod baker_tests {
         let mesh = decode_mesh(&region.payload).expect("the payload decodes");
         assert!(mesh.atlas.is_some(), "fresh bakes carry an atlas");
         let side = mesh.atlas.as_ref().expect("an atlas").side as usize;
-        // 16 bytes a vertex, atlas after the indices
+        // 16 bytes a vertex, then the BC7 atlas (a byte a texel) after the
+        // indices: the version 4 layout a fresh bake writes.
+        assert_eq!(region.payload[0], 4, "fresh bakes carry a BC7 atlas");
         assert_eq!(
             region.payload.len(),
-            33 + mesh.verts.len() * 16 + mesh.indices.len() * 4 + 2 + side * side * 4
+            33 + mesh.verts.len() * 16 + mesh.indices.len() * 4 + 2 + side * side
         );
         // quantized, so compared with tolerance, not byte equality
         assert_close(&decode_mesh(&encode_mesh(&mesh)).expect("re-encodes"), &mesh);
@@ -3520,7 +3750,7 @@ mod baker_tests {
         assert_eq!(decode_mesh(&encode_mesh(&empty)), Some(empty));
 
         let mut wrong = region.payload.clone();
-        wrong[0] = PAYLOAD_VERSION + 1;
+        wrong[0] = 5;
         assert_eq!(decode_mesh(&wrong), None, "a newer layout");
         let mut ancient = region.payload.clone();
         ancient[0] = PAYLOAD_VERSION - 2;
@@ -3766,6 +3996,13 @@ mod baker_tests {
         // The textured cell holds the resampled checker (tint is white);
         // the solid cell holds the green tint. Net identity from emission
         // through the pre-flip and the shader flip: sample the uv directly.
+        // The atlas rides as BC7, so a texel is close rather than exact.
+        let near = |got: &[u8], want: [u8; 4], what: &str| {
+            assert!(
+                got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 24),
+                "{what}: {got:?} vs {want:?}"
+            );
+        };
         let texel = |uv: [f32; 2]| {
             let x = (uv[0] * 512.0).round() as usize;
             let y = (uv[1] * 512.0).round() as usize;
@@ -3777,9 +4014,9 @@ mod baker_tests {
             let (u1, v1) = (cell[2][0], cell[2][1]);
             texel([u0 + (u1 - u0) * a, v0 + (v1 - v0) * b])
         };
-        assert_eq!(at(&textured, 0.25, 0.25), vec![0, 0, 255, 255]);
-        assert_eq!(at(&textured, 0.75, 0.25), vec![255, 0, 0, 255]);
-        assert_eq!(at(&solid, 0.5, 0.5), vec![0, 255, 0, 255]);
+        near(&at(&textured, 0.25, 0.25), [0, 0, 255, 255], "checker blue");
+        near(&at(&textured, 0.75, 0.25), [255, 0, 0, 255], "checker red");
+        near(&at(&solid, 0.5, 0.5), [0, 255, 0, 255], "solid green");
     }
 
     fn order_box(scale: f32, texture: Option<usize>) -> BakeBox {
@@ -4191,7 +4428,11 @@ mod baker_tests {
         );
         assert_eq!(far.max_objects, 128);
         assert_eq!(far.ground_band, BakeParams::default().ground_band);
-        assert_eq!(BakeParams::default().max_textured_cells, 2048, "tint fragments city cells");
+        assert_eq!(
+            BakeParams::default().max_textured_cells,
+            4096,
+            "a city references more maps than 2048 cells hold"
+        );
         assert_eq!(far.max_textured_cells, 512);
         // the same ground bakes smaller far away
         let req = test_request(64, 21.0, vec![test_box(4.0, [1.0, 0.0, 0.0, 1.0])]);

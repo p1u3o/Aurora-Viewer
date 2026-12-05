@@ -2194,6 +2194,68 @@ impl World {
             }
         }
         let ground = ground.map(final_index);
+        // AURORA_IMPOSTOR_DEBUG: dump the biggest objects and what each of
+        // their faces carries, to tell a blank-texture prim (honest white
+        // paint) from a PBR face whose material never reached the cache.
+        if std::env::var_os("AURORA_IMPOSTOR_DEBUG").is_some() {
+            log::info!("impostor debug: terrain detail {:?} resolved to {:?}", info.terrain_detail, ground);
+            // The flattest objects are the roads and paths: the ones the
+            // impostor still shows white.
+            let mut flat: Vec<(f32, f32, usize)> = self
+                .objects
+                .iter()
+                .filter(|(_, o)| o.key.region == handle)
+                .filter(|(_, o)| o.scale.z <= 1.5 && o.scale.x * o.scale.y >= 9.0)
+                .map(|(idx, o)| ((o.scale.x * o.scale.y).abs(), o.scale.z, idx))
+                .collect();
+            flat.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            for (idx, area) in flat.iter().take(20).map(|(a, _, i)| (i, a)) {
+                let Some(o) = self.objects.get(*idx) else { continue };
+                let mat = (0..6).find_map(|f| o.visual_material(f));
+                let cached = mat.is_some_and(|id| {
+                    mesh_dir
+                        .as_deref()
+                        .is_some_and(|d| std::fs::metadata(crate::cache::path(d, "mat", &id, "mat")).is_ok())
+                });
+                let sculpt = o.visual_volume().sculpt.filter(|s| s.is_mesh());
+                // What the material actually offers: a base colour map, or
+                // only a factor (which bakes its flat colour).
+                let base = mat
+                    .filter(|_| cached)
+                    .and_then(|id| {
+                        let dir = mesh_dir.as_deref()?;
+                        let bytes = crate::cache::read(crate::cache::path(dir, "mat", &id, "mat")).ok()?;
+                        aurora_assets::parse_material_asset(&bytes).ok()
+                    })
+                    .map(|m| match m.base_color_texture {
+                        Some(t) if t == aurora_assets::OVERRIDE_NULL_UUID => "cleared".to_owned(),
+                        Some(t) => t.to_string()[..8].to_owned(),
+                        None => "none".to_owned(),
+                    })
+                    .unwrap_or_else(|| "-".into());
+                let mut te = String::new();
+                for face in 0..6 {
+                    let f = o.visual_texture_face(face);
+                    let blank = f.texture == aurora_prim::te::BLANK_TEXTURE;
+                    te.push_str(&format!(
+                        " [{}:{}{}]",
+                        face,
+                        &f.texture.to_string()[..8],
+                        if blank { "=blank" } else { "" },
+                    ));
+                }
+                log::info!(
+                    "impostor debug: flat {idx} area {area:.1} scale {:?} pcode {} mesh {} mat {} cached {} base {}{}",
+                    o.scale,
+                    o.pcode,
+                    sculpt.is_some(),
+                    mat.map(|id| id.to_string()[..8].to_owned()).unwrap_or_else(|| "-".into()),
+                    cached,
+                    base,
+                    te,
+                );
+            }
+        }
         // PBR faces whose material file has not arrived bake from their
         // (usually blank) legacy map: white, yet counted as textured. Scan
         // the region's referenced materials so the report tells
