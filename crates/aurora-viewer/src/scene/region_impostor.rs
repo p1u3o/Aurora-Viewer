@@ -46,6 +46,11 @@ fn in_range(center: Vec3, eye: Vec3, radius: f32, range: f32) -> bool {
 /// again: the sweep of the next task writes it while the region is down.
 const RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
+/// How long a due bake waits for its region's textures, in syncs: at 60 fps
+/// this holds a region back for about 30 seconds, after which it bakes with
+/// whatever arrived (a map that 403s must not block it for ever).
+const TEXTURE_WAIT_LIMIT: u32 = 1800;
+
 /// Whether a baked impostor leaves the GPU: its region streams again (live
 /// replaces baked, so a reconnected region would otherwise draw its old bake
 /// over itself) or it went away for good (in neither map). A region that is
@@ -102,6 +107,9 @@ pub struct RegionImpostors {
     gpu: HashMap<RegionHandle, ImpostorGpu>,
     last_bake: HashMap<RegionHandle, Instant>,
     skipped: HashMap<RegionHandle, Instant>,
+    /// How many syncs a due region has been held back waiting for its
+    /// textures: a map that never arrives must not stop the bake for ever.
+    texture_waits: HashMap<RegionHandle, u32>,
     preview: Option<ImpostorGpu>,
     range: f32,
     mesh_lod: u32,
@@ -114,6 +122,7 @@ impl Default for RegionImpostors {
             gpu: HashMap::new(),
             last_bake: HashMap::new(),
             skipped: HashMap::new(),
+            texture_waits: HashMap::new(),
             preview: None,
             range: DEFAULT_RANGE_M,
             mesh_lod: crate::world::region_impostors::MESH_LOD_DEFAULT,
@@ -357,6 +366,7 @@ impl RegionImpostors {
         renderer: &mut Renderer,
         world: &mut World,
         textures: &dyn Fn(Uuid) -> Option<crate::world::region_impostors::BakeImage>,
+        textures_ready: &dyn Fn(Uuid) -> bool,
         textures_idle: bool,
     ) {
         // Live regions evict too, not just forgotten ones: the handshake
@@ -397,12 +407,32 @@ impl RegionImpostors {
             .filter(|h| world.impostor_bake_ready(**h))
             .copied()
             .next();
-        // The first bake of a region waits for its textures: a cold cache
-        // bakes faces solid white, and the white file then counts as fresh.
-        // Later refreshes heal anyway, so they never wait. Skipping leaves
-        // the region due, and the dropped-region load below still runs.
+        // The first bake of a region waits for its textures, and every bake
+        // waits until the region's own maps are decoded: a face whose map is
+        // not decoded yet bakes solid, and busy regions are exactly the ones
+        // whose maps are still streaming. Waiting stops eventually so a map
+        // that never arrives (a 403, a lost asset) cannot hold the region
+        // back for ever. Skipping leaves the region due, and the
+        // dropped-region load below still runs.
+        let mut skip = due.is_some_and(|handle| {
+            wait_for_textures(!self.last_bake.contains_key(&handle), textures_idle)
+        });
+        if !skip
+            && let Some(handle) = due
+        {
+            let (ready, total) = world.impostor_textures_ready(handle, textures_ready);
+            if total > 0 && ready * 10 < total * 9 {
+                let waits = self.texture_waits.entry(handle).or_insert(0);
+                if *waits < TEXTURE_WAIT_LIMIT {
+                    *waits += 1;
+                    skip = true;
+                }
+            } else {
+                self.texture_waits.remove(&handle);
+            }
+        }
         if let Some(handle) = due
-            && !wait_for_textures(!self.last_bake.contains_key(&handle), textures_idle)
+            && !skip
         {
             // Detail follows distance: the sweep reaches regions the agent
             // may never walk to, and they bake coarse.
@@ -422,6 +452,7 @@ impl RegionImpostors {
                 self.mesh_lod as usize,
                 params.max_mesh_snapshots,
                 self.cull_interiors,
+                false,
             ) {
                 // Detached: the worker seals the file on its own; the next
                 // sync draws it once the region drops.

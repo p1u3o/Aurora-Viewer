@@ -1000,6 +1000,26 @@ fn placement(store: &ObjectStore, idx: usize, hm: &Heightmap, band: f32) -> Opti
     Some((pos, rot))
 }
 
+/// The PBR material a face wears. `Object::visual_material` answers only for
+/// the faces the object lists, and a prim whose material covers the whole
+/// object usually lists it once (face 0): the other faces then found no
+/// material, fell back to a blank legacy map, and baked white while the live
+/// viewer painted the material on all of them. A single listed material is
+/// therefore taken as the object's.
+fn object_material(o: &Object, face_no: usize) -> Option<Uuid> {
+    if let Some(id) = o.visual_material(face_no) {
+        return Some(id);
+    }
+    let mut listed = o
+        .extra
+        .render_materials
+        .iter()
+        .map(|(_, id)| *id)
+        .filter(|id| !id.is_nil());
+    let first = listed.next()?;
+    listed.next().is_none().then_some(first)
+}
+
 /// The diffuse pixels and tint one face bakes with: the PBR base colour
 /// when the face wears a cached material, else the legacy texture entry.
 /// Faces default to the legacy map, but a PBR home wears a blank legacy
@@ -1021,7 +1041,7 @@ fn face_diffuse(
         scale: [legacy.scale_s, legacy.scale_t],
         offset: [legacy.offset_s, legacy.offset_t],
     };
-    let Some(mat_id) = o.visual_material(face_no) else {
+    let Some(mat_id) = object_material(o, face_no) else {
         return (legacy.color, textures(legacy.texture), uv);
     };
     if mat_id.is_nil() {
@@ -3404,8 +3424,12 @@ mod baker_tests {
         })
         .expect("the prim bakes");
         let base_at = seen.iter().position(|id| *id == base).expect("the base colour resolves");
-        // The material is on TE face 0, which is the prim's top: our +Z side.
-        assert_eq!(shot.textures[4], Some(base_at), "the top wears the base colour, not a side's map");
+        // A prim's single material covers the whole object, its top included
+        // (TE face 0 is the top: our +Z side), so no face bakes blank.
+        let top = shot.textures[4].expect("the top wears a map");
+        assert_eq!(seen[top], base, "the top samples the base colour, not a side's map");
+        assert!(shot.textures.iter().all(|t| t.is_some()), "one material covers every side");
+        assert!(shot.textures.contains(&Some(base_at)), "the base colour map is used");
         assert_eq!(shot.colors[4], [0.5, 1.0, 1.0, 1.0], "the factor folds into the tint");
         // Without the material file the legacy map serves.
         let legacy = store.upsert(7, test_update(402));
@@ -4584,19 +4608,19 @@ mod flow_tests {
         let lod = MESH_LOD_DEFAULT as usize;
         assert!(
             world
-                .impostor_bake_request(handle, 100.0, &|_| None, lod, BakeParams::default().max_mesh_snapshots, true)
+                .impostor_bake_request(handle, 100.0, &|_| None, lod, BakeParams::default().max_mesh_snapshots, true, false)
                 .is_some(),
             "demo ground bakes"
         );
         world.grid_name.clear();
         assert_eq!(
-            world.impostor_bake_request(handle, 100.0, &|_| None, lod, BakeParams::default().max_mesh_snapshots, true),
+            world.impostor_bake_request(handle, 100.0, &|_| None, lod, BakeParams::default().max_mesh_snapshots, true, false),
             None,
             "no cache identity"
         );
         let fresh = super::super::World::new(Arc::new(AvatarLibrary::load()));
         assert_eq!(
-            fresh.impostor_bake_request(handle, 100.0, &|_| None, lod, BakeParams::default().max_mesh_snapshots, true),
+            fresh.impostor_bake_request(handle, 100.0, &|_| None, lod, BakeParams::default().max_mesh_snapshots, true, false),
             None,
             "no region"
         );
@@ -4617,6 +4641,7 @@ mod flow_tests {
                 MESH_LOD_DEFAULT as usize,
                 BakeParams::default().max_mesh_snapshots,
                 true,
+                false,
             )
             .expect("demo ground bakes");
         let (region, _) = bake(&req, BakeParams::default()).expect("a bake");

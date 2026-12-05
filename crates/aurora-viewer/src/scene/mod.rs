@@ -3443,6 +3443,7 @@ impl Scene {
             renderer,
             world,
             &|id| region_impostor::bake_pixels(&self.textures, &id),
+            &|id| self.textures.is_loaded(&id),
             textures_idle,
         );
         self.water.sync(renderer, world, view.eye, self.planet_radius);

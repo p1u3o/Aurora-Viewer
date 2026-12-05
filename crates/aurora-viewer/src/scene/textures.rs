@@ -2425,6 +2425,27 @@ impl TextureStreamer {
         }
     }
 
+    /// Ask for a texture a bake needs although nothing draws it yet: a region
+    /// impostor bakes the faces of objects no camera has shown, whose maps
+    /// were therefore never fetched. Registers the id without a GPU slot (the
+    /// bake reads pixels, never the card's copy) and keeps its pixels, so the
+    /// download and decode run like any other. Returns whether it was met for
+    /// the first time, so the caller can say how many it had to wake.
+    pub fn want_for_bake(&mut self, id: &Uuid) -> bool {
+        if id.is_nil() {
+            return false;
+        }
+        let fresh = !self.entries.contains_key(id);
+        let e = self
+            .entries
+            .entry(*id)
+            .or_insert_with(|| Entry::new(NO_SLOT, TexSource::Asset, self.max_resolution));
+        e.keep_pixels = true;
+        e.need_px = e.need_px.max(4096.0);
+        Self::settle(&mut self.todo, &mut self.counts, *id, e);
+        fresh
+    }
+
     pub fn sculpt_map(&self, id: &Uuid) -> Option<Arc<SculptMap>> {
         self.entries.get(id).and_then(|e| e.sculpt.clone())
     }

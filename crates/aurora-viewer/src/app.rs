@@ -605,6 +605,11 @@ fn login_portrait_is_full(width: u32, height: u32, target_w: u32, target_h: u32)
     width >= target_w && height >= target_h
 }
 
+/// How long the Bake current region button waits for the region's textures
+/// to decode before baking with what arrived: a map that 403s must not block
+/// it for ever.
+const MANUAL_BAKE_WAIT: std::time::Duration = std::time::Duration::from_secs(6);
+
 pub struct App {
     settings: Settings,
     disk_cache: crate::cache::DiskCache,
@@ -1597,8 +1602,11 @@ pub struct App {
             )>,
         >,
     >,
-    /// The sweep's one bake at a time, with its region: its landing counts
-    /// the region baked, so its circuit drops right away.
+    /// A hand-started bake waiting for the region's textures to decode, with
+    /// the region and when the wait began: the button starts it once they are
+    /// in, or when the wait is up.
+    manual_bake_wait: Option<(aurora_net::RegionHandle, Instant)>,
+    /// The sweep's one bake at a time, with its region: its landing counts    /// the region baked, so its circuit drops right away.
     pending_sweep_bake: Option<(
         aurora_net::RegionHandle,
         std::thread::JoinHandle<
@@ -2916,6 +2924,7 @@ impl App {
             preview_bake_pending: None,
             sweep_ui: Default::default(),
             pending_region_bake: None,
+            manual_bake_wait: None,
             pending_sweep_bake: None,
             failed_sweep_bakes: HashSet::new(),
             last_sweep_check: None,
@@ -4069,6 +4078,7 @@ impl App {
                 mesh_lod as usize,
                 params.max_mesh_snapshots,
                 self.settings.debug.region_impostor_cull_interiors,
+                false,
             ) else {
                 continue;
             };
@@ -4105,9 +4115,10 @@ impl App {
 
     /// Bake the current region right now, for testing and after building:
     /// full detail, whatever the sweep would choose. The worker reports
-    /// back through the poll below.
+    /// back through the poll below. The bake itself waits for the region's
+    /// textures: a face whose map is not decoded yet bakes solid white, and
+    /// this region is usually the one still streaming.
     fn bake_current_region(&mut self) {
-        use crate::world::region_impostors::{BakeParams, lod_params, mesh_tris_for_lod, spawn_bake_and_save};
         let Some(main) = self.world.main_region else {
             self.world.system_notice(
                 aurora_i18n::tr!("region-sweep-nothing-to-bake"),
@@ -4115,6 +4126,44 @@ impl App {
             );
             return;
         };
+        self.manual_bake_wait = Some((main, Instant::now()));
+        // Wake the region's maps: most belong to objects nothing has drawn,
+        // so they were never fetched, and a face with no pixels can only
+        // bake solid white.
+        let ids = self.world.impostor_texture_ids(main);
+        let mut woken = 0;
+        for id in &ids {
+            if self.scene.textures.want_for_bake(id) {
+                woken += 1;
+            }
+        }
+        log::info!(
+            "region bake: {} textures for this region, {woken} never fetched before",
+            ids.len()
+        );
+        self.tick_manual_bake();
+    }
+
+    /// Starts a waiting hand-started bake once the region's maps are decoded
+    /// (or the wait is up): the button then bakes what the region really
+    /// looks like instead of a white sketch.
+    fn tick_manual_bake(&mut self) {
+        let Some((main, since)) = self.manual_bake_wait else { return };
+        let (ready, total) = self.world.impostor_textures_ready(main, &|id| self.scene.textures.is_loaded(&id));
+        let waited = since.elapsed();
+        if total > 0 && ready * 10 < total * 9 && waited < MANUAL_BAKE_WAIT {
+            return;
+        }
+        self.manual_bake_wait = None;
+        if total > 0 {
+            log::info!("region bake: textures {ready}/{total} decoded after {:.1} s", waited.as_secs_f32());
+        }
+        self.start_current_region_bake(main);
+    }
+
+    /// The bake itself, once its textures are in.
+    fn start_current_region_bake(&mut self, main: aurora_net::RegionHandle) {
+        use crate::world::region_impostors::{BakeParams, lod_params, mesh_tris_for_lod, spawn_bake_and_save};
         let mut params: BakeParams = lod_params(0.0);
         let mesh_lod = self.settings.debug.region_impostor_mesh_lod;
         params.mesh_tris_per_object = mesh_tris_for_lod(params.mesh_tris_per_object, mesh_lod);
@@ -4125,6 +4174,7 @@ impl App {
             mesh_lod as usize,
             params.max_mesh_snapshots,
             self.settings.debug.region_impostor_cull_interiors,
+            true,
         ) else {
             self.world.system_notice(
                 aurora_i18n::tr!("region-sweep-nothing-to-bake"),
@@ -4191,6 +4241,7 @@ impl App {
     fn tick_region_sweep(&mut self) {
         use crate::world::region_sweep::SweepStatus;
         self.poll_region_bake();
+        self.tick_manual_bake();
         self.poll_sweep_bake();
         if !self.region_sweep.is_active() {
             return;

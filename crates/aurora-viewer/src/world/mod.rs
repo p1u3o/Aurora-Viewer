@@ -2043,6 +2043,7 @@ impl World {
         mesh_lod: usize,
         max_mesh_snapshots: usize,
         cull_interiors: bool,
+        diagnose: bool,
     ) -> Option<region_impostors::BakeRequest> {
         use std::collections::HashMap;
         let region = self.regions.get(&handle)?;
@@ -2197,8 +2198,29 @@ impl World {
         // AURORA_IMPOSTOR_DEBUG: dump the biggest objects and what each of
         // their faces carries, to tell a blank-texture prim (honest white
         // paint) from a PBR face whose material never reached the cache.
-        if std::env::var_os("AURORA_IMPOSTOR_DEBUG").is_some() {
+        if diagnose || std::env::var_os("AURORA_IMPOSTOR_DEBUG").is_some() {
             log::info!("impostor debug: terrain detail {:?} resolved to {:?}", info.terrain_detail, ground);
+            // Trees: their one face is the species map, and a tree bakes the
+            // species colour only in that map, so a miss here is a white tree.
+            let mut shown = 0;
+            for (idx, o) in self.objects.iter().filter(|(_, o)| o.key.region == handle) {
+                if shown >= 8 {
+                    break;
+                }
+                if o.pcode != aurora_prim::params::LL_PCODE_LEGACY_TREE {
+                    continue;
+                }
+                let species = aurora_prim::tree::tree_species(o.tree_species);
+                let pixels = textures(species.texture).is_some();
+                log::info!(
+                    "impostor debug: tree {idx} species {}{} pixels {} scale {:?}",
+                    &species.texture.to_string()[..8],
+                    if species.texture == aurora_prim::te::BLANK_TEXTURE { "=blank" } else { "" },
+                    pixels,
+                    o.scale
+                );
+                shown += 1;
+            }
             // The flattest objects are the roads and paths: the ones the
             // impostor still shows white.
             let mut flat: Vec<(f32, f32, usize)> = self
@@ -2237,11 +2259,15 @@ impl World {
                 for face in 0..6 {
                     let f = o.visual_texture_face(face);
                     let blank = f.texture == aurora_prim::te::BLANK_TEXTURE;
+                    // Whether the pixels are here now: the difference between
+                    // "no texture on the prim" and "texture not cached yet".
+                    let pixels = textures(f.texture).is_some();
                     te.push_str(&format!(
-                        " [{}:{}{}]",
+                        " [{}:{}{}{}]",
                         face,
                         &f.texture.to_string()[..8],
                         if blank { "=blank" } else { "" },
+                        if pixels { "" } else { "=nopixels" },
                     ));
                 }
                 log::info!(
@@ -2307,6 +2333,45 @@ impl World {
             materials_missed,
             blank_skipped,
         })
+    }
+
+    /// Every distinct texture a region's faces wear (terrain detail and tree
+    /// species included): what a bake needs decoded, and what it wakes up
+    /// when nothing has drawn those objects yet.
+    pub fn impostor_texture_ids(&self, handle: RegionHandle) -> Vec<Uuid> {
+        let mut seen = std::collections::HashSet::new();
+        for (_, o) in self.objects.iter().filter(|(_, o)| o.key.region == handle) {
+            for face in 0..6 {
+                let texture = o.visual_texture_face(face).texture;
+                if !texture.is_nil() && texture != aurora_prim::te::BLANK_TEXTURE {
+                    seen.insert(texture);
+                }
+            }
+            if o.pcode == aurora_prim::params::LL_PCODE_LEGACY_TREE {
+                let species = aurora_prim::tree::tree_species(o.tree_species);
+                if !species.texture.is_nil() {
+                    seen.insert(species.texture);
+                }
+            }
+        }
+        if let Some(info) = self.regions.get(&handle).and_then(|r| r.info.as_ref()) {
+            for detail in info.terrain_detail {
+                if !detail.is_nil() {
+                    seen.insert(detail);
+                }
+            }
+        }
+        seen.into_iter().collect()
+    }
+
+    /// How many of a region's textures are decoded and how many it
+    /// references (distinct ids, terrain detail included). A bake waits for
+    /// these: a face whose map is not decoded yet bakes solid white.
+    pub fn impostor_textures_ready(&self, handle: RegionHandle, ready: &dyn Fn(Uuid) -> bool) -> (usize, usize) {
+        let ids = self.impostor_texture_ids(handle);
+        let total = ids.len();
+        let ready = ids.iter().filter(|id| ready(**id)).count();
+        (ready, total)
     }
 
     /// Offset of a region's origin relative to the render origin (main region).
