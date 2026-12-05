@@ -2124,10 +2124,8 @@ impl World {
             // box never contains: the mesh it stands in for may be smaller
             // or pierced, so its box shell would swallow neighbours the
             // real shape shows.
-            let capped_mesh = !attempted.contains(&idx)
-                && self.objects.get(idx).is_some_and(|o| o.visual_volume().is_mesh());
-            if let Some(mut one) =
-                region_impostors::snapshot_object(&self.objects, idx, heightmap, band, mesh_dir.as_deref(), &mut resolve)
+            let capped_mesh = !attempted.contains(&idx) && self.objects.get(idx).is_some_and(|o| o.visual_volume().is_mesh());
+            if let Some(mut one) = region_impostors::snapshot_object(&self.objects, idx, heightmap, band, mesh_dir.as_deref(), &mut resolve)
             {
                 if capped_mesh {
                     one.container = false;
@@ -2143,14 +2141,9 @@ impl World {
             match mesh {
                 Some(mesh) => meshes.push(mesh),
                 None => {
-                    if let Some(mut one) = region_impostors::snapshot_object(
-                        &self.objects,
-                        idx,
-                        heightmap,
-                        band,
-                        mesh_dir.as_deref(),
-                        &mut resolve,
-                    ) {
+                    if let Some(mut one) =
+                        region_impostors::snapshot_object(&self.objects, idx, heightmap, band, mesh_dir.as_deref(), &mut resolve)
+                    {
                         // A failed mesh snapshot falls back to a flat box
                         // that never contains, for the same reason as above.
                         one.container = false;
@@ -2187,12 +2180,8 @@ impl World {
                 order.push(temp);
             }
         }
-        let (images, remap, missed, capped) = region_impostors::resolve_images(
-            &order_ids,
-            &order,
-            region_impostors::MAX_IMAGES_PER_BAKE,
-            textures,
-        );
+        let (images, remap, missed, capped) =
+            region_impostors::resolve_images(&order_ids, &order, region_impostors::MAX_IMAGES_PER_BAKE, textures);
         let final_index = |temp: Option<usize>| temp.and_then(|temp| remap[temp]);
         for one in &mut boxes {
             for tex in one.textures.iter_mut() {

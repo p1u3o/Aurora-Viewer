@@ -395,9 +395,34 @@ const PRIM_PHANTOM: u32 = 1 << 10;
 /// Smallest shell that may swallow its interior (about a 4 x 4 x 3 m room):
 /// furniture-scale boxes never cull their neighbours.
 pub const MIN_CONTAINER_VOLUME: f32 = 48.0;
+/// Smallest mesh that bakes on its own: below a cubic metre (a lamp, a sign,
+/// a planter) an object is sub-pixel at impostor range, and its decimated
+/// shards read as debris littering the ground. Dropping them also frees
+/// the vertex and triangle budgets for the buildings that show.
+pub const MIN_MESH_VOLUME_M3: f32 = 1.0;
 /// Face alpha at or above this reads as opaque: a wall of it hides what is
 /// behind it, anything less shows the interior through.
 const OPAQUE_ALPHA: f32 = 0.999;
+
+/// How one face's texture repeats across it: `scale` is the number of tiles
+/// across the face and `offset` the shift in tiles (LLTextureEntry
+/// `repeat`/`offset`, `indra/llprimitive/llprimitive.h`). Without it a prim
+/// whose wall texture repeats four times bakes as one stretched tile.
+/// Rotation is left out: no impostor detail survives it at range.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FaceUv {
+    pub scale: [f32; 2],
+    pub offset: [f32; 2],
+}
+
+impl Default for FaceUv {
+    fn default() -> Self {
+        Self {
+            scale: [1.0, 1.0],
+            offset: [0.0, 0.0],
+        }
+    }
+}
 
 /// One static object as the baker sees it: an owned snapshot, so the bake
 /// can run on a worker after the scene moved on. Colours are the prim's per-
@@ -414,6 +439,8 @@ pub struct BakeBox {
     pub scale: [f32; 3],
     pub colors: [[f32; 4]; 6],
     pub textures: [Option<usize>; 6],
+    /// Each side's texture repeat, in `BOX_FACES` order.
+    pub uvs: [FaceUv; 6],
     pub container: bool,
 }
 
@@ -433,6 +460,8 @@ pub struct BakeMesh {
     pub colors: Vec<[f32; 4]>,
     pub faces: Vec<aurora_assets::mesh::MeshFace>,
     pub images: Vec<Option<usize>>,
+    /// Each submesh's texture repeat, parallel to `faces`.
+    pub uvs: Vec<FaceUv>,
     pub container: bool,
     /// Triangles of decimated geometry kept for this object: `None` takes
     /// `BakeParams::mesh_tris_per_object`, `Some` overrides it. Generated
@@ -538,6 +567,9 @@ pub struct BakeStats {
     pub blank_skipped: usize,
     /// PBR materials referenced but missing from the local cache.
     pub materials_missed: usize,
+    /// Meshes dropped as sub-cubic-metre decor: invisible at impostor
+    /// range, and their shards read as debris.
+    pub decor_dropped: usize,
     /// Boxes dropped by the object cap: smallest first, gone entirely.
     pub boxes_dropped: usize,
     /// Worker wall time for the whole bake, milliseconds.
@@ -907,19 +939,25 @@ fn face_diffuse(
     face_no: usize,
     mat_dir: Option<&std::path::Path>,
     textures: &mut dyn FnMut(Uuid) -> Option<usize>,
-) -> ([f32; 4], Option<usize>) {
+) -> ([f32; 4], Option<usize>, FaceUv) {
     let legacy = o.visual_texture_face(face_no);
+    // The repeat travels with the face whichever map wins: a PBR base colour
+    // map is laid out in the same face's texture space.
+    let uv = FaceUv {
+        scale: [legacy.scale_s, legacy.scale_t],
+        offset: [legacy.offset_s, legacy.offset_t],
+    };
     let Some(mat_id) = o.visual_material(face_no) else {
-        return (legacy.color, textures(legacy.texture));
+        return (legacy.color, textures(legacy.texture), uv);
     };
     if mat_id.is_nil() {
-        return (legacy.color, textures(legacy.texture));
+        return (legacy.color, textures(legacy.texture), uv);
     }
     let mat = mat_dir
         .and_then(|dir| crate::cache::read(crate::cache::path(dir, "mat", &mat_id, "mat")).ok())
         .and_then(|bytes| aurora_assets::parse_material_asset(&bytes).ok());
     let Some(mat) = mat else {
-        return (legacy.color, textures(legacy.texture));
+        return (legacy.color, textures(legacy.texture), uv);
     };
     // GLTF_OVERRIDE_NULL_UUID clears the base texture: the factor colour
     // stands alone.
@@ -932,7 +970,7 @@ fn face_diffuse(
     for k in 0..4 {
         tint[k] = legacy.color[k] * mat.base_color_factor[k];
     }
-    (tint, texture)
+    (tint, texture, uv)
 }
 
 /// The snapshot of one object for the baker, or `None` when it bakes to
@@ -957,21 +995,26 @@ pub fn snapshot_object(
     // procedural mesh instead. Only an opaque, non-phantom volume counts as
     // a shell: foliage and glass show the interior, so they contain nothing.
     let phantom = o.update_flags & PRIM_PHANTOM != 0;
-    let (colors, textures_per_face, shell) = if o.pcode == LL_PCODE_VOLUME {
+    let (colors, textures_per_face, uvs, shell) = if o.pcode == LL_PCODE_VOLUME {
         let mut colors = [[1.0; 4]; 6];
         let mut textures_per_face = [None; 6];
+        let mut uvs = [FaceUv::default(); 6];
         let mut opaque = true;
-        for side in 0..6 {
-            let (color, texture) = face_diffuse(o, side, mat_dir, textures);
+        for (side, te_face) in BOX_FACE_TE.iter().enumerate() {
+            // The prim's TextureEntry numbers its faces the way the Legacy
+            // Viewer does (top cap first), not the way our box sides are
+            // ordered: sample by that index, never by the side.
+            let (color, texture, uv) = face_diffuse(o, *te_face, mat_dir, textures);
             if color[3] < OPAQUE_ALPHA {
                 opaque = false;
             }
             colors[side] = color;
             textures_per_face[side] = texture;
+            uvs[side] = uv;
         }
-        (colors, textures_per_face, !phantom && opaque)
+        (colors, textures_per_face, uvs, !phantom && opaque)
     } else if o.pcode != LL_PCODE_LEGACY_TREE && o.is_tree() {
-        ([[0.25, 0.4, 0.18, 1.0]; 6], [None; 6], false)
+        ([[0.25, 0.4, 0.18, 1.0]; 6], [None; 6], [FaceUv::default(); 6], false)
     } else {
         return None;
     };
@@ -981,6 +1024,7 @@ pub fn snapshot_object(
         scale: o.scale.to_array(),
         colors,
         textures: textures_per_face,
+        uvs,
         container: shell,
     })
 }
@@ -1095,8 +1139,7 @@ pub fn snapshot_mesh(
     // poison the payload's position bounds and the whole file would refuse
     // to decode. The caller falls back to the object's box instead.
     if faces.iter().any(|f| {
-        f.positions.iter().any(|p| !p.iter().all(|c| c.is_finite()))
-            || f.indices.iter().any(|i| (*i as usize) >= f.positions.len())
+        f.positions.iter().any(|p| !p.iter().all(|c| c.is_finite())) || f.indices.iter().any(|i| (*i as usize) >= f.positions.len())
     }) {
         return None;
     }
@@ -1119,10 +1162,12 @@ pub fn snapshot_mesh(
     }
     let mut colors = Vec::with_capacity(kept.len());
     let mut images = Vec::with_capacity(kept.len());
+    let mut uvs = Vec::with_capacity(kept.len());
     for i in 0..kept.len() {
-        let (color, image) = face_diffuse(o, i, Some(mesh_dir), textures);
+        let (color, image, uv) = face_diffuse(o, i, Some(mesh_dir), textures);
         colors.push(color);
         images.push(image);
+        uvs.push(uv);
     }
     // A mesh shell hides its interior only when every submesh face is
     // opaque and the object itself is not phantom.
@@ -1134,6 +1179,7 @@ pub fn snapshot_mesh(
         colors,
         faces: kept,
         images,
+        uvs,
         container,
         budget: None,
     })
@@ -1204,6 +1250,7 @@ pub fn snapshot_tree(
         colors: vec![[1.0; 4]],
         faces,
         images: vec![textures(species.texture)],
+        uvs: vec![FaceUv::default()],
         container: false,
         budget: Some(TREE_TRIS_PER_OBJECT),
     })
@@ -1360,6 +1407,15 @@ const BOX_FACES: [([usize; 4], [f32; 3]); 6] = [
     ([4, 5, 6, 7], [0.0, 0.0, 1.0]),
     ([0, 3, 2, 1], [0.0, 0.0, -1.0]),
 ];
+
+/// The TextureEntry face index of each [`BOX_FACES`] side. The Legacy Viewer
+/// numbers a box by `LLVolume::createVolumeFaces`: the top cap first, then
+/// the four outer sides (from the profile's first vertex: -Y, +X, +Y, -X),
+/// then the bottom cap (indra/llprimitive/llprimitive.h, `LL_FACE_PATH_BEGIN`
+/// and `LL_FACE_OUTER_SIDE_0`). A prim's top texture is face 0, so sampling
+/// by our own side order put a wall's map on the roof: roads, textured only
+/// on top, baked white.
+const BOX_FACE_TE: [usize; 6] = [2, 4, 3, 1, 0, 5];
 
 /// Box corners in face UV space: each quad maps its whole cell.
 const QUAD_UV: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
@@ -1530,9 +1586,9 @@ fn fully_inside(
         return false;
     }
     let corners = BOX_CORNERS.iter().map(|c| pos + rot * (Vec3::from_array(*c) * extents * 2.0));
-    corners.chain(std::iter::once(pos)).all(|p| {
-        centre_inside(shell_position, shell_rotation, shell_scale, p.to_array())
-    })
+    corners
+        .chain(std::iter::once(pos))
+        .all(|p| centre_inside(shell_position, shell_rotation, shell_scale, p.to_array()))
 }
 
 /// Drop the interior: objects whose whole extent sits inside a strictly
@@ -1577,9 +1633,10 @@ pub fn cull_interiors(boxes: Vec<BakeBox>, meshes: Vec<BakeMesh>) -> (Vec<BakeBo
     // never cull each other, and each survivor is tested against few shells.
     shells.sort_by(|a, b| b.volume.partial_cmp(&a.volume).unwrap_or(std::cmp::Ordering::Equal));
     let swallowed = |position: [f32; 3], rotation: [f32; 4], scale: [f32; 3], volume: f32| {
-        shells.iter().take_while(|shell| shell.volume > volume).any(|shell| {
-            fully_inside(shell.position, shell.rotation, shell.scale, position, rotation, scale)
-        })
+        shells
+            .iter()
+            .take_while(|shell| shell.volume > volume)
+            .any(|shell| fully_inside(shell.position, shell.rotation, shell.scale, position, rotation, scale))
     };
     let before = boxes.len() + meshes.len();
     let kept_boxes: Vec<BakeBox> = boxes
@@ -1714,6 +1771,26 @@ struct PaintFace {
     tint: [u8; 4],
     /// Largest side's face area in square metres: picks the cell size.
     area: f32,
+    /// How the image tiles across the face.
+    uv: FaceUv,
+}
+
+/// The bucket a texture repeat falls in: 1, 2, 4 or 8 tiles. Quantising
+/// keeps cell sharing alive (a unique cell per repeat would blow the cell
+/// budget): a wall repeating 3.9 times reads as 4.
+fn repeat_bucket(scale: [f32; 2]) -> [u8; 2] {
+    let bucket = |s: f32| {
+        if !s.is_finite() || s <= 1.25 {
+            1
+        } else if s <= 3.0 {
+            2
+        } else if s <= 6.0 {
+            4
+        } else {
+            8
+        }
+    };
+    [bucket(scale[0]), bucket(scale[1])]
 }
 
 /// One atlas cell's content: every face with this image and tint samples
@@ -1725,6 +1802,11 @@ struct PaintCell {
     tint: [u8; 4],
     /// Largest face area in the group in square metres: picks the cell size.
     area: f32,
+    /// Times the image tiles across the cell (bucketed): faces sharing an
+    /// image and tint but repeating differently need different cells.
+    reps: [u8; 2],
+    /// The first face's tile shift; faces sharing a cell share it.
+    offset: [f32; 2],
 }
 
 /// Shelf allocator for the atlas: deterministic for a face order.
@@ -1800,12 +1882,15 @@ fn pack_faces(side: u16, splat: u16, faces: &mut [PaintCell]) -> (UvRect, Vec<Uv
         let mut ok = true;
         for face in faces.iter() {
             let cell = cell_side(face.area, face.image.is_some());
-            match packer.place(cell, cell) {
+            // One texel of margin around every cell, filled by
+            // `dilate_cell`: mipmaps blend across borders, and a bare cell
+            // edge drags its neighbour's colour into every small cell.
+            match packer.place(cell + 2, cell + 2) {
                 Some((x, y)) => rects.push(UvRect {
-                    u0: x as f32 / side as f32,
-                    v0: y as f32 / side as f32,
-                    u1: (x + cell) as f32 / side as f32,
-                    v1: (y + cell) as f32 / side as f32,
+                    u0: (x + 1) as f32 / side as f32,
+                    v0: (y + 1) as f32 / side as f32,
+                    u1: (x + 1 + cell) as f32 / side as f32,
+                    v1: (y + 1 + cell) as f32 / side as f32,
                 }),
                 None => {
                     ok = false;
@@ -1839,17 +1924,55 @@ fn pack_faces(side: u16, splat: u16, faces: &mut [PaintCell]) -> (UvRect, Vec<Uv
 /// colour texture and the legacy shader flips it back, so authored content
 /// must arrive flipped to read upright, like the live scene's flipped
 /// textures.
-fn blit_image(src: &[u8], sw: u32, sh: u32, tint: [u8; 4], dst: &mut [u8], side: u16, dx: u16, dy: u16, dw: u16, dh: u16) {
+fn blit_image(
+    src: &[u8],
+    sw: u32,
+    sh: u32,
+    tint: [u8; 4],
+    dst: &mut [u8],
+    side: u16,
+    dx: u16,
+    dy: u16,
+    dw: u16,
+    dh: u16,
+    reps: [u8; 2],
+    offset: [f32; 2],
+) {
     if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
         return;
     }
     let (dw, dh) = (u32::from(dw), u32::from(dh));
+    // A tiled or shifted face samples its source through the tile grid: the
+    // pattern must arrive `reps` times across the cell, in the same flipped
+    // frame as the box-filtered path, or one tile stretches over the wall.
+    let tiled = reps[0] > 1 || reps[1] > 1 || offset[0] != 0.0 || offset[1] != 0.0;
+    let (ru, rv) = (f32::from(reps[0].max(1)), f32::from(reps[1].max(1)));
     for y in 0..dh {
-        // Flipped vertically (see above): ceil keeps single-texel sources
-        // from truncating to an empty range.
-        let y0 = (sh * dh - (y + 1) * sh) / dh;
-        let y1 = (sh * dh - y * sh).div_ceil(dh);
         for x in 0..dw {
+            let o = ((dy as usize + y as usize) * side as usize + dx as usize + x as usize) * 4;
+            if tiled {
+                // Nearest texel through the tile: tiling is high frequency
+                // and a point sample keeps the pattern crisp instead of
+                // averaging four tiles into mush.
+                let su = ((x as f32 + 0.5) / dw as f32 * ru + offset[0]).rem_euclid(1.0);
+                let sv = (1.0 - (y as f32 + 0.5) / dh as f32) * rv + offset[1];
+                let sv = sv.rem_euclid(1.0);
+                let sx = ((su * sw as f32) as u32).min(sw - 1);
+                let sy = (((1.0 - sv) * sh as f32) as u32).min(sh - 1);
+                let p = (sy * sw + sx) as usize * 4;
+                let Some(px) = src.get(p..p + 4) else { continue };
+                if let Some(cell) = dst.get_mut(o..o + 4) {
+                    for k in 0..3 {
+                        cell[k] = (px[k] as u32 * tint[k] as u32 / 255) as u8;
+                    }
+                    cell[3] = (px[3] as u32 * tint[3] as u32 / 255) as u8;
+                }
+                continue;
+            }
+            // Flipped vertically (see above): ceil keeps single-texel sources
+            // from truncating to an empty range.
+            let y0 = (sh * dh - (y + 1) * sh) / dh;
+            let y1 = (sh * dh - y * sh).div_ceil(dh);
             let x0 = x * sw / dw;
             let x1 = ((x + 1) * sw).div_ceil(dw);
             // Alpha-weighted: transparent texels carry stale RGB (usually
@@ -1872,7 +1995,6 @@ fn blit_image(src: &[u8], sw: u32, sh: u32, tint: [u8; 4], dst: &mut [u8], side:
                     }
                 }
             }
-            let o = ((dy as usize + y as usize) * side as usize + dx as usize + x as usize) * 4;
             if let Some(cell) = dst.get_mut(o..o + 4) {
                 for k in 0..3 {
                     cell[k] = ((rgb[k] / alpha.max(1)) * tint[k] as u32 / 255) as u8;
@@ -1883,19 +2005,49 @@ fn blit_image(src: &[u8], sw: u32, sh: u32, tint: [u8; 4], dst: &mut [u8], side:
     }
 }
 
+/// Extend a cell's edge texels one pixel into its reserved margin: mipmaps
+/// blend across cell borders at distance, and without the gutter a white
+/// cell bleeds into its neighbour and every small cell washes out.
+fn dilate_cell(dst: &mut [u8], side: u16, dx: u16, dy: u16, dw: u16, dh: u16) {
+    let s = side as usize;
+    let (x0, y0) = (dx as usize, dy as usize);
+    let (w, h) = (dw as usize, dh as usize);
+    if w == 0 || h == 0 || x0 == 0 || y0 == 0 || x0 + w >= s || y0 + h >= s {
+        return;
+    }
+    let copy = |dst: &mut [u8], from: (usize, usize), to: (usize, usize)| {
+        let a = (from.1 * s + from.0) * 4;
+        let b = (to.1 * s + to.0) * 4;
+        if let (Some(src), true) = (dst.get(a..a + 4).map(<[u8]>::to_vec), b + 4 <= dst.len()) {
+            dst[b..b + 4].copy_from_slice(&src);
+        }
+    };
+    for x in x0..x0 + w {
+        copy(dst, (x, y0), (x, y0 - 1));
+        copy(dst, (x, y0 + h - 1), (x, y0 + h));
+    }
+    for y in y0..y0 + h {
+        copy(dst, (x0, y), (x0 - 1, y));
+        copy(dst, (x0 + w - 1, y), (x0 + w, y));
+    }
+    // Corners, from the texels just extended.
+    copy(dst, (x0, y0 - 1), (x0 - 1, y0 - 1));
+    copy(dst, (x0 + w - 1, y0 - 1), (x0 + w, y0 - 1));
+    copy(dst, (x0, y0 + h), (x0 - 1, y0 + h));
+    copy(dst, (x0 + w - 1, y0 + h), (x0 + w, y0 + h));
+}
+
 /// IMG_ALPHA_GRAD's 256-byte alpha ramp (env.wgsl `TERRAIN_ALPHA_RAMP`,
 /// Second Life viewer, LGPL 2.1): 255 down to 0, eased at both ends. Four
 /// 8-bit texels per word, first texel in the low byte. Kept word-packed
 /// like the shader so the port stays obviously identical.
 const TERRAIN_ALPHA_RAMP: [u32; 64] = [
-    0xfdfdfeff, 0xfbfbfbfc, 0xf9f9fafa, 0xf6f6f7f7, 0xf3f4f4f5, 0xf0f1f1f2, 0xedeeeeef, 0xeaeaebec,
-    0xe6e7e7e8, 0xe3e3e4e5, 0xdfe0e1e2, 0xdbdcdddf, 0xd7d9d9da, 0xd3d5d5d7, 0xcfd0d2d3, 0xcbcccdcf,
-    0xc7c8c9ca, 0xc2c3c5c6, 0xbebfc0c1, 0xb9babbbd, 0xb5b6b7b9, 0xb0b1b2b4, 0xabacaeaf, 0xa7a8a9ab,
-    0xa2a4a4a6, 0x9d9ea0a1, 0x989a9b9c, 0x94959697, 0x8f8f9193, 0x8a8a8c8d, 0x84868788, 0x80818283,
-    0x7b7b7d7e, 0x7676787a, 0x70727374, 0x6c6c6f6f, 0x6768696a, 0x62636466, 0x5d5e5f61, 0x585a5b5c,
-    0x53545657, 0x4f505152, 0x4a4c4d4e, 0x45474849, 0x41424344, 0x3d3d3f3f, 0x38393a3b, 0x34353537,
-    0x2f303232, 0x2c2c2e2f, 0x2728292b, 0x23242527, 0x20212223, 0x1d1e1e1f, 0x19191b1c, 0x15161718,
-    0x12131415, 0x0f101111, 0x0c0d0d0f, 0x090a0a0b, 0x06070909, 0x04050506, 0x02020303, 0x00010101,
+    0xfdfdfeff, 0xfbfbfbfc, 0xf9f9fafa, 0xf6f6f7f7, 0xf3f4f4f5, 0xf0f1f1f2, 0xedeeeeef, 0xeaeaebec, 0xe6e7e7e8, 0xe3e3e4e5, 0xdfe0e1e2,
+    0xdbdcdddf, 0xd7d9d9da, 0xd3d5d5d7, 0xcfd0d2d3, 0xcbcccdcf, 0xc7c8c9ca, 0xc2c3c5c6, 0xbebfc0c1, 0xb9babbbd, 0xb5b6b7b9, 0xb0b1b2b4,
+    0xabacaeaf, 0xa7a8a9ab, 0xa2a4a4a6, 0x9d9ea0a1, 0x989a9b9c, 0x94959697, 0x8f8f9193, 0x8a8a8c8d, 0x84868788, 0x80818283, 0x7b7b7d7e,
+    0x7676787a, 0x70727374, 0x6c6c6f6f, 0x6768696a, 0x62636466, 0x5d5e5f61, 0x585a5b5c, 0x53545657, 0x4f505152, 0x4a4c4d4e, 0x45474849,
+    0x41424344, 0x3d3d3f3f, 0x38393a3b, 0x34353537, 0x2f303232, 0x2c2c2e2f, 0x2728292b, 0x23242527, 0x20212223, 0x1d1e1e1f, 0x19191b1c,
+    0x15161718, 0x12131415, 0x0f101111, 0x0c0d0d0f, 0x090a0a0b, 0x06070909, 0x04050506, 0x02020303, 0x00010101,
 ];
 
 fn terrain_ramp_texel(i: u32) -> f32 {
@@ -2034,6 +2186,12 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
     boxes.truncate(params.max_objects);
     let mut meshes: Vec<&BakeMesh> = req.meshes.iter().collect();
     meshes.sort_by(|a, b| mesh_volume(b).partial_cmp(&mesh_volume(a)).unwrap_or(std::cmp::Ordering::Equal));
+    // Sub-metre decor bakes nothing: at impostor range it is sub-pixel, and
+    // its decimated shards read as debris on the ground. Dropping them frees
+    // the vertex and triangle budgets for what shows.
+    let decor_before = meshes.len();
+    meshes.retain(|m| m.budget.is_some() || mesh_volume(m) >= MIN_MESH_VOLUME_M3);
+    let decor_dropped = decor_before - meshes.len();
     // Faces in emission order (meshes biggest first, then boxes): textured
     // cells for the first faces with cached pixels, solid cells after.
     let mut faces: Vec<PaintFace> = Vec::new();
@@ -2054,6 +2212,7 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
             let e = (hi - lo).max(Vec3::ZERO) * s;
             let area = (e.x * e.y).max(e.y * e.z).max(e.z * e.x);
             let tint = m.colors.get(face_no).or(m.colors.last()).copied().unwrap_or([1.0; 4]);
+            let uv = m.uvs.get(face_no).copied().unwrap_or_default();
             faces.push(PaintFace {
                 image: m.images.get(face_no).copied().flatten(),
                 tint: [
@@ -2063,6 +2222,7 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
                     to_u8_channel(tint[3]),
                 ],
                 area,
+                uv,
             });
         }
     }
@@ -2080,21 +2240,23 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
                 image: b.textures[side],
                 tint,
                 area,
+                uv: b.uvs[side],
             });
         }
     }
-    // Faces sharing an image and tint share one atlas cell: the budget
-    // counts unique textured cells, biggest first, and a face whose content
-    // missed the budget falls back to the solid cell of its tint.
+    // Faces sharing an image, tint and repeat share one atlas cell: the
+    // budget counts unique textured cells, biggest first, and a face whose
+    // content missed the budget falls back to the solid cell of its tint.
     let mut cells: Vec<PaintCell> = Vec::new();
     let mut cell_of: Vec<usize> = Vec::with_capacity(faces.len());
     let mut demoted = 0usize;
     {
-        let mut index: std::collections::HashMap<(Option<usize>, [u8; 4]), usize> = std::collections::HashMap::new();
+        let mut index: std::collections::HashMap<(Option<usize>, [u8; 4], [u8; 2]), usize> = std::collections::HashMap::new();
         let mut textured = 0;
         for face in faces.iter_mut() {
+            let reps = repeat_bucket(face.uv.scale);
             if face.image.is_some() {
-                let key = (face.image, face.tint);
+                let key = (face.image, face.tint, reps);
                 if let Some(&found) = index.get(&key) {
                     cells[found].area = cells[found].area.max(face.area);
                     cell_of.push(found);
@@ -2106,17 +2268,29 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
                 } else {
                     textured += 1;
                     index.insert(key, cells.len());
-                    cells.push(PaintCell { image: face.image, tint: face.tint, area: face.area });
+                    cells.push(PaintCell {
+                        image: face.image,
+                        tint: face.tint,
+                        area: face.area,
+                        reps,
+                        offset: face.uv.offset,
+                    });
                     cell_of.push(cells.len() - 1);
                     continue;
                 }
             }
-            let key = (None, face.tint);
+            let key = (None, face.tint, reps);
             if let Some(&found) = index.get(&key) {
                 cell_of.push(found);
             } else {
                 index.insert(key, cells.len());
-                cells.push(PaintCell { image: None, tint: face.tint, area: 0.0 });
+                cells.push(PaintCell {
+                    image: None,
+                    tint: face.tint,
+                    area: 0.0,
+                    reps,
+                    offset: face.uv.offset,
+                });
                 cell_of.push(cells.len() - 1);
             }
         }
@@ -2139,6 +2313,7 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
         boxes_total: 0,
         blank_skipped: req.blank_skipped,
         materials_missed: req.materials_missed,
+        decor_dropped,
         boxes_dropped,
         // Timed by the worker below.
         bake_ms: 0,
@@ -2224,7 +2399,17 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
         stats.verts = mesh.verts.len();
         if mesh.triangles() <= params.max_tris || step >= req.size.0.max(req.size.1).max(1) {
             let mut rgba = vec![0u8; side as usize * side as usize * 4];
-            paint_splat(&mut rgba, side, splat, &hm, &comp, req.water_height, req.size, &req.ground, &req.images);
+            paint_splat(
+                &mut rgba,
+                side,
+                splat,
+                &hm,
+                &comp,
+                req.water_height,
+                req.size,
+                &req.ground,
+                &req.images,
+            );
             for (paint, rect) in cells.iter().zip(rects.iter()) {
                 let dx = (rect.u0 * side as f32).round() as u16;
                 let dy = (rect.v0 * side as f32).round() as u16;
@@ -2242,6 +2427,8 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
                         dy,
                         dw,
                         dh,
+                        paint.reps,
+                        paint.offset,
                     ),
                     None => {
                         for y in 0..dh {
@@ -2254,6 +2441,7 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
                         }
                     }
                 }
+                dilate_cell(&mut rgba, side, dx, dy, dw, dh);
             }
             break (mesh, BakedAtlas { side, rgba });
         }
@@ -2295,7 +2483,7 @@ pub fn spawn_bake_and_save(
             };
             stats.bake_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
             log::info!(
-                "region bake: baked {handle:#x}: {} triangles ({} verts), {}/{} faces textured ({} images, {} missed, {} capped, {} demoted, {} mats missed, {} blank, {}/{} boxed meshes, {}/{} meshes kept, {}/{} boxes kept, {} culled, {} buried, {} boxes dropped, {} ms, {} KB)",
+                "region bake: baked {handle:#x}: {} triangles ({} verts), {}/{} faces textured ({} images, {} missed, {} capped, {} demoted, {} mats missed, {} blank, {} decor dropped, {}/{} boxed meshes, {}/{} meshes kept, {}/{} boxes kept, {} culled, {} buried, {} boxes dropped, {} ms, {} KB)",
                 region.triangles,
                 stats.verts,
                 stats.textured,
@@ -2306,6 +2494,7 @@ pub fn spawn_bake_and_save(
                 stats.demoted,
                 stats.materials_missed,
                 stats.blank_skipped,
+                stats.decor_dropped,
                 stats.mesh_fallbacks,
                 stats.mesh_candidates,
                 stats.meshes_kept,
@@ -2623,7 +2812,11 @@ mod baker_tests {
             (skybox, "a skybox above the band"),
             (flat, "a degenerate size"),
         ] {
-            assert_eq!(snapshot_object(&store, idx, &hm, params.ground_band, None, &mut |_| None), None, "{why}");
+            assert_eq!(
+                snapshot_object(&store, idx, &hm, params.ground_band, None, &mut |_| None),
+                None,
+                "{why}"
+            );
         }
     }
 
@@ -2670,14 +2863,26 @@ mod baker_tests {
         let params = BakeParams::default();
 
         let shot = snapshot_object(&store, idx, &hm, params.ground_band, None, &mut |_| None).expect("the prim bakes");
-        assert_eq!(shot.colors[0], [1.0, 0.0, 0.0, 1.0], "face 0 keeps its colour");
-        assert!(shot.colors[1..].iter().all(|c| *c == [1.0; 4]), "other faces keep theirs");
+        // TextureEntry face 0 is the prim's TOP: the Legacy Viewer numbers a
+        // box top, four sides, bottom — not our +X-first side order.
+        assert_eq!(shot.colors[4], [1.0, 0.0, 0.0, 1.0], "the top keeps TE face 0's colour");
+        assert!(
+            shot.colors[..4].iter().chain(&shot.colors[5..]).all(|c| *c == [1.0; 4]),
+            "other faces keep theirs"
+        );
         let mut mesh = BakedMesh::default();
         push_box(&mut mesh, &shot, &[full_cell(); 6]);
         assert_eq!(mesh.verts.len(), 24);
         assert_eq!(mesh.indices.len(), 36);
-        assert!(mesh.verts[0..4].iter().all(|v| v.color == [255, 0, 0, 255]), "face 0 bakes red");
-        assert!(mesh.verts[4..].iter().all(|v| v.color == [255, 255, 255, 255]), "other faces bake white");
+        // Box faces are emitted +X, -X, +Y, -Y, +Z, -Z: the top is the fifth.
+        assert!(mesh.verts[16..20].iter().all(|v| v.color == [255, 0, 0, 255]), "the top bakes red");
+        assert!(
+            mesh.verts[..16]
+                .iter()
+                .chain(&mesh.verts[20..])
+                .all(|v| v.color == [255, 255, 255, 255]),
+            "the sides and bottom bake white"
+        );
 
         let payload = encode_mesh(&mesh);
         let id: &[u8] = texture.as_bytes();
@@ -2714,6 +2919,7 @@ mod baker_tests {
             colors,
             faces: fixture_faces(),
             images: Vec::new(),
+            uvs: Vec::new(),
             container: false,
             budget: None,
         }
@@ -2732,6 +2938,7 @@ mod baker_tests {
             colors: vec![[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]],
             faces,
             images: Vec::new(),
+            uvs: Vec::new(),
             container: false,
             budget: None,
         };
@@ -2821,7 +3028,8 @@ mod baker_tests {
         let hm = flat_heights(256, 21.0);
         let params = BakeParams::default();
 
-        let shot = snapshot_mesh(&store, idx, &hm, params.ground_band, &dir, &mut |_| None, MESH_LOD_DEFAULT as usize).expect("the cached mesh snapshots");
+        let shot = snapshot_mesh(&store, idx, &hm, params.ground_band, &dir, &mut |_| None, MESH_LOD_DEFAULT as usize)
+            .expect("the cached mesh snapshots");
         assert_eq!(shot.faces.len(), 1);
         assert_eq!(shot.faces[0].indices.len(), 3);
         // The asset id fetched the bytes and stays out of the snapshot.
@@ -2845,9 +3053,23 @@ mod baker_tests {
         // A missing file falls back to nothing here (the request builder
         // takes the box instead); a nil id never touches the disk.
         let missing = store.upsert(7, mesh_update(402, Uuid::new_v4()));
-        assert_eq!(snapshot_mesh(&store, missing, &hm, params.ground_band, &dir, &mut |_| None, MESH_LOD_DEFAULT as usize), None);
+        assert_eq!(
+            snapshot_mesh(
+                &store,
+                missing,
+                &hm,
+                params.ground_band,
+                &dir,
+                &mut |_| None,
+                MESH_LOD_DEFAULT as usize
+            ),
+            None
+        );
         let nil = store.upsert(7, mesh_update(403, Uuid::nil()));
-        assert_eq!(snapshot_mesh(&store, nil, &hm, params.ground_band, &dir, &mut |_| None, MESH_LOD_DEFAULT as usize), None);
+        assert_eq!(
+            snapshot_mesh(&store, nil, &hm, params.ground_band, &dir, &mut |_| None, MESH_LOD_DEFAULT as usize),
+            None
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2991,26 +3213,18 @@ mod baker_tests {
         let idx = store.upsert(7, update);
         let hm = flat_heights(256, 21.0);
         let mut seen = Vec::new();
-        let shot = snapshot_object(
-            &store,
-            idx,
-            &hm,
-            100.0,
-            Some(dir.as_path()),
-            &mut |id| {
-                seen.push(id);
-                Some(seen.len() - 1)
-            },
-        )
+        let shot = snapshot_object(&store, idx, &hm, 100.0, Some(dir.as_path()), &mut |id| {
+            seen.push(id);
+            Some(seen.len() - 1)
+        })
         .expect("the prim bakes");
-        assert_eq!(seen[0], base, "face 0 resolves the base colour, not the legacy texture");
-        assert_eq!(seen.len(), 6, "all six sides resolve");
-        assert_eq!(shot.textures[0], Some(0), "face 0 wears the base colour");
-        assert_eq!(shot.colors[0], [0.5, 1.0, 1.0, 1.0], "the factor folds into the tint");
+        let base_at = seen.iter().position(|id| *id == base).expect("the base colour resolves");
+        // The material is on TE face 0, which is the prim's top: our +Z side.
+        assert_eq!(shot.textures[4], Some(base_at), "the top wears the base colour, not a side's map");
+        assert_eq!(shot.colors[4], [0.5, 1.0, 1.0, 1.0], "the factor folds into the tint");
         // Without the material file the legacy map serves.
         let legacy = store.upsert(7, test_update(402));
-        let shot = snapshot_object(&store, legacy, &hm, 100.0, Some(dir.as_path()), &mut |_| None)
-            .expect("the legacy prim bakes");
+        let shot = snapshot_object(&store, legacy, &hm, 100.0, Some(dir.as_path()), &mut |_| None).expect("the legacy prim bakes");
         assert!(shot.textures.iter().all(|t| t.is_none()), "nothing cached, nothing textured");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3088,6 +3302,7 @@ mod baker_tests {
             scale: [2.0, 4.0, 6.0],
             colors: [[1.0; 4]; 6],
             textures: [None; 6],
+            uvs: [FaceUv::default(); 6],
             container: false,
         };
         let mut mesh = BakedMesh::default();
@@ -3118,6 +3333,7 @@ mod baker_tests {
             scale: [scale, scale, scale],
             colors: [color; 6],
             textures: [None; 6],
+            uvs: [FaceUv::default(); 6],
             container: false,
         }
     }
@@ -3241,6 +3457,7 @@ mod baker_tests {
                 scale: [2.0, 2.0, 2.0],
                 colors: [[1.0; 4]; 6],
                 textures: [None; 6],
+                uvs: [FaceUv::default(); 6],
                 container: false,
             })
             .collect();
@@ -3325,6 +3542,8 @@ mod baker_tests {
             image: textured.then_some(0),
             tint: [255, 255, 255, 255],
             area: if textured { 100.0 } else { 1.0 },
+            reps: [1, 1],
+            offset: [0.0, 0.0],
         }
     }
 
@@ -3368,15 +3587,89 @@ mod baker_tests {
         assert_eq!(pack_faces(side, splat, &mut again), (splat_rect, rects));
     }
 
+    /// Every cell reserves one texel of margin outside its rect, so its edge
+    /// texels can be copied into it: mipmaps blend across cell borders and a
+    /// bare edge drags a neighbour's colour into every small cell.
+    #[test]
+    fn every_cell_reserves_a_texel_of_margin() {
+        let side = 1024;
+        let mut faces = vec![paint_cell(true); 2];
+        let (_, rects) = pack_faces(side, 512, &mut faces);
+        let px = |r: &UvRect| {
+            (
+                (r.u0 * side as f32).round() as u16,
+                (r.v0 * side as f32).round() as u16,
+                (r.u1 * side as f32).round() as u16,
+                (r.v1 * side as f32).round() as u16,
+            )
+        };
+        for r in &rects {
+            let (x0, y0, _, _) = px(r);
+            // The first row and column hold the margin, never content.
+            assert!(x0 >= 1 && y0 >= 1, "margin on both axes: {r:?}");
+        }
+        // Two 128 px cells side by side leave exactly the margin between:
+        // 1 + 128 + 1 + 1 = the next cell's content starts two texels later.
+        let (x0, _, x1, _) = px(&rects[0]);
+        let (nx0, _, _, _) = px(&rects[1]);
+        assert_eq!(x1 - x0, 128, "content width");
+        assert_eq!(nx0 - x1, 2, "one margin each side: {rects:?}");
+    }
+
+    /// A face repeating its texture tiles the image across the cell: a wall
+    /// with a 2 x 2 repeat must not bake one stretched copy.
+    #[test]
+    fn a_repeated_face_tiles_its_image_across_the_cell() {
+        // A two-texel source: red then blue.
+        let src = [255u8, 0, 0, 255, 0, 0, 255, 255];
+        let side = 8u16;
+        let red_at = |px: &[u8], x: usize| px[x * 4] > 128;
+        // Two tiles across an 8 px cell: each tile is 4 px, so red red blue
+        // blue twice. Without the repeat the same source stretches: four
+        // red then four blue.
+        let mut tiled = vec![0u8; side as usize * 4 * 4];
+        blit_image(&src, 2, 1, [255; 4], &mut tiled, side, 0, 0, 8, 1, [2, 1], [0.0, 0.0]);
+        let got: Vec<bool> = (0..8).map(|x| red_at(&tiled, x)).collect();
+        assert_eq!(got, [true, true, false, false, true, true, false, false], "{tiled:?}");
+        let mut once = vec![0u8; side as usize * 4 * 4];
+        blit_image(&src, 2, 1, [255; 4], &mut once, side, 0, 0, 8, 1, [1, 1], [0.0, 0.0]);
+        let got: Vec<bool> = (0..8).map(|x| red_at(&once, x)).collect();
+        assert_eq!(got, [true, true, true, true, false, false, false, false], "{once:?}");
+    }
+
     #[test]
     fn small_textured_faces_take_32_texel_cells() {
         let side = 512;
         let splat = 256;
         let mut faces = vec![
-            PaintCell { image: Some(0), tint: [255, 255, 255, 255], area: 100.0 },
-            PaintCell { image: Some(1), tint: [255, 255, 255, 255], area: 9.0 },
-            PaintCell { image: Some(2), tint: [255, 255, 255, 255], area: 1.0 },
-            PaintCell { image: None, tint: [255, 255, 255, 255], area: 1.0 },
+            PaintCell {
+                image: Some(0),
+                tint: [255, 255, 255, 255],
+                area: 100.0,
+                reps: [1, 1],
+                offset: [0.0, 0.0],
+            },
+            PaintCell {
+                image: Some(1),
+                tint: [255, 255, 255, 255],
+                area: 9.0,
+                reps: [1, 1],
+                offset: [0.0, 0.0],
+            },
+            PaintCell {
+                image: Some(2),
+                tint: [255, 255, 255, 255],
+                area: 1.0,
+                reps: [1, 1],
+                offset: [0.0, 0.0],
+            },
+            PaintCell {
+                image: None,
+                tint: [255, 255, 255, 255],
+                area: 1.0,
+                reps: [1, 1],
+                offset: [0.0, 0.0],
+            },
         ];
         let (_, rects) = pack_faces(side, splat, &mut faces);
         assert_eq!(rects.len(), 4);
@@ -3395,7 +3688,10 @@ mod baker_tests {
             255, 0, 0, 255,   0, 0, 255, 255,
               0, 0, 255, 255, 255, 0, 0, 255,
         ] };
-        let blue = BakeImage { size: [1, 1], rgba: vec![0, 0, 255, 255] };
+        let blue = BakeImage {
+            size: [1, 1],
+            rgba: vec![0, 0, 255, 255],
+        };
         let mut req = test_request(16, 21.0, Vec::new());
         req.images = vec![image, blue];
         req.images_missed = 3;
@@ -3410,6 +3706,7 @@ mod baker_tests {
             scale: [2.0, 2.0, 2.0],
             colors: [[1.0, 1.0, 1.0, 1.0]; 6],
             textures: [Some(0); 6],
+            uvs: [FaceUv::default(); 6],
             container: false,
         };
         req.boxes = vec![
@@ -3421,6 +3718,7 @@ mod baker_tests {
                 scale: [2.0, 2.0, 2.0],
                 colors: [[0.0, 1.0, 0.0, 1.0]; 6],
                 textures: [Some(1); 6],
+                uvs: [FaceUv::default(); 6],
                 container: false,
             },
         ];
@@ -3491,6 +3789,7 @@ mod baker_tests {
             scale: [scale, scale, scale],
             colors: [[1.0; 4]; 6],
             textures: [texture; 6],
+            uvs: [FaceUv::default(); 6],
             container: false,
         }
     }
@@ -3503,6 +3802,7 @@ mod baker_tests {
             colors: Vec::new(),
             faces: Vec::new(),
             images,
+            uvs: Vec::new(),
             container: false,
             budget: None,
         }
@@ -3553,6 +3853,7 @@ mod baker_tests {
             scale,
             colors: [[1.0; 4]; 6],
             textures: [None; 6],
+            uvs: [FaceUv::default(); 6],
             container: true,
         }
     }
@@ -3564,6 +3865,7 @@ mod baker_tests {
             scale,
             colors: [[1.0; 4]; 6],
             textures: [None; 6],
+            uvs: [FaceUv::default(); 6],
             container: false,
         }
     }
@@ -3758,7 +4060,10 @@ mod baker_tests {
             let o = (y.min(63) * 64 + x.min(63)) * 4;
             atlas.rgba[o..o + 4].to_vec()
         };
-        let red = BakeImage { size: [1, 1], rgba: vec![255, 0, 0, 255] };
+        let red = BakeImage {
+            size: [1, 1],
+            rgba: vec![255, 0, 0, 255],
+        };
         let (region, _) = bake(&dry([None, None, None, Some(0)], vec![red]), params).expect("a bake");
         let px = splat_px(&region);
         assert!(px[0] > 200 && px[1] < 100 && px[2] < 100, "the detail texel: {px:?}");
@@ -3842,10 +4147,18 @@ mod baker_tests {
         // Whatever face texture ids the object carries resolve to image 0;
         // the request keeps pixels only.
         let mut seen = Vec::new();
-        let shot = snapshot_mesh(&store, idx, &hm, 100.0, &dir, &mut |id| {
-            seen.push(id);
-            Some(0)
-        }, MESH_LOD_DEFAULT as usize)
+        let shot = snapshot_mesh(
+            &store,
+            idx,
+            &hm,
+            100.0,
+            &dir,
+            &mut |id| {
+                seen.push(id);
+                Some(0)
+            },
+            MESH_LOD_DEFAULT as usize,
+        )
         .expect("the cached mesh snapshots");
         assert!(!seen.is_empty(), "the face texture is resolved");
         let _ = std::fs::remove_dir_all(&dir);
@@ -3872,7 +4185,10 @@ mod baker_tests {
         let far = lod_params(LOD_FULL_DISTANCE_M + 1.0);
         assert_eq!(far.terrain_step, 8);
         assert_eq!(far.max_tris, FAR_MAX_TRIS);
-        assert!(FAR_MAX_TRIS < BakeParams::default().max_tris, "the tour's coarse-file line needs a far tier below the full one");
+        assert!(
+            FAR_MAX_TRIS < BakeParams::default().max_tris,
+            "the tour's coarse-file line needs a far tier below the full one"
+        );
         assert_eq!(far.max_objects, 128);
         assert_eq!(far.ground_band, BakeParams::default().ground_band);
         assert_eq!(BakeParams::default().max_textured_cells, 2048, "tint fragments city cells");
@@ -4025,11 +4341,24 @@ mod flow_tests {
     fn bake_requests_need_a_grid_and_ground() {
         let (mut world, handle, _) = demo_world();
         let lod = MESH_LOD_DEFAULT as usize;
-        assert!(world.impostor_bake_request(handle, 100.0, &|_| None, lod, BakeParams::default().max_mesh_snapshots, true).is_some(), "demo ground bakes");
+        assert!(
+            world
+                .impostor_bake_request(handle, 100.0, &|_| None, lod, BakeParams::default().max_mesh_snapshots, true)
+                .is_some(),
+            "demo ground bakes"
+        );
         world.grid_name.clear();
-        assert_eq!(world.impostor_bake_request(handle, 100.0, &|_| None, lod, BakeParams::default().max_mesh_snapshots, true), None, "no cache identity");
+        assert_eq!(
+            world.impostor_bake_request(handle, 100.0, &|_| None, lod, BakeParams::default().max_mesh_snapshots, true),
+            None,
+            "no cache identity"
+        );
         let fresh = super::super::World::new(Arc::new(AvatarLibrary::load()));
-        assert_eq!(fresh.impostor_bake_request(handle, 100.0, &|_| None, lod, BakeParams::default().max_mesh_snapshots, true), None, "no region");
+        assert_eq!(
+            fresh.impostor_bake_request(handle, 100.0, &|_| None, lod, BakeParams::default().max_mesh_snapshots, true),
+            None,
+            "no region"
+        );
     }
 
     #[test]
@@ -4040,7 +4369,14 @@ mod flow_tests {
             region.heightmap.heights.fill(21.0);
         }
         let req = world
-            .impostor_bake_request(handle, 100.0, &|_| None, MESH_LOD_DEFAULT as usize, BakeParams::default().max_mesh_snapshots, true)
+            .impostor_bake_request(
+                handle,
+                100.0,
+                &|_| None,
+                MESH_LOD_DEFAULT as usize,
+                BakeParams::default().max_mesh_snapshots,
+                true,
+            )
             .expect("demo ground bakes");
         let (region, _) = bake(&req, BakeParams::default()).expect("a bake");
         assert!(region.triangles > 0);

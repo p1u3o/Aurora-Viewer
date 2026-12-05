@@ -5137,18 +5137,12 @@ mod tests {
     fn impostor_range_defaults_to_release_and_never_saves() {
         use super::Settings;
         let fresh = Settings::default();
-        assert_eq!(
-            fresh.debug.region_impostor_range,
-            crate::scene::region_impostor::DEFAULT_RANGE_M
-        );
+        assert_eq!(fresh.debug.region_impostor_range, crate::scene::region_impostor::DEFAULT_RANGE_M);
         // Debug-only: a save round trip drops it back to the default.
         let json = serde_json::to_string(&fresh).expect("synthetic settings JSON");
         assert!(!json.contains("region_impostor_range"), "never persisted");
         let loaded: Settings = serde_json::from_str(&json).expect("saved synthetic settings");
-        assert_eq!(
-            loaded.debug.region_impostor_range,
-            crate::scene::region_impostor::DEFAULT_RANGE_M
-        );
+        assert_eq!(loaded.debug.region_impostor_range, crate::scene::region_impostor::DEFAULT_RANGE_M);
     }
 
     #[test]

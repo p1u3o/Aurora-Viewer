@@ -13610,8 +13610,12 @@ impl App {
             self.scene.max_avatars = self.settings.max_avatars as usize;
             self.scene.hidden_types = self.settings.debug.hidden_types;
             self.scene.region_impostor.set_range(self.settings.debug.region_impostor_range);
-            self.scene.region_impostor.set_mesh_lod(self.settings.debug.region_impostor_mesh_lod);
-            self.scene.region_impostor.set_cull_interiors(self.settings.debug.region_impostor_cull_interiors);
+            self.scene
+                .region_impostor
+                .set_mesh_lod(self.settings.debug.region_impostor_mesh_lod);
+            self.scene
+                .region_impostor
+                .set_cull_interiors(self.settings.debug.region_impostor_cull_interiors);
             self.scene.planet_radius = self.settings.planet_radius();
             if self.demo {
                 self.scene.max_avatars = crate::demo::impostor_flip(self.scene.max_avatars);
@@ -14054,7 +14058,8 @@ impl App {
             // inspection (AURORA_DEMO_IMPOSTOR_PREVIEW): claimed once,
             // uploaded through the impostor draw path, without touching
             // the world.
-            if self.demo && !self.scene.region_impostor.previewing()
+            if self.demo
+                && !self.scene.region_impostor.previewing()
                 && let Some(path) = crate::demo::impostor_preview_claim()
             {
                 let offset = Vec3::from(crate::demo::IMPOSTOR_PREVIEW_OFFSET);
@@ -24136,8 +24141,7 @@ impl App {
                     ) {
                         Some(crate::ui::cached_regions::CachedRegionsAction::Delete(file)) => {
                             if self.previewed_region_file.as_deref() == Some(file.as_path()) {
-                                self.preview_bake_pending =
-                                    Some(crate::ui::cached_regions::CachedRegionsAction::ClosePreview);
+                                self.preview_bake_pending = Some(crate::ui::cached_regions::CachedRegionsAction::ClosePreview);
                             }
                             match crate::world::region_impostors::remove(&file) {
                                 Ok(()) => {

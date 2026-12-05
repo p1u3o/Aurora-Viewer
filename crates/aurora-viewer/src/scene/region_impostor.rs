@@ -415,7 +415,14 @@ impl RegionImpostors {
                     Some((center - world.agent.position).length())
                 })
                 .map_or(BakeParams::default(), crate::world::region_impostors::lod_params);
-            if let Some(req) = world.impostor_bake_request(handle, params.ground_band, textures, self.mesh_lod as usize, params.max_mesh_snapshots, self.cull_interiors) {
+            if let Some(req) = world.impostor_bake_request(
+                handle,
+                params.ground_band,
+                textures,
+                self.mesh_lod as usize,
+                params.max_mesh_snapshots,
+                self.cull_interiors,
+            ) {
                 // Detached: the worker seals the file on its own; the next
                 // sync draws it once the region drops.
                 let _bake = crate::world::region_impostors::spawn_bake_and_save(store.clone(), req, params);
@@ -679,6 +686,7 @@ mod tests {
                 scale: [2.0, 2.0, 2.0],
                 colors: [[1.0, 0.0, 0.0, 1.0]; 6],
                 textures: [None; 6],
+                uvs: [crate::world::region_impostors::FaceUv::default(); 6],
                 container: false,
             }],
             meshes: Vec::new(),
