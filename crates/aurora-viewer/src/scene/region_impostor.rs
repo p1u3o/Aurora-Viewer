@@ -67,10 +67,14 @@ fn wait_for_textures(first_bake: bool, textures_idle: bool) -> bool {
 }
 
 /// Owned pixels for one texture id, decoded on the calling thread: the bake
-/// request's resolver. `None` (uncached, undecodable) bakes the face solid.
-/// Only pixels cross into the request, never the id.
+/// request's resolver. First the resident pixels; failing that the disk
+/// store, which keeps every texture this viewer ever fetched as BC7 or
+/// JPEG 2000 — the bakes of a region no camera has shown need those, since
+/// nothing had them in memory. `None` (uncached, undecodable) bakes the face
+/// solid.
 pub fn bake_pixels(textures: &super::textures::TextureStreamer, id: &Uuid) -> Option<crate::world::region_impostors::BakeImage> {
-    let image = textures.preview_source(id).image(*id)?;
+    let source = textures.preview_source(id);
+    let image = source.clone().image(*id).or_else(|| source.whole_image(*id))?;
     Some(crate::world::region_impostors::BakeImage {
         size: image.size,
         rgba: image.rgba.to_vec(),

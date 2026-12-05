@@ -409,6 +409,20 @@ pub const MIN_MESH_KEEP_TRIS: usize = 64;
 /// behind it, anything less shows the interior through.
 const OPAQUE_ALPHA: f32 = 0.999;
 
+/// AURORA_IMPOSTOR_BLANK_MAGENTA: paint solid (untextured) faces magenta.
+/// A debug switch only: an impostor that looks white is then visibly split
+/// between faces with no texture at all (magenta) and faces that have one.
+const BLANK_MAGENTA: [u8; 4] = [255, 0, 255, 255];
+fn blank_magenta() -> bool {
+    std::env::var_os("AURORA_IMPOSTOR_BLANK_MAGENTA").is_some()
+}
+
+/// AURORA_IMPOSTOR_BOXES_YELLOW: paint prim boxes yellow. Debug only: a
+/// region full of slab-like shapes can then be read as boxes standing in for
+/// objects whose mesh was not snapshotted, or as boxes that belong.
+fn boxes_yellow() -> bool {
+    std::env::var_os("AURORA_IMPOSTOR_BOXES_YELLOW").is_some()
+}
 /// How one face's texture repeats across it: `scale` is the number of tiles
 /// across the face and `offset` the shift in tiles (LLTextureEntry
 /// `repeat`/`offset`, `indra/llprimitive/llprimitive.h`). Without it a prim
@@ -1106,6 +1120,12 @@ pub fn snapshot_object(
             textures_per_face[side] = texture;
             uvs[side] = uv;
         }
+        // A prim whose every face is fully transparent draws nothing: it is a
+        // marker, a collision proxy or an alpha-0 shell. Baking it as a box
+        // puts an opaque slab where the live view shows nothing.
+        if colors.iter().all(|c| c[3] < 1.0 / 255.0) {
+            return None;
+        }
         (colors, textures_per_face, uvs, !phantom && opaque)
     } else if o.pcode != LL_PCODE_LEGACY_TREE && o.is_tree() {
         ([[0.25, 0.4, 0.18, 1.0]; 6], [None; 6], [FaceUv::default(); 6], false)
@@ -1269,6 +1289,11 @@ pub fn snapshot_mesh(
     // A mesh shell hides its interior only when every submesh face is
     // opaque and the object itself is not phantom.
     let container = o.update_flags & PRIM_PHANTOM == 0 && colors.iter().all(|c| c[3] >= OPAQUE_ALPHA);
+    // Every face fully transparent: the mesh draws nothing (an invisible
+    // marker or proxy), so it bakes nothing either.
+    if colors.iter().all(|c| c[3] < 1.0 / 255.0) {
+        return None;
+    }
     Some(BakeMesh {
         position: pos.to_array(),
         rotation: rot.to_array(),
@@ -2376,12 +2401,18 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
         let s = Vec3::from_array(b.scale).abs();
         let area = (s.x * s.y).max(s.y * s.z).max(s.z * s.x);
         for side in 0..6 {
-            let tint = [
-                to_u8_channel(b.colors[side][0]),
-                to_u8_channel(b.colors[side][1]),
-                to_u8_channel(b.colors[side][2]),
-                to_u8_channel(b.colors[side][3]),
-            ];
+            // Debug switch: boxes yellow, so a picture separates the shapes
+            // that are prims from those that are meshes.
+            let tint = if boxes_yellow() {
+                [255, 220, 0, 255]
+            } else {
+                [
+                    to_u8_channel(b.colors[side][0]),
+                    to_u8_channel(b.colors[side][1]),
+                    to_u8_channel(b.colors[side][2]),
+                    to_u8_channel(b.colors[side][3]),
+                ]
+            };
             faces.push(PaintFace {
                 image: b.textures[side],
                 tint,
@@ -2434,14 +2465,18 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
                     continue;
                 }
             }
-            let key = (None, face.tint, reps);
+            // A face with no texture at all: solid tint. The debug switch
+            // paints these magenta, so one picture tells a face nothing
+            // textured from one whitened later.
+            let tint = if blank_magenta() { BLANK_MAGENTA } else { face.tint };
+            let key = (None, tint, reps);
             if let Some(&found) = index.get(&key) {
                 cell_of[at] = found;
             } else {
                 index.insert(key, cells.len());
                 cells.push(PaintCell {
                     image: None,
-                    tint: face.tint,
+                    tint,
                     area: 0.0,
                     reps,
                     offset: face.uv.offset,
