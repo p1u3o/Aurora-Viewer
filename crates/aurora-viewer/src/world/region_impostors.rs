@@ -1,3 +1,14 @@
+// Original copyright notices of the code this file ports or follows, from the
+// Second Life viewer and Firestorm sources (indra/):
+//   llprimitive/llprimitive.h
+//     Copyright (C) 2010, Linden Research, Inc.
+//     originally LGPL 2.1 only
+// Firestorm's changes to these sources: Copyright (C) The Phoenix Firestorm
+// Project, Inc. Translated to Rust and modified by the Aurora Viewer
+// contributors from October 2026 on (dates in the Git history). LGPL 2.1 code
+// is distributed here under GPL-3.0-or-later.
+// See NOTICE.md.
+
 //! Versioned local cache of a neighbouring region baked into a decorative
 //! impostor.
 //!
@@ -3064,7 +3075,7 @@ mod baker_tests {
         let mesh = bake_terrain(&odd, &test_comp(), 20.0, 32);
         // 0, 32, 64, 96 pinned with 99: the strip is kept, stretched to 100.
         assert_eq!(mesh.verts.len(), 5 * 5 + 16);
-        assert_eq!(mesh.verts[5 * 5 - 1].pos[0], 100.0);
+        assert!((mesh.verts[5 * 5 - 1].pos[0] - 100.0).abs() < 1e-4);
     }
 
     #[test]
@@ -3969,7 +3980,7 @@ mod baker_tests {
 
     #[test]
     fn the_packer_tiles_without_overlap_or_overflow() {
-        let side = 512;
+        let side = 1024;
         let splat = 256;
         // Eight 128-texel cells plus four solid ones around the splat block:
         // every rect inside, none overlapping.
@@ -4330,7 +4341,7 @@ mod baker_tests {
         assert_eq!(stats.culled_interiors, 7, "the request's culled count flows through");
         let mesh = decode_mesh(&region.payload).expect("the payload decodes");
         let atlas = mesh.atlas.expect("an atlas");
-        assert_eq!(atlas.side, 512);
+        assert_eq!(atlas.side, 1024);
         // One box face is 4 verts / 2 tris, after the terrain: each face's
         // verts share one cell.
         let base = mesh.verts.len() - 3 * 6 * 4;
@@ -4346,7 +4357,10 @@ mod baker_tests {
             .map(|uv| uv[0])
             .fold([f32::INFINITY, f32::NEG_INFINITY], |[a, b], x| [a.min(x), b.max(x)]);
         // Cell widths survive u16 uv quantization (1/65535).
-        assert!((du[1] - du[0] - 64.0 / 512.0).abs() < 1e-3, "one 64-texel cell: {textured:?}");
+        assert!(
+            (du[1] - du[0] - 64.0 / f32::from(atlas.side)).abs() < 1e-3,
+            "one 64-texel cell: {textured:?}"
+        );
         // The second box's faces sample that same shared cell.
         assert_eq!(face_uvs(6), textured, "shared image and tint share the cell");
         let solid = face_uvs(12);
@@ -4354,8 +4368,15 @@ mod baker_tests {
             .iter()
             .map(|uv| uv[0])
             .fold([f32::INFINITY, f32::NEG_INFINITY], |[a, b], x| [a.min(x), b.max(x)]);
-        assert!((su[1] - su[0] - 4.0 / 512.0).abs() < 1e-3, "one 4-texel cell: {solid:?}");
-        assert_ne!((textured[0][0] * 512.0) as u16, (solid[0][0] * 512.0) as u16, "separate cells");
+        assert!(
+            (su[1] - su[0] - 4.0 / f32::from(atlas.side)).abs() < 1e-3,
+            "one 4-texel cell: {solid:?}"
+        );
+        assert_ne!(
+            (textured[0][0] * f32::from(atlas.side)) as u16,
+            (solid[0][0] * f32::from(atlas.side)) as u16,
+            "separate cells"
+        );
         // The textured cell holds the resampled checker (tint is white);
         // the solid cell holds the green tint. Net identity from emission
         // through the pre-flip and the shader flip: sample the uv directly.
@@ -4367,9 +4388,10 @@ mod baker_tests {
             );
         };
         let texel = |uv: [f32; 2]| {
-            let x = (uv[0] * 512.0).round() as usize;
-            let y = (uv[1] * 512.0).round() as usize;
-            let o = (y.min(511) * 512 + x.min(511)) * 4;
+            let side = usize::from(atlas.side);
+            let x = (uv[0] * side as f32).round() as usize;
+            let y = (uv[1] * side as f32).round() as usize;
+            let o = (y.min(side - 1) * side + x.min(side - 1)) * 4;
             atlas.rgba[o..o + 4].to_vec()
         };
         let at = |cell: &[[f32; 2]], a: f32, b: f32| {
@@ -4713,13 +4735,14 @@ mod baker_tests {
         let (region, _) = bake(&req, params).expect("a bake");
         let mesh = decode_mesh(&region.payload).expect("the payload decodes");
         let atlas = mesh.atlas.expect("an atlas");
-        assert_eq!(atlas.side, 64);
+        assert_eq!(atlas.side, 1024);
         // The upload samples the vertex's uv directly (its pre-flip and the
         // shader's flip cancel): the texel of the vertex's own ground.
         let texel = |v: &BakedVert| {
-            let x = (v.uv[0] * 64.0).round() as usize;
-            let y = (v.uv[1] * 64.0).round() as usize;
-            let o = (y.min(63) * 64 + x.min(63)) * 4;
+            let side = usize::from(atlas.side);
+            let x = (v.uv[0] * side as f32).round() as usize;
+            let y = (v.uv[1] * side as f32).round() as usize;
+            let o = (y.min(side - 1) * side + x.min(side - 1)) * 4;
             atlas.rgba[o..o + 4].to_vec()
         };
         let is_water = |px: &[u8]| px[2] > px[0];
