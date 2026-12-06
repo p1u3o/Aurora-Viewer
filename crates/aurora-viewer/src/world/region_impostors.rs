@@ -314,9 +314,8 @@ pub struct BakeParams {
     pub ground_band: f32,
     /// Never more object boxes than this; the biggest stay.
     pub max_objects: usize,
-    /// Triangles of decimated mesh geometry per object (stride-decimated low
-    /// LOD, biggest objects first); boxes keep whatever the meshes leave of
-    /// the object half of `max_tris`.
+    /// Target triangles per mesh object, with coherent faces retained when
+    /// possible within the region's hard limit.
     pub mesh_tris_per_object: u32,
     /// Most mesh snapshots per bake, biggest objects first: bounds the
     /// snapshot thread's disk reads. The triangle budget, not this cap,
@@ -509,8 +508,7 @@ impl Default for FaceUv {
 /// face colours (six box sides, in `BOX_FACES` order), never texture or
 /// material ids; `textures` indexes the request's images per side (the face's
 /// diffuse map, if cached) or is `None` for a solid-colour cell.
-/// `container` marks an opaque, non-phantom shell (never foliage): it may
-/// swallow smaller objects inside it.
+/// `container` marks a known-solid blank box that can hide smaller objects.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BakeBox {
     pub position: [f32; 3],
@@ -528,9 +526,8 @@ pub struct BakeBox {
 /// face colour of each submesh (index-aligned, clamped to the last entry).
 /// The mesh asset id fetched the faces and never enters the payload.
 /// `images` parallels `faces`: the submesh's diffuse map as an index into
-/// the request's images, or `None` for a solid-colour cell. `container`
-/// marks an opaque, non-phantom shell like the box's: it may swallow smaller
-/// objects inside it.
+/// the request's images, or `None` for a solid-colour cell. A mesh's bounds
+/// do not establish that its surface encloses or hides the space inside.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BakeMesh {
     pub position: [f32; 3],
@@ -542,7 +539,6 @@ pub struct BakeMesh {
     pub images: Vec<Option<usize>>,
     /// Each submesh's texture repeat, parallel to `faces`.
     pub uvs: Vec<FaceUv>,
-    pub container: bool,
     /// Triangles of decimated geometry kept for this object: `None` takes
     /// `BakeParams::mesh_tris_per_object`, `Some` overrides it. Generated
     /// LODs (trees) size their own budget: already minimal, a shared budget
@@ -1220,18 +1216,23 @@ pub fn snapshot_object(
     // Anything else keeps its face colour, which is a plain colour, not an
     // asset id. Legacy trees never bake here: `snapshot_tree` grows their
     // procedural mesh instead. Only an opaque, non-phantom volume counts as
-    // a shell: foliage and glass show the interior, so they contain nothing.
+    // a shell only when its real shape and all its faces are known solid.
     let phantom = o.update_flags & PRIM_PHANTOM != 0;
     let (colors, textures_per_face, uvs, shell) = if o.pcode == LL_PCODE_VOLUME {
         let mut colors = [[1.0; 4]; 6];
         let mut textures_per_face = [None; 6];
         let mut uvs = [FaceUv::default(); 6];
         let mut opaque = true;
+        let mut solid = o.visual_volume() == aurora_prim::params::VolumeParams::default();
         for (side, te_face) in BOX_FACE_TE.iter().enumerate() {
             // The prim's TextureEntry numbers its faces the way the Legacy
             // Viewer does (top cap first), not the way our box sides are
             // ordered: sample by that index, never by the side.
             let (color, texture, uv) = face_diffuse(o, *te_face, mat_dir, textures);
+            // A texture or material may have transparent areas, even when
+            // its face tint is opaque. Only the built-in blank is certain.
+            solid &= o.visual_texture_face(*te_face).texture == aurora_prim::te::BLANK_TEXTURE
+                && object_material(o, *te_face).is_none_or(|id| id.is_nil());
             if color[3] < OPAQUE_ALPHA {
                 opaque = false;
             }
@@ -1245,7 +1246,7 @@ pub fn snapshot_object(
         if colors.iter().all(|c| c[3] < 1.0 / 255.0) {
             return None;
         }
-        (colors, textures_per_face, uvs, !phantom && opaque)
+        (colors, textures_per_face, uvs, !phantom && opaque && solid)
     } else if o.pcode != LL_PCODE_LEGACY_TREE && o.is_tree() {
         ([[0.25, 0.4, 0.18, 1.0]; 6], [None; 6], [FaceUv::default(); 6], false)
     } else {
@@ -1271,20 +1272,15 @@ const MAX_MESH_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// A city of ~7,800 faces referenced 512+ maps and hit the old cap, so the
 /// tail (shared tree species among it) baked solid.
 pub const MAX_IMAGES_PER_BAKE: usize = 1024;
-/// Most triangles decoded per mesh object: the stride pass keeps a tenth of
-/// this at most, so decoding more only burns time.
+/// Most triangles decoded per mesh object at the default LOD.
 const MAX_MESH_DECODE_TRIS: usize = 2048;
-/// Most triangles decoded per mesh object at this LOD: the stride pass keeps
-/// about a tenth of the decode, so the cap grows with the keep budget below.
-/// Four times per level above low like the budget, capped so the snapshot
-/// reads stay bounded on a downtown region.
+/// Grow the decode cap with the LOD, keeping snapshot reads bounded.
 pub fn max_mesh_decode_tris(lod: u32) -> usize {
     (MAX_MESH_DECODE_TRIS << (2 * lod.saturating_sub(1))).min(8192)
 }
 
 /// Triangles of decimated mesh geometry kept per object at this mesh LOD:
-/// higher LODs decode denser meshes, so a fixed budget would keep every Nth
-/// triangle of a dense mesh — a disconnected shard soup. Four times per level
+/// higher LODs decode denser meshes, so a fixed budget loses detail. Four times per level
 /// above low (lod 1), the level both the near and the far params are tuned
 /// for; lower levels keep the base budget.
 pub fn mesh_tris_for_lod(base: u32, lod: u32) -> u32 {
@@ -1295,8 +1291,7 @@ pub fn mesh_tris_for_lod(base: u32, lod: u32) -> u32 {
 pub const MESH_LOD_MAX: u32 = 3;
 /// The mesh LOD the baker takes unless the knob says otherwise: 0 lowest
 /// (coarsest, the fewest triangles) … 3 highest. One is what the live view
-/// draws at impostor distance: coarser levels are coherent simplifications,
-/// and they are what lets an object bake without a stride pass shredding it.
+/// draws at impostor distance: coarser levels are coherent simplifications.
 pub const MESH_LOD_DEFAULT: u32 = 1;
 
 /// The parts of a mesh cache file, by their start in the asset: a whole asset
@@ -1361,28 +1356,41 @@ pub fn snapshot_mesh(
     let parts = mesh_cache_sections(&file)?;
     let first = parts.iter().find(|(start, _)| *start == 0)?.1;
     let header = parse_mesh_header(first).ok()?;
-    let lod = header.actual_lod(lod)?;
-    let (start, len) = header.lods[lod]?;
-    if len == 0 {
-        return None;
+    let requested = header.actual_lod(lod)?;
+    let mut candidate = None;
+    // A whole, coarser level is preferable to dropping the later faces of a
+    // level that exceeds the bounded snapshot budget.
+    for level in std::iter::once(requested).chain((0..requested).rev()) {
+        let Some((start, len)) = header.lods[level] else { continue };
+        let Some(end) = start.checked_add(len) else { continue };
+        let section = parts.iter().find_map(|(s, p)| {
+            let s = usize::try_from(*s).ok()?;
+            (s <= start && s.checked_add(p.len())? >= end).then(|| &p[start - s..end - s])
+        });
+        let Some(faces) = section.and_then(|section| decode_mesh_lod(section).ok()) else {
+            continue;
+        };
+        // Never let a corrupt position poison the region's bounds.
+        if faces.iter().any(|f| {
+            f.positions.iter().any(|p| !p.iter().all(|c| c.is_finite())) || f.indices.iter().any(|i| (*i as usize) >= f.positions.len())
+        }) {
+            continue;
+        }
+        let triangles: usize = faces.iter().map(|f| f.indices.len() / 3).sum();
+        if triangles == 0 {
+            continue;
+        }
+        let fits = triangles <= max_mesh_decode_tris(level as u32);
+        candidate = Some((level, faces));
+        if fits {
+            break;
+        }
     }
-    let section = parts.iter().find_map(|(s, p)| {
-        let s = *s as usize;
-        (s <= start && s + p.len() >= start + len).then(|| &p[start - s..start - s + len])
-    })?;
-    let faces = decode_mesh_lod(section).ok()?;
-    // A corrupt asset bakes nothing as a mesh: one non-finite vertex would
-    // poison the payload's position bounds and the whole file would refuse
-    // to decode. The caller falls back to the object's box instead.
-    if faces.iter().any(|f| {
-        f.positions.iter().any(|p| !p.iter().all(|c| c.is_finite())) || f.indices.iter().any(|i| (*i as usize) >= f.positions.len())
-    }) {
-        return None;
-    }
+    let (lod, faces) = candidate?;
     let mut kept = Vec::new();
     let mut tris = 0;
     let decode_cap = max_mesh_decode_tris(lod.min(MESH_LOD_MAX as usize) as u32);
-    for face in faces {
+    for (face_no, face) in faces.into_iter().enumerate() {
         let face_tris = face.indices.len() / 3;
         if face_tris == 0 || face.positions.is_empty() {
             continue;
@@ -1391,7 +1399,7 @@ pub fn snapshot_mesh(
             break;
         }
         tris += face_tris;
-        kept.push(face);
+        kept.push((face_no, face));
     }
     if kept.is_empty() {
         return None;
@@ -1399,15 +1407,12 @@ pub fn snapshot_mesh(
     let mut colors = Vec::with_capacity(kept.len());
     let mut images = Vec::with_capacity(kept.len());
     let mut uvs = Vec::with_capacity(kept.len());
-    for i in 0..kept.len() {
-        let (color, image, uv) = face_diffuse(o, i, Some(mesh_dir), textures);
+    for (face_no, _) in &kept {
+        let (color, image, uv) = face_diffuse(o, *face_no, Some(mesh_dir), textures);
         colors.push(color);
         images.push(image);
         uvs.push(uv);
     }
-    // A mesh shell hides its interior only when every submesh face is
-    // opaque and the object itself is not phantom.
-    let container = o.update_flags & PRIM_PHANTOM == 0 && colors.iter().all(|c| c[3] >= OPAQUE_ALPHA);
     // Every face fully transparent: the mesh draws nothing (an invisible
     // marker or proxy), so it bakes nothing either.
     if colors.iter().all(|c| c[3] < 1.0 / 255.0) {
@@ -1418,17 +1423,14 @@ pub fn snapshot_mesh(
         rotation: rot.to_array(),
         scale: o.scale.to_array(),
         colors,
-        faces: kept,
+        faces: kept.into_iter().map(|(_, face)| face).collect(),
         images,
         uvs,
-        container,
         budget: None,
     })
 }
 
-/// Triangles kept per tree object: the coarsest generated LOD thinned by
-/// the stride pass. Foliage is disjoint cards, so stride thins the canopy
-/// instead of shredding it; the trunk is a small share of the triangles.
+/// Target triangles for the coarsest generated tree LOD.
 pub const TREE_TRIS_PER_OBJECT: u32 = 800;
 /// The tree LOD the baker generates: the coarsest — leaves are identical at
 /// every level, only the trunk cylinders lose slices.
@@ -1492,7 +1494,6 @@ pub fn snapshot_tree(
         faces,
         images: vec![textures(species.texture)],
         uvs: vec![FaceUv::default()],
-        container: false,
         budget: Some(TREE_TRIS_PER_OBJECT),
     })
 }
@@ -1830,9 +1831,8 @@ fn centre_inside(position: [f32; 3], rotation: [f32; 4], scale: [f32; 3], point:
 /// Whether an object's whole extent sits inside an oriented shell box: its
 /// centre and every corner of its scale box, in world space. A wall or roof
 /// whose end pokes through the shell is visible from outside and must bake;
-/// only what the opaque shell hides on every side bakes nothing. For meshes
-/// the scale box stands in for the geometry, the same approximation the
-/// shells themselves use.
+/// only what the opaque shell hides on every side bakes nothing. A mesh's
+/// scale box is used only for the extent of an object being tested.
 fn fully_inside(
     shell_position: [f32; 3],
     shell_rotation: [f32; 4],
@@ -1881,16 +1881,6 @@ pub fn cull_interiors(boxes: Vec<BakeBox>, meshes: Vec<BakeMesh>) -> (Vec<BakeBo
             });
         }
     }
-    for m in &meshes {
-        if m.container && mesh_volume(m) >= MIN_CONTAINER_VOLUME {
-            shells.push(Shell {
-                position: m.position,
-                rotation: m.rotation,
-                scale: m.scale,
-                volume: mesh_volume(m),
-            });
-        }
-    }
     // Biggest first: only strictly bigger shells contain, so equal volumes
     // never cull each other, and each survivor is tested against few shells.
     shells.sort_by(|a, b| b.volume.partial_cmp(&a.volume).unwrap_or(std::cmp::Ordering::Equal));
@@ -1913,12 +1903,10 @@ pub fn cull_interiors(boxes: Vec<BakeBox>, meshes: Vec<BakeMesh>) -> (Vec<BakeBo
     (kept_boxes, kept_meshes, culled)
 }
 
-/// Append a decimated mesh object: every Nth triangle of each submesh, within
-/// `budget` triangles for the object, in world space with the submesh's face
-/// colour and its atlas cell. Asset normals and texture coordinates ride
-/// along when present, else the world's geometric normal and the cell's
-/// corners. Unused vertices stay out. Returns the triangles added.
-fn push_mesh(mesh: &mut BakedMesh, m: &BakeMesh, budget: u32, cells: &[UvRect]) -> u32 {
+/// Append a mesh with topology-aware simplification, retaining complete
+/// faces when the soft budget cannot be reached without breaking them.
+/// `hard_budget` and the upload vertex limit still bound the whole bake.
+fn push_mesh(mesh: &mut BakedMesh, m: &BakeMesh, budget: u32, hard_budget: u32, cells: &[UvRect]) -> u32 {
     if budget == 0 {
         return 0;
     }
@@ -1935,7 +1923,7 @@ fn push_mesh(mesh: &mut BakedMesh, m: &BakeMesh, budget: u32, cells: &[UvRect]) 
     let fallback_color = [1.0f32; 4];
     let mut added = 0u32;
     for (face_no, face) in m.faces.iter().enumerate() {
-        if added >= budget {
+        if added >= hard_budget {
             break;
         }
         let face_tris = face.indices.len() / 3;
@@ -1944,7 +1932,29 @@ fn push_mesh(mesh: &mut BakedMesh, m: &BakeMesh, budget: u32, cells: &[UvRect]) 
         }
         // Proportional share of the object budget, at least one triangle.
         let keep = (budget as usize * face_tris / total.max(1)).max(1).min(face_tris);
-        let stride = face_tris.div_ceil(keep).max(1);
+        if face.positions.iter().flatten().any(|v| !v.is_finite()) || face.indices.iter().any(|&i| usize::from(i) >= face.positions.len()) {
+            continue;
+        }
+        let source: Vec<u32> = face.indices.as_chunks::<3>().0.iter().flatten().map(|&i| u32::from(i)).collect();
+        let indices = if keep < face_tris {
+            meshopt::simplify_decoder(&source, &face.positions, keep * 3, 0.05, meshopt::SimplifyOptions::empty(), None)
+        } else {
+            source
+        };
+        let triangles = indices.len() / 3;
+        let smooth = face.normals.len() == face.positions.len() && face.uvs.len() == face.positions.len();
+        let vertices = if smooth {
+            let mut used = vec![false; face.positions.len()];
+            for &index in &indices {
+                used[index as usize] = true;
+            }
+            used.into_iter().filter(|&v| v).count()
+        } else {
+            indices.len()
+        };
+        if triangles == 0 || triangles > (hard_budget - added) as usize || vertices > MAX_BAKE_VERTS.saturating_sub(mesh.verts.len()) {
+            continue;
+        }
         let face_color = m.colors.get(face_no).or(m.colors.last()).copied().unwrap_or(fallback_color);
         let color = [
             to_u8_channel(face_color[0]),
@@ -1960,14 +1970,11 @@ fn push_mesh(mesh: &mut BakedMesh, m: &BakeMesh, budget: u32, cells: &[UvRect]) 
             ]
         };
         let world_of = |index: u16| pos + rot * (Vec3::from_array(face.positions[index as usize]) * scale);
-        if face.normals.len() == face.positions.len() && face.uvs.len() == face.positions.len() {
+        if smooth {
             // Smooth: share vertices, rotate the asset normals, remap the
             // asset texture coordinates into the cell.
             let mut remap: Vec<Option<u32>> = vec![None; face.positions.len()];
-            for tri in face.indices.as_chunks::<3>().0.iter().step_by(stride) {
-                if added >= budget {
-                    break;
-                }
+            for tri in indices.as_chunks::<3>().0 {
                 let mut vs = [0u32; 3];
                 for (k, index) in tri.iter().enumerate() {
                     let vi = *index as usize;
@@ -1979,7 +1986,7 @@ fn push_mesh(mesh: &mut BakedMesh, m: &BakeMesh, budget: u32, cells: &[UvRect]) 
                     let t = face.uvs[vi];
                     let v = mesh.verts.len() as u32;
                     mesh.verts.push(BakedVert {
-                        pos: world_of(*index).to_array(),
+                        pos: world_of(*index as u16).to_array(),
                         normal: (rot * Vec3::from_array(n)).normalize_or_zero().to_array(),
                         color,
                         uv: project(t[0], t[1]),
@@ -1993,11 +2000,8 @@ fn push_mesh(mesh: &mut BakedMesh, m: &BakeMesh, budget: u32, cells: &[UvRect]) 
         } else {
             // Flat: fresh vertices per triangle carry its geometric normal
             // and the cell's corners.
-            for tri in face.indices.as_chunks::<3>().0.iter().step_by(stride) {
-                if added >= budget {
-                    break;
-                }
-                let (a, b, c) = (world_of(tri[0]), world_of(tri[1]), world_of(tri[2]));
+            for tri in indices.as_chunks::<3>().0 {
+                let (a, b, c) = (world_of(tri[0] as u16), world_of(tri[1] as u16), world_of(tri[2] as u16));
                 let normal = (b - a).cross(c - a).normalize_or_zero().to_array();
                 let base = mesh.verts.len() as u32;
                 for (p, q) in [a, b, c].iter().zip(QUAD_UV.iter()) {
@@ -2719,11 +2723,10 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
             let end = (face + m.faces.len()).min(face_cells.len());
             let faces: u32 = m.faces.iter().map(|f| f.indices.len() as u32 / 3).sum();
             let cap = m.budget.unwrap_or(params.mesh_tris_per_object);
-            // Whole when the level fits under the cap: a stride pass over a
-            // coherent LOD turns a house into disconnected triangles, and at
-            // impostor range the simplified level is the right shape anyway.
+            // Keep a whole LOD when it fits; otherwise simplify towards its
+            // share without tearing triangles out of the surface.
             let per = if faces <= cap { faces } else { mesh_share(m) }.min(left);
-            let added = push_mesh(&mut mesh, m, per, &face_cells[face..end]);
+            let added = push_mesh(&mut mesh, m, per, left, &face_cells[face..end]);
             kept_tris += added;
             // Count only meshes that put geometry in: a mesh allotted no
             // triangles is invisible, and counting it hid how much of the
@@ -3329,15 +3332,14 @@ mod baker_tests {
             faces: fixture_faces(),
             images: Vec::new(),
             uvs: Vec::new(),
-            container: false,
             budget: None,
         }
     }
 
     #[test]
-    fn meshes_decimate_proportionally_and_transform_to_world() {
-        // Two faces, three triangles: the smooth quad keeps both, the flat
-        // triangle keeps its one, within a budget of two only one each stays.
+    fn meshes_keep_coherent_faces_and_transform_to_world() {
+        // A soft budget cannot shred the quad: the hard budget has room for
+        // its complete face and the separate flat triangle.
         let faces = fixture_faces();
         let mut mesh = BakedMesh::default();
         let m = BakeMesh {
@@ -3348,35 +3350,67 @@ mod baker_tests {
             faces,
             images: Vec::new(),
             uvs: Vec::new(),
-            container: false,
             budget: None,
         };
-        let added = push_mesh(&mut mesh, &m, 2, &vec![full_cell(); m.faces.len()]);
-        assert_eq!(added, 2);
-        // The quad's first triangle and the flat triangle, scaled by two.
-        assert_eq!(mesh.verts.len(), 3 + 3);
+        let added = push_mesh(&mut mesh, &m, 2, 3, &vec![full_cell(); m.faces.len()]);
+        assert_eq!(added, 3);
+        assert_eq!(mesh.verts.len(), 4 + 3);
         let red = [255, 0, 0, 255];
         let green = [0, 255, 0, 255];
-        assert!(mesh.verts.iter().take(3).all(|v| v.color == red));
-        assert!(mesh.verts.iter().skip(3).all(|v| v.color == green));
+        assert!(mesh.verts.iter().take(4).all(|v| v.color == red));
+        assert!(mesh.verts.iter().skip(4).all(|v| v.color == green));
         // Fixture (4, 0, 0) lands at (18, 10, 22): scaled, then placed.
         assert!(mesh.verts.iter().any(|v| v.pos == [18.0, 10.0, 22.0]));
         // Asset normals ride along where present.
-        assert!(mesh.verts.iter().take(3).all(|v| (v.normal[2] - 1.0).abs() < 0.01));
+        assert!(mesh.verts.iter().take(4).all(|v| (v.normal[2] - 1.0).abs() < 0.01));
         // The flat triangle's geometric normal faces up.
-        assert!(mesh.verts.iter().skip(3).all(|v| (v.normal[2] - 1.0).abs() < 1e-5));
+        assert!(mesh.verts.iter().skip(4).all(|v| (v.normal[2] - 1.0).abs() < 1e-5));
     }
 
     #[test]
     fn smooth_faces_share_vertices_flat_ones_do_not() {
         let mut mesh = BakedMesh::default();
         let m = test_mesh(1.0, vec![[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]]);
-        let added = push_mesh(&mut mesh, &m, 150, &vec![full_cell(); m.faces.len()]);
+        let added = push_mesh(&mut mesh, &m, 150, 150, &vec![full_cell(); m.faces.len()]);
         assert_eq!(added, 3);
         // The smooth quad shares its middle edge (4 verts, not 6).
         assert_eq!(mesh.verts.len(), 4 + 3);
         assert_eq!(mesh.indices.len(), 9);
         assert!(mesh.indices.iter().all(|&i| (i as usize) < mesh.verts.len()));
+    }
+
+    #[test]
+    fn simplified_grid_keeps_its_surface() {
+        let mut face = aurora_assets::mesh::MeshFace::default();
+        for y in 0..=8 {
+            for x in 0..=8 {
+                face.positions.push([x as f32, y as f32, 0.0]);
+                face.normals.push([0.0, 0.0, 1.0]);
+                face.uvs.push([x as f32 / 8.0, y as f32 / 8.0]);
+            }
+        }
+        for y in 0..8u16 {
+            for x in 0..8u16 {
+                let a = y * 9 + x;
+                face.indices.extend_from_slice(&[a, a + 1, a + 9, a + 1, a + 10, a + 9]);
+            }
+        }
+        let mut object = test_mesh(1.0, vec![[1.0; 4]]);
+        object.faces = vec![face];
+        let mut mesh = BakedMesh::default();
+        let triangles = push_mesh(&mut mesh, &object, 32, 128, &[full_cell()]);
+        let area: f32 = mesh
+            .indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|tri| {
+                let [a, b, c] = tri.map(|i| Vec3::from_array(mesh.verts[i as usize].pos));
+                (b - a).cross(c - a).length() * 0.5
+            })
+            .sum();
+        assert!(triangles < 128, "the dense face was simplified");
+        assert!((area - 64.0).abs() < 0.01, "no holes in the plane: {area}");
     }
 
     #[test]
@@ -3485,6 +3519,34 @@ mod baker_tests {
     }
 
     #[test]
+    fn empty_submesh_keeps_the_next_faces_material_index() {
+        use aurora_assets::mesh::{FixtureFace, fixture_low_lod};
+        let positions = vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]];
+        let face = |indices| FixtureFace {
+            positions: positions.clone(),
+            normals: None,
+            uvs: None,
+            indices,
+        };
+        let asset = fixture_low_lod(&[face(Vec::new()), face(vec![0, 1, 2])]);
+        let id = Uuid::new_v4();
+        let dir = std::env::temp_dir().join(format!("aurora-impostor-face-{id}"));
+        let path = crate::cache::path(&dir, "mesh", &id, "mesh");
+        std::fs::create_dir_all(path.parent().expect("fixture folder")).expect("fixture folder");
+        crate::cache::write(&path, &asset).expect("fixture cache");
+        let mut entry = TextureEntry::default();
+        entry.faces[0].color = [1.0, 0.0, 0.0, 1.0];
+        entry.faces[1].color = [0.0, 1.0, 0.0, 1.0];
+        let mut update = mesh_update(404, id);
+        update.texture_entry = Some(Arc::new(entry));
+        let mut store = ObjectStore::default();
+        let idx = store.upsert(7, update);
+        let shot = snapshot_mesh(&store, idx, &flat_heights(256, 21.0), 100.0, &dir, &mut |_| None, 1).expect("snapshot");
+        assert_eq!(shot.colors, vec![[0.0, 1.0, 0.0, 1.0]]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn the_requested_mesh_lod_is_baked_with_live_fallback() {
         use aurora_assets::mesh::{FixtureFace, fixture_low_lod, parse_mesh_header, section_bytes};
         use aurora_llsd::{llsd_map, to_binary};
@@ -3555,6 +3617,43 @@ mod baker_tests {
     }
 
     #[test]
+    fn oversized_lod_uses_a_complete_coarser_level() {
+        use aurora_assets::mesh::{FixtureFace, fixture_low_lod, parse_mesh_header, section_bytes};
+        use aurora_llsd::{llsd_map, to_binary};
+        let face = |indices| FixtureFace {
+            positions: vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]],
+            normals: None,
+            uvs: None,
+            indices,
+        };
+        let section = |indices| {
+            let asset = fixture_low_lod(&[face(indices)]);
+            let header = parse_mesh_header(&asset).expect("header");
+            section_bytes(&asset, header.lods[1].expect("low level")).expect("section").to_vec()
+        };
+        let low = section(vec![0, 1, 2]);
+        let high = section([0, 1, 2].repeat(8193));
+        let mut asset = to_binary(&llsd_map! {
+            "version" => 1,
+            "creator" => Uuid::nil(),
+            "low_lod" => llsd_map! { "offset" => 0, "size" => low.len() as i32 },
+            "medium_lod" => llsd_map! { "offset" => low.len() as i32, "size" => high.len() as i32 },
+        });
+        asset.extend_from_slice(&low);
+        asset.extend_from_slice(&high);
+        let id = Uuid::new_v4();
+        let dir = std::env::temp_dir().join(format!("aurora-impostor-lod-cap-{id}"));
+        let path = crate::cache::path(&dir, "mesh", &id, "mesh");
+        std::fs::create_dir_all(path.parent().expect("fixture folder")).expect("fixture folder");
+        crate::cache::write(&path, &asset).expect("fixture cache");
+        let mut store = ObjectStore::default();
+        let idx = store.upsert(7, mesh_update(405, id));
+        let shot = snapshot_mesh(&store, idx, &flat_heights(256, 21.0), 100.0, &dir, &mut |_| None, 2).expect("coarse snapshot");
+        assert_eq!(shot.faces[0].indices.len(), 3);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn small_faces_take_smaller_cells() {
         assert_eq!(cell_side(0.25, true), 16, "foliage bits");
         assert_eq!(cell_side(2.0, true), 32, "small trim");
@@ -3585,7 +3684,6 @@ mod baker_tests {
         assert_eq!(shot.images, vec![Some(0)], "the species texture");
         assert_eq!(shot.colors, vec![[1.0; 4]], "white: the texture carries the green");
         assert_eq!(shot.budget, Some(TREE_TRIS_PER_OBJECT));
-        assert!(!shot.container, "foliage shows the interior");
         // Uniform live scale, quarter-turned, planted 0.1 m under.
         let s = aurora_prim::tree::tree_model_scale(Vec3::new(2.0, 3.0, 4.0));
         assert_eq!(shot.scale, [s, s, s]);
@@ -4504,7 +4602,6 @@ mod baker_tests {
             faces: Vec::new(),
             images,
             uvs: Vec::new(),
-            container: false,
             budget: None,
         }
     }
@@ -4631,15 +4728,13 @@ mod baker_tests {
     }
 
     #[test]
-    fn nested_shells_cull_inward_and_mesh_shells_swallow_boxes() {
-        let mut mall = order_mesh(20.0, Vec::new());
-        mall.position = [0.0, 0.0, 22.0];
-        mall.container = true;
-        let house = shell_at([0.0, 0.0, 22.0], [10.0, 10.0, 10.0]);
-        let sofa = clutter_at([1.0, 0.0, 22.0], [2.0, 2.0, 2.0]);
-        let (boxes, meshes, culled) = cull_interiors(vec![house, sofa], vec![mall]);
-        assert_eq!(culled, 2, "the house and the sofa are both interior");
-        assert!(boxes.is_empty(), "only the mall stands");
+    fn mesh_bounds_never_hide_objects_inside_an_open_mesh() {
+        let mut open_mesh = order_mesh(20.0, Vec::new());
+        open_mesh.position = [0.0, 0.0, 22.0];
+        let visible = clutter_at([1.0, 0.0, 22.0], [2.0, 2.0, 2.0]);
+        let (boxes, meshes, culled) = cull_interiors(vec![visible], vec![open_mesh]);
+        assert_eq!(culled, 0, "mesh bounds do not prove enclosure");
+        assert_eq!(boxes.len(), 1);
         assert_eq!(meshes.len(), 1);
     }
 
@@ -4673,7 +4768,9 @@ mod baker_tests {
     #[test]
     fn snapshots_mark_shells() {
         let mut faces = TextureEntry::default();
-        faces.faces[0].texture = Uuid::new_v4();
+        for face in &mut faces.faces {
+            face.texture = aurora_prim::te::BLANK_TEXTURE;
+        }
         faces.faces[0].color = [1.0, 0.0, 0.0, 1.0];
         let mut store = ObjectStore::default();
         let mut update = test_update(302);
@@ -4681,7 +4778,26 @@ mod baker_tests {
         let idx = store.upsert(7, update);
         let hm = flat_heights(256, 21.0);
         let shot = snapshot_object(&store, idx, &hm, 100.0, None, &mut |_| None).expect("the prim bakes");
-        assert!(shot.container, "opaque volumes count as shells");
+        assert!(shot.container, "a solid blank box hides its interior");
+        let mut textured = faces.clone();
+        textured.faces[0].texture = Uuid::new_v4();
+        let mut update = test_update(305);
+        update.texture_entry = Some(Arc::new(textured));
+        let idx = store.upsert(7, update);
+        let shot = snapshot_object(&store, idx, &hm, 100.0, None, &mut |_| None).expect("the textured prim bakes");
+        assert!(!shot.container, "an unknown texture may have transparent holes");
+        let mut update = test_update(307);
+        update.texture_entry = Some(Arc::new(faces.clone()));
+        update.extra.render_materials = vec![(0, Uuid::new_v4())];
+        let idx = store.upsert(7, update);
+        let shot = snapshot_object(&store, idx, &hm, 100.0, None, &mut |_| None).expect("the material prim bakes");
+        assert!(!shot.container, "an unresolved material may have transparent holes");
+        let mut update = test_update(306);
+        update.volume.profile.hollow = 0.5;
+        update.texture_entry = Some(Arc::new(faces.clone()));
+        let idx = store.upsert(7, update);
+        let shot = snapshot_object(&store, idx, &hm, 100.0, None, &mut |_| None).expect("the hollow prim bakes");
+        assert!(!shot.container, "a hollow shape does not fill its bounds");
         // Glass shows the interior: a translucent face contains nothing.
         let mut glass = faces.clone();
         glass.faces[0].color[3] = 0.5;

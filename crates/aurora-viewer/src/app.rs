@@ -4573,7 +4573,7 @@ impl App {
     fn preview_bake(&mut self, renderer: &mut Renderer, file: &std::path::Path) {
         use crate::scene::region_impostor::preview_site;
         let site = preview_site(self.world.agent.position);
-        match std::fs::read(file)
+        match crate::cache::read(file)
             .ok()
             .and_then(|bytes| self.scene.region_impostor.preview_payload(renderer, &bytes, site))
         {
@@ -14154,7 +14154,7 @@ impl App {
                 && let Some(path) = crate::demo::impostor_preview_claim()
             {
                 let offset = Vec3::from(crate::demo::IMPOSTOR_PREVIEW_OFFSET);
-                match std::fs::read(&path)
+                match crate::cache::read(&path)
                     .ok()
                     .and_then(|bytes| self.scene.region_impostor.preview_payload(&mut gfx.renderer, &bytes, offset))
                 {
