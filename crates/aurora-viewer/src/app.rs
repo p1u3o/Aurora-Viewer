@@ -14247,6 +14247,9 @@ impl App {
             self.scene.rez.enabled = rez_env.unwrap_or(!self.settings.classic_rez_effect && !self.settings.reduce_motion);
             self.scene.rez.log = self.demo;
             let covered = matches!(self.screen, Screen::Loading { .. }) || self.tp_overlay.as_ref().is_some_and(|o| o.end.is_none());
+            self.scene
+                .region_impostor
+                .update_arrivals(&mut gfx.renderer, &cull, self.scene.rez.enabled, covered, effects_now());
             self.scene.update_rez(&mut gfx.renderer, &self.world, &cull, covered, effects_now());
             // the demo avatars have no real bakes: no clouds offline unless
             // AURORA_DEMO_CLOUD is set

@@ -113,6 +113,43 @@ struct ImpostorGpu {
     /// and never saw drop. It stays while it is in range instead of going
     /// with the next sync.
     cached: bool,
+    bottom: f32,
+    height: f32,
+    arrival: Arrival,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Arrival {
+    Pending,
+    Hologram(Instant, u32),
+    Sweep(Instant, u32),
+    Done,
+}
+
+/// Use the same grid and sweep as other arriving world geometry. A cached
+/// region starts only once it can actually be seen outside a loading screen.
+fn arrival_value(phase: &mut Arrival, enabled: bool, visible: bool, now: Instant, ms: u32, bottom: f32, height: f32) -> [u32; 4] {
+    use super::rez::{record_value, sweep_for};
+    use aurora_render::rez_mode;
+
+    if !enabled {
+        *phase = Arrival::Done;
+    }
+    match *phase {
+        Arrival::Pending if visible => *phase = Arrival::Hologram(now, ms),
+        Arrival::Hologram(start, _) if now.saturating_duration_since(start) >= Duration::from_millis(300) => {
+            *phase = Arrival::Sweep(now, ms);
+        }
+        Arrival::Sweep(start, _) if now.saturating_duration_since(start) >= sweep_for(height) + Duration::from_millis(60) => {
+            *phase = Arrival::Done;
+        }
+        _ => {}
+    }
+    match *phase {
+        Arrival::Hologram(_, start) => record_value(rez_mode::HOLOGRAM, start, Duration::ZERO, bottom, height),
+        Arrival::Sweep(_, start) => record_value(rez_mode::SWEEP, start, sweep_for(height), bottom, height),
+        Arrival::Pending | Arrival::Done => [0; 4],
+    }
 }
 
 /// Handle for the one-off preview impostor: never a real region (grid
@@ -329,6 +366,8 @@ impl RegionImpostors {
             }
         };
         let (center, radius) = mesh_bounds(mesh)?;
+        let bottom = mesh.verts.iter().map(|v| v.pos[2]).fold(f32::INFINITY, f32::min);
+        let top = mesh.verts.iter().map(|v| v.pos[2]).fold(f32::NEG_INFINITY, f32::max);
         let mips = build_mips(tex_side, tex_side, rgba, mip_levels(tex_side));
         let levels = mips
             .iter()
@@ -355,7 +394,30 @@ impl RegionImpostors {
             center,
             radius,
             cached,
+            bottom,
+            height: (top - bottom).max(0.05),
+            arrival: Arrival::Pending,
         })
+    }
+
+    pub fn update_arrivals(&mut self, renderer: &mut Renderer, view: &CullView, enabled: bool, covered: bool, now: Instant) {
+        let ms = renderer.anim_clock().ms(now);
+        for impostor in self.gpu.values_mut() {
+            let Some(offset) = impostor.offset else { continue };
+            let center = impostor.center + offset;
+            let visible =
+                !covered && in_range(center, view.eye, impostor.radius, self.range) && view.sphere_visible(center, impostor.radius);
+            let value = arrival_value(
+                &mut impostor.arrival,
+                enabled,
+                visible,
+                now,
+                ms,
+                impostor.bottom + offset.z,
+                impostor.height,
+            );
+            renderer.records.set_rez(impostor.record, value);
+        }
     }
 
     /// Show a sealed cache file's mesh at `offset`: the demo file preview
@@ -674,6 +736,27 @@ impl RegionImpostors {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn arrival_waits_for_visibility_and_respects_disabled_effects() {
+        use super::{Arrival, arrival_value};
+        use aurora_render::rez_mode;
+        use std::time::{Duration, Instant};
+
+        let now = Instant::now();
+        let mut phase = Arrival::Pending;
+        assert_eq!(arrival_value(&mut phase, true, false, now, 10, 4.0, 10.0), [0; 4]);
+        let grid = arrival_value(&mut phase, true, true, now, 10, 4.0, 10.0);
+        assert_eq!(grid[1] & 0xff, rez_mode::HOLOGRAM);
+        let sweep = arrival_value(&mut phase, true, true, now + Duration::from_millis(300), 310, 4.0, 10.0);
+        assert_eq!(sweep[1] & 0xff, rez_mode::SWEEP);
+        assert_eq!(
+            arrival_value(&mut phase, true, true, now + Duration::from_secs(2), 2010, 4.0, 10.0),
+            [0; 4]
+        );
+        let mut disabled = Arrival::Pending;
+        assert_eq!(arrival_value(&mut disabled, false, true, now, 10, 4.0, 10.0), [0; 4]);
+        assert_eq!(arrival_value(&mut disabled, true, true, now, 10, 4.0, 10.0), [0; 4]);
+    }
     use super::*;
 
     #[test]
