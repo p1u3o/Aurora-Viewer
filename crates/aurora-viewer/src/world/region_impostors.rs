@@ -743,6 +743,29 @@ fn take_u16(bytes: &[u8], at: usize) -> Option<u16> {
 /// of the file, decoded once when the region is loaded. Positions quantize
 /// to ~4 mm on a 256 m region; colours ride through exactly.
 pub fn encode_mesh(mesh: &BakedMesh) -> Vec<u8> {
+    use std::io::Write;
+
+    let raw = encode_mesh_raw(mesh);
+    // Colour-only payloads already have a small legacy representation.
+    if mesh.atlas.is_none() || raw.len() > 32 * 1024 * 1024 {
+        return raw;
+    }
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    if encoder.write_all(&raw).is_ok()
+        && let Ok(compressed) = encoder.finish()
+        && compressed.len() + 5 < raw.len()
+        && let Ok(length) = u32::try_from(raw.len())
+    {
+        let mut out = Vec::with_capacity(compressed.len() + 5);
+        out.push(5);
+        put_u32(&mut out, length);
+        out.extend_from_slice(&compressed);
+        return out;
+    }
+    raw
+}
+
+fn encode_mesh_raw(mesh: &BakedMesh) -> Vec<u8> {
     let Some(atlas) = mesh.atlas.as_ref() else {
         return encode_v2(mesh);
     };
@@ -839,6 +862,30 @@ pub fn decode_mesh(bytes: &[u8]) -> Option<BakedMesh> {
     match bytes.first() {
         Some(2) => decode_v2(bytes),
         Some(4) => decode_v4(bytes),
+        Some(5) => {
+            use std::io::Read;
+
+            // Bound decompression before allocating or handing data to a
+            // legacy decoder. Current bakes are well below this limit.
+            const MAX_PAYLOAD: usize = 32 * 1024 * 1024;
+            let len = take_u32(bytes, 1)? as usize;
+            if len == 0 || len > MAX_PAYLOAD {
+                return None;
+            }
+            let mut raw = Vec::with_capacity(len);
+            flate2::read::ZlibDecoder::new(bytes.get(5..)?)
+                .take(len as u64 + 1)
+                .read_to_end(&mut raw)
+                .ok()?;
+            if raw.len() != len {
+                return None;
+            }
+            match raw.first() {
+                Some(3) => decode_v3(&raw),
+                Some(4) => decode_v4(&raw),
+                _ => None,
+            }
+        }
         Some(v) if *v == PAYLOAD_VERSION => decode_v3(bytes),
         _ => None,
     }
@@ -921,6 +968,14 @@ fn decode_v3(bytes: &[u8]) -> Option<BakedMesh> {
         return None;
     }
     let (lo, hi, mut at, verts, indices) = decode_head(bytes)?;
+    if at
+        .checked_add(verts.checked_mul(16)?)?
+        .checked_add(indices.checked_mul(4)?)?
+        .checked_add(2)?
+        > bytes.len()
+    {
+        return None;
+    }
     let mut mesh = BakedMesh {
         verts: Vec::with_capacity(verts),
         indices: Vec::with_capacity(indices),
@@ -973,6 +1028,14 @@ fn decode_v4(bytes: &[u8]) -> Option<BakedMesh> {
         return None;
     }
     let (lo, hi, mut at, verts, indices) = decode_head(bytes)?;
+    if at
+        .checked_add(verts.checked_mul(16)?)?
+        .checked_add(indices.checked_mul(4)?)?
+        .checked_add(2)?
+        > bytes.len()
+    {
+        return None;
+    }
     let mut mesh = BakedMesh {
         verts: Vec::with_capacity(verts),
         indices: Vec::with_capacity(indices),
@@ -3907,7 +3970,7 @@ mod baker_tests {
             indices: Vec::new(),
             atlas: Some(BakedAtlas { side, rgba }),
         };
-        let payload = encode_mesh(&mesh);
+        let payload = encode_mesh_raw(&mesh);
         assert_eq!(payload[0], 4, "BC7 atlas");
         let back = decode_mesh(&payload).expect("decodes");
         let atlas = back.atlas.expect("an atlas");
@@ -3921,6 +3984,24 @@ mod baker_tests {
     }
 
     #[test]
+    fn compressed_payload_round_trips_and_refuses_bad_sizes() {
+        let req = test_request(32, 21.0, vec![test_box(3.0, [0.0, 1.0, 0.0, 1.0])]);
+        let (region, _) = bake(&req, BakeParams::default()).expect("a bake");
+        let mesh = decode_mesh(&region.payload).expect("compressed bake decodes");
+        let raw = encode_mesh_raw(&mesh);
+        let compressed = encode_mesh(&mesh);
+        assert_eq!(compressed[0], 5);
+        assert!(compressed.len() < raw.len());
+        assert_close(&decode_mesh(&compressed).expect("round trip"), &mesh);
+        let mut oversized = compressed.clone();
+        oversized[1..5].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_mesh(&oversized).is_none());
+        let mut truncated = compressed;
+        truncated.truncate(truncated.len() / 2);
+        assert!(decode_mesh(&truncated).is_none());
+    }
+
+    #[test]
     fn the_payload_round_trips_and_refuses_foreign_bytes() {
         let req = test_request(32, 21.0, vec![test_box(3.0, [0.0, 1.0, 0.0, 1.0])]);
         let (region, _) = bake(&req, BakeParams::default()).expect("a bake");
@@ -3929,11 +4010,9 @@ mod baker_tests {
         let side = mesh.atlas.as_ref().expect("an atlas").side as usize;
         // 16 bytes a vertex, then the BC7 atlas (a byte a texel) after the
         // indices: the version 4 layout a fresh bake writes.
-        assert_eq!(region.payload[0], 4, "fresh bakes carry a BC7 atlas");
-        assert_eq!(
-            region.payload.len(),
-            33 + mesh.verts.len() * 16 + mesh.indices.len() * 4 + 2 + side * side
-        );
+        let raw = encode_mesh_raw(&mesh);
+        assert_eq!(raw[0], 4, "fresh bakes carry a BC7 atlas");
+        assert_eq!(raw.len(), 33 + mesh.verts.len() * 16 + mesh.indices.len() * 4 + 2 + side * side);
         // quantized, so compared with tolerance, not byte equality
         assert_close(&decode_mesh(&encode_mesh(&mesh)).expect("re-encodes"), &mesh);
 
@@ -3950,16 +4029,16 @@ mod baker_tests {
         let empty = BakedMesh::default();
         assert_eq!(decode_mesh(&encode_mesh(&empty)), Some(empty));
 
-        let mut wrong = region.payload.clone();
-        wrong[0] = 5;
+        let mut wrong = raw.clone();
+        wrong[0] = 6;
         assert_eq!(decode_mesh(&wrong), None, "a newer layout");
-        let mut ancient = region.payload.clone();
+        let mut ancient = raw.clone();
         ancient[0] = PAYLOAD_VERSION - 2;
         assert_eq!(decode_mesh(&ancient), None, "the float layout bakes again");
-        let mut short = region.payload.clone();
+        let mut short = raw.clone();
         short.pop();
         assert_eq!(decode_mesh(&short), None, "truncated");
-        let mut bad_index = region.payload.clone();
+        let mut bad_index = raw;
         // the counts sit after the version and the bounds, the indices
         // after the header and every vertex (16 bytes each in v3)
         let verts = u32::from_le_bytes(bad_index[25..29].try_into().expect("a count")) as usize;
