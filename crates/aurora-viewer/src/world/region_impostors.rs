@@ -2900,7 +2900,7 @@ pub fn spawn_bake_and_save(
             };
             stats.bake_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
             log::info!(
-                "region bake: baked {handle:#x}: {} triangles ({} verts), {}/{} faces textured ({} images, {} missed, {} capped, {} demoted, {} mats missed, {} blank, {} decor dropped, {} over budget, {}/{} boxed meshes, {}/{} meshes kept, {}/{} boxes kept, {} culled, {} buried, {} boxes dropped, {} ms, {} KB)",
+                "region bake: baked {handle:#x}: {} triangles ({} verts), {}/{} faces textured ({} images, {} missed, {} capped, {} demoted, {} mats missed, {} blank, {} decor dropped, {} over budget, {}/{} shapeless meshes, {}/{} meshes kept, {}/{} boxes kept, {} culled, {} buried, {} boxes dropped, {} ms, {} KB)",
                 region.triangles,
                 stats.verts,
                 stats.textured,

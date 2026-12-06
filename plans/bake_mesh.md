@@ -75,12 +75,15 @@ budget and never gets starved by the vertex cap.
   fully under the terrain, and meshes under a metre on every side (a lamp
   head, ground litter) — judged by largest extent, so thin road connectors
   stay.
-* **A failed or skipped mesh snapshot falls back to a flat box**, carries
-  the prim's TextureEntry, and is counted. `impostor debug:` splits the two
-  reasons, which need opposite fixes: *past the snapshot cap* (geometry the
-  bake's budget did not reach) and *unreadable* (the mesh file was never
-  fetched, which is what sculpts need). These boxes are the white slabs
-  that still show up; see *Open*.
+* **A mesh with no readable shape bakes nothing.** It used to fall back to a
+  flat box carrying the prim's TextureEntry; repeated mesh templates then
+  drew rows of identical white slabs, and each box spent 24 vertices of the
+  65,000-vertex budget before the objects with real geometry were emitted
+  (982 of 994 boxed meshes in one busy region were past the snapshot cap).
+  A hole reads better than a ghost. `impostor debug:` splits the two reasons,
+  which need opposite fixes: *past the snapshot cap* (geometry the bake's
+  budget did not reach) and *unreadable* (the mesh file was never fetched,
+  which is what sculpts need).
 
 ## Textures
 

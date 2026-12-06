@@ -2126,19 +2126,20 @@ impl World {
                 }
                 continue;
             }
-            // A mesh past the snapshot cap still bakes its box below: flat
-            // instead of shaped, counted for the bake report. A fallback
-            // box never contains: the mesh it stands in for may be smaller
-            // or pierced, so its box shell would swallow neighbours the
-            // real shape shows.
+            // A mesh past the snapshot cap has no geometry this bake can
+            // read. It used to get a flat box, which for the repeated mesh
+            // templates on a grid is a row of identical white slabs: they
+            // took about 24 vertices each from the 65,000-vertex budget
+            // before the real meshes were emitted. Bake nothing for them —
+            // a hole reads better than a ghost, and the space goes to the
+            // objects whose shape we do know.
             let capped_mesh = !attempted.contains(&idx) && self.objects.get(idx).is_some_and(|o| o.visual_volume().is_mesh());
-            if let Some(mut one) = region_impostors::snapshot_object(&self.objects, idx, heightmap, band, mesh_dir.as_deref(), &mut resolve)
-            {
-                if capped_mesh {
-                    one.container = false;
-                    mesh_box_fallbacks += 1;
-                    mesh_capped += 1;
-                }
+            if capped_mesh {
+                mesh_box_fallbacks += 1;
+                mesh_capped += 1;
+                continue;
+            }
+            if let Some(one) = region_impostors::snapshot_object(&self.objects, idx, heightmap, band, mesh_dir.as_deref(), &mut resolve) {
                 boxes.push(one);
             }
         }
@@ -2148,23 +2149,16 @@ impl World {
                 .and_then(|dir| region_impostors::snapshot_mesh(&self.objects, idx, heightmap, band, dir, &mut resolve, mesh_lod));
             match mesh {
                 Some(mesh) => meshes.push(mesh),
+                // The same rule as past the cap: no shape, no box.
                 None => {
-                    if let Some(mut one) =
-                        region_impostors::snapshot_object(&self.objects, idx, heightmap, band, mesh_dir.as_deref(), &mut resolve)
-                    {
-                        // A failed mesh snapshot falls back to a flat box
-                        // that never contains, for the same reason as above.
-                        one.container = false;
-                        boxes.push(one);
-                        mesh_box_fallbacks += 1;
-                        mesh_unreadable += 1;
-                    }
+                    mesh_box_fallbacks += 1;
+                    mesh_unreadable += 1;
                 }
             }
         }
         if diagnose {
             log::info!(
-                "impostor debug: {} meshes snapshotted, {} boxed: {} past the snapshot cap, {} unreadable",
+                "impostor debug: {} meshes snapshotted, {} without a shape: {} past the snapshot cap, {} unreadable",
                 meshes.len(),
                 mesh_box_fallbacks,
                 mesh_capped,
