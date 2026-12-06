@@ -526,8 +526,9 @@ pub struct BakeBox {
 /// face colour of each submesh (index-aligned, clamped to the last entry).
 /// The mesh asset id fetched the faces and never enters the payload.
 /// `images` parallels `faces`: the submesh's diffuse map as an index into
-/// the request's images, or `None` for a solid-colour cell. A mesh's bounds
-/// do not establish that its surface encloses or hides the space inside.
+/// the request's images, or `None` for a solid-colour cell. `container` is
+/// the conservative shell rule: only an opaque, non-phantom mesh whose scale
+/// box stands in for its whole surface may hide a smaller object inside.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BakeMesh {
     pub position: [f32; 3],
@@ -539,6 +540,9 @@ pub struct BakeMesh {
     pub images: Vec<Option<usize>>,
     /// Each submesh's texture repeat, parallel to `faces`.
     pub uvs: Vec<FaceUv>,
+    /// Only solid, opaque shells hide their contents: a mesh with holes or a
+    /// translucent face shows the interior, so it cannot cull it.
+    pub container: bool,
     /// Triangles of decimated geometry kept for this object: `None` takes
     /// `BakeParams::mesh_tris_per_object`, `Some` overrides it. Generated
     /// LODs (trees) size their own budget: already minimal, a shared budget
@@ -1418,6 +1422,11 @@ pub fn snapshot_mesh(
     if colors.iter().all(|c| c[3] < 1.0 / 255.0) {
         return None;
     }
+    // Only a solid, opaque shell may hide what is inside it. The scale box
+    // stands in for the surface here — an approximation, but the alternative
+    // (no mesh shells at all) lets thousands of concealed interior faces
+    // spend the vertex budget that visible nearby geometry needs.
+    let container = o.update_flags & PRIM_PHANTOM == 0 && colors.iter().all(|c| c[3] >= OPAQUE_ALPHA);
     Some(BakeMesh {
         position: pos.to_array(),
         rotation: rot.to_array(),
@@ -1426,6 +1435,7 @@ pub fn snapshot_mesh(
         faces: kept.into_iter().map(|(_, face)| face).collect(),
         images,
         uvs,
+        container,
         budget: None,
     })
 }
@@ -1494,6 +1504,7 @@ pub fn snapshot_tree(
         faces,
         images: vec![textures(species.texture)],
         uvs: vec![FaceUv::default()],
+        container: false,
         budget: Some(TREE_TRIS_PER_OBJECT),
     })
 }
@@ -1878,6 +1889,19 @@ pub fn cull_interiors(boxes: Vec<BakeBox>, meshes: Vec<BakeMesh>) -> (Vec<BakeBo
                 rotation: b.rotation,
                 scale: b.scale,
                 volume: box_volume(b),
+            });
+        }
+    }
+    // The same conservative rule for meshes: an opaque, non-phantom one can
+    // hide its interior. Without these shells the visible objects lose the
+    // vertex budget to the thousands of faces the big buildings conceal.
+    for m in &meshes {
+        if m.container && mesh_volume(m) >= MIN_CONTAINER_VOLUME {
+            shells.push(Shell {
+                position: m.position,
+                rotation: m.rotation,
+                scale: m.scale,
+                volume: mesh_volume(m),
             });
         }
     }
@@ -3332,6 +3356,7 @@ mod baker_tests {
             faces: fixture_faces(),
             images: Vec::new(),
             uvs: Vec::new(),
+            container: false,
             budget: None,
         }
     }
@@ -3350,6 +3375,7 @@ mod baker_tests {
             faces,
             images: Vec::new(),
             uvs: Vec::new(),
+            container: false,
             budget: None,
         };
         let added = push_mesh(&mut mesh, &m, 2, 3, &vec![full_cell(); m.faces.len()]);
@@ -4602,6 +4628,7 @@ mod baker_tests {
             faces: Vec::new(),
             images,
             uvs: Vec::new(),
+            container: false,
             budget: None,
         }
     }
