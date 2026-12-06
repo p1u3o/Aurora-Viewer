@@ -23,6 +23,10 @@ pub const FRESH_AGE: Duration = Duration::from_secs(15 * 60);
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SweepParams {
     pub radius_m: f32,
+    /// Leave the regions that already have a bake alone: a sweep that only
+    /// fills the holes, where one whose files are older than [`FRESH_AGE`]
+    /// refreshes them.
+    pub skip_baked: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +102,11 @@ impl RegionSweep {
 
     pub fn radius_m(&self) -> Option<f32> {
         self.params.map(|p| p.radius_m)
+    }
+
+    /// Whether this sweep leaves the regions that already have a bake alone.
+    pub fn skips_baked(&self) -> bool {
+        self.params.is_some_and(|p| p.skip_baked)
     }
 
     /// Start over any previous sweep: the regions connected now stay after.
@@ -227,10 +236,33 @@ mod tests {
         let mut sweep = RegionSweep::default();
         assert!(!sweep.is_active());
         assert_eq!(sweep.far_override(), None);
-        sweep.start(SweepParams { radius_m: 512.0 }, &[7].into_iter().collect(), now);
+        sweep.start(
+            SweepParams {
+                radius_m: 512.0,
+                skip_baked: false,
+            },
+            &[7].into_iter().collect(),
+            now,
+        );
         assert!(sweep.is_active());
         assert_eq!(sweep.far_override(), Some(512.0));
         (sweep, now)
+    }
+
+    /// A sweep that only fills the holes leaves the regions that already have
+    /// a bake; the ordinary one refreshes the files older than `FRESH_AGE`.
+    #[test]
+    fn a_sweep_says_whether_it_skips_what_is_baked() {
+        let mut sweep = RegionSweep::default();
+        assert!(!sweep.skips_baked(), "nothing running: nothing to skip");
+        let params = |skip_baked| SweepParams {
+            radius_m: 512.0,
+            skip_baked,
+        };
+        sweep.start(params(true), &HashSet::new(), Instant::now());
+        assert!(sweep.skips_baked());
+        sweep.start(params(false), &HashSet::new(), Instant::now());
+        assert!(!sweep.skips_baked(), "a refresh sweep bakes everything");
     }
 
     #[test]
@@ -309,7 +341,14 @@ mod tests {
         sweep.note_settled(8);
         sweep.note_distance(8, 100.0);
         sweep.note_disconnected(8);
-        sweep.start(SweepParams { radius_m: 1024.0 }, &[7, 8].into_iter().collect(), now);
+        sweep.start(
+            SweepParams {
+                radius_m: 1024.0,
+                skip_baked: false,
+            },
+            &[7, 8].into_iter().collect(),
+            now,
+        );
         assert_eq!(sweep.far_override(), Some(1024.0));
         assert!(sweep.opened_handles().is_empty(), "both preexisting now");
         assert!(sweep.pending_disconnect().is_empty());
@@ -354,7 +393,14 @@ mod tests {
         // distances run nearest first
         let mut sweep2 = RegionSweep::default();
         let t = Instant::now();
-        sweep2.start(SweepParams { radius_m: 512.0 }, &[11].into_iter().collect(), t);
+        sweep2.start(
+            SweepParams {
+                radius_m: 512.0,
+                skip_baked: false,
+            },
+            &[11].into_iter().collect(),
+            t,
+        );
         sweep2.note_connected(12, t);
         sweep2.note_connected(13, t);
         sweep2.note_distance(13, 10.0);

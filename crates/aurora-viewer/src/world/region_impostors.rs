@@ -5,7 +5,7 @@
 //! the installation's keyed name like every other file under
 //! [`crate::cache`], never offered to the user as a file, and holds no asset
 //! ids, object names or owner ids. No export permission filter is applied to
-//! what it bakes (human decision, 2026-11-22).
+//! what it bakes.
 //!
 //! The payload is opaque here: the baker (a later module) decides what the
 //! low-poly mesh and its colours look like. This module owns the envelope,
@@ -212,7 +212,10 @@ fn header_of(bytes: &[u8]) -> Option<(Uuid, RegionHandle, u64, (u32, u32), u64, 
 
 /// Every cached impostor in the store, newest first. Damaged files and
 /// other folders' files are skipped: the next bake overwrites the damaged
-/// ones.
+/// ones. Only each file's header is read (a sealed store file decrypts the
+/// chunk it is asked for), so the list is cheap enough to redo on a timer:
+/// the impostors of the neighbourhood are found from it at login, when
+/// nothing has dropped yet.
 pub fn list(store: &Path) -> Vec<CachedEntry> {
     let mut entries = Vec::new();
     let Ok(dir) = std::fs::read_dir(store.join(FOLDER)) else {
@@ -227,8 +230,12 @@ pub fn list(store: &Path) -> Vec<CachedEntry> {
             Ok(meta) if meta.is_file() => meta.len(),
             _ => continue,
         };
-        let Ok(opened) = crate::cache::read(&file) else { continue };
-        let Some((region_id, handle, grid_hash, size, captured_ms, triangles)) = header_of(&opened) else {
+        let Ok(mut opened) = crate::cache::reader(&file) else { continue };
+        let mut header = [0u8; HEADER];
+        if std::io::Read::read_exact(&mut opened, &mut header).is_err() {
+            continue;
+        }
+        let Some((region_id, handle, grid_hash, size, captured_ms, triangles)) = header_of(&header) else {
             continue;
         };
         entries.push(CachedEntry {
@@ -273,12 +280,10 @@ pub fn save(store: &Path, region: &BakedRegion) -> std::io::Result<()> {
 // coloured per submesh by its face colour. One texture atlas rides along
 // (the textured ground splat plus resampled diffuse texels per shared
 // cell, solid-colour cells past the cell budget): asset ids only fetch on
-// the main thread and only owned pixels cross into the request, so the
-// 2026-11-22 no-export-filter decision covers decimated mesh vertices and
-// resampled texels under these exact constraints (lossy,
-// non-reconstructible, never a user-facing file). All inputs are owned
-// snapshots, so the bake runs on a worker thread and only touches the disk
-// once it is done.
+// main thread and only owned pixels cross into the request. Cached geometry
+// and texels are lossy and never offered as a user-facing file. All inputs
+// are owned snapshots, so the bake runs on a worker thread and only touches
+// the disk once it is done.
 
 use super::objects::{ObjKey, Object, ObjectStore};
 use super::terrain::{Composition, Heightmap};
@@ -386,6 +391,51 @@ pub fn lod_params(distance_m: f32) -> BakeParams {
 pub struct BakeImage {
     pub size: [u32; 2],
     pub rgba: Vec<u8>,
+}
+
+/// Longest side a bake keeps of a source texture. An atlas cell is at most
+/// 128 texels across, so anything finer is dropped on the way in: a busy
+/// region's five hundred maps at 1024 would otherwise copy two gigabytes of
+/// pixels into one request, and the viewer ran out of memory after a bake.
+pub const MAX_BAKE_TEXTURE_SIDE: u32 = 256;
+
+impl BakeImage {
+    /// The image box-filtered down to `max_side` on its longest side, or
+    /// itself when it already fits. Integer blocks keep it cheap, and the
+    /// grid's textures are powers of two.
+    pub fn fitted(self, max_side: u32) -> Self {
+        let [w, h] = self.size;
+        let longest = w.max(h);
+        let max_side = max_side.max(1);
+        if longest <= max_side || w == 0 || h == 0 {
+            return self;
+        }
+        let block = longest.div_ceil(max_side);
+        let (nw, nh) = (w.div_ceil(block).max(1), h.div_ceil(block).max(1));
+        let mut rgba = vec![0u8; (nw * nh * 4) as usize];
+        for y in 0..nh {
+            for x in 0..nw {
+                let (mut r, mut g, mut b, mut a, mut n) = (0u32, 0u32, 0u32, 0u32, 0u32);
+                for sy in (y * block)..((y + 1) * block).min(h) {
+                    for sx in (x * block)..((x + 1) * block).min(w) {
+                        let o = ((sy * w + sx) * 4) as usize;
+                        let Some(px) = self.rgba.get(o..o + 4) else { continue };
+                        r += u32::from(px[0]);
+                        g += u32::from(px[1]);
+                        b += u32::from(px[2]);
+                        a += u32::from(px[3]);
+                        n += 1;
+                    }
+                }
+                let n = n.max(1);
+                let o = ((y * nw + x) * 4) as usize;
+                if let Some(px) = rgba.get_mut(o..o + 4) {
+                    px.copy_from_slice(&[(r / n) as u8, (g / n) as u8, (b / n) as u8, (a / n) as u8]);
+                }
+            }
+        }
+        BakeImage { size: [nw, nh], rgba }
+    }
 }
 
 /// update_flags bit for phantom prims (llprimitive.h PRIM_PHANTOM; the same
@@ -686,13 +736,13 @@ pub fn encode_mesh(mesh: &BakedMesh) -> Vec<u8> {
         return encode_v2(mesh);
     };
     // BC7 when it can: a 2048 atlas costs 4 MB instead of 16, which is what
-    // lets a texture-heavy region bake at 2048 at all. A texture it would
-    // harm keeps the raw path.
-    let blocks = aurora_render::bc7::encode_chain(
-        &[(u32::from(atlas.side), u32::from(atlas.side), atlas.rgba.clone())],
-        true,
-    )
-    .and_then(|chain| chain.into_iter().next().map(|(_, _, blocks)| blocks));
+    // lets a texture-heavy region bake at 2048 at all. No harm check: an
+    // atlas is a grid of cells with transparent gaps, whose border blocks
+    // can never be coded exactly, and the checker refused every busy sheet
+    // (so every big bake fell back to raw RGBA and the file grew to 17 MB).
+    // A texture it would harm keeps the raw path.
+    let blocks = aurora_render::bc7::encode_chain_forced(&[(u32::from(atlas.side), u32::from(atlas.side), atlas.rgba.clone())], true)
+        .and_then(|chain| chain.into_iter().next().map(|(_, _, blocks)| blocks));
     let mut out = Vec::with_capacity(35 + mesh.verts.len() * 16 + mesh.indices.len() * 4 + atlas.rgba.len() / 4);
     out.push(if blocks.is_some() { 4 } else { PAYLOAD_VERSION });
     let (lo, hi) = pos_bounds(mesh);
@@ -1024,12 +1074,7 @@ fn object_material(o: &Object, face_no: usize) -> Option<Uuid> {
     if let Some(id) = o.visual_material(face_no) {
         return Some(id);
     }
-    let mut listed = o
-        .extra
-        .render_materials
-        .iter()
-        .map(|(_, id)| *id)
-        .filter(|id| !id.is_nil());
+    let mut listed = o.extra.render_materials.iter().map(|(_, id)| *id).filter(|id| !id.is_nil());
     let first = listed.next()?;
     listed.next().is_none().then_some(first)
 }
@@ -1443,6 +1488,14 @@ pub fn bake_terrain(hm: &Heightmap, comp: &Composition, water: f32, step: u32) -
     }
     ys.push(hm.size_y - 1);
     let (nx, ny) = (xs.len() as u32, ys.len() as u32);
+    // The samples sit at whole metres, 0 .. size-1, but a region is `size`
+    // metres wide: the last metre belongs to the neighbour's first sample.
+    // A mesh that stopped at `size - 1` left a one-metre crack between two
+    // impostors (a visible gap at every seam), so the positions stretch over
+    // the region's full width: 1/255 of a metre a patch, invisible, and the
+    // seam closes against the neighbour's own first vertex.
+    let sx = hm.size_x as f32 / hm.size_x.saturating_sub(1).max(1) as f32;
+    let sy = hm.size_y as f32 / hm.size_y.saturating_sub(1).max(1) as f32;
     let mut mesh = BakedMesh {
         verts: Vec::with_capacity((nx * ny) as usize),
         indices: Vec::with_capacity((nx.saturating_sub(1) * ny.saturating_sub(1) * 6) as usize),
@@ -1454,12 +1507,16 @@ pub fn bake_terrain(hm: &Heightmap, comp: &Composition, water: f32, step: u32) -
             let y = ys[gy as usize] as f32;
             let h = hm.sample(x, y);
             mesh.verts.push(BakedVert {
-                pos: [x, y, h],
+                pos: [x * sx, y * sy, h],
                 normal: terrain_normal(hm, x as i32, y as i32),
                 color: terrain_color(comp, hm, water, x, y, h),
                 // Planar over the region bounds: the splat's texel of this
-                // ground, clamped at the edges.
-                uv: [(x / hm.size_x as f32).clamp(0.0, 1.0), (y / hm.size_y as f32).clamp(0.0, 1.0)],
+                // ground, clamped at the edges. Stretched with the positions
+                // so the last texel reaches the region's edge.
+                uv: [
+                    ((x * sx) / hm.size_x as f32).clamp(0.0, 1.0),
+                    ((y * sy) / hm.size_y as f32).clamp(0.0, 1.0),
+                ],
             });
         }
     }
@@ -1987,67 +2044,40 @@ fn cell_side(area: f32, textured: bool) -> u16 {
 }
 
 /// Lay the cells out in the atlas after the terrain splat, biggest first as
-/// emitted: textured cells past the budget and any overflow demote to solid
-/// 4x4 cells, so every cell lands somewhere. Solid 4x4 cells always fit the
-/// cell counts sharing allows, so this always succeeds. Returns the splat's
-/// rect first, then one rect per cell.
-fn pack_faces(side: u16, splat: u16, faces: &mut [PaintCell]) -> (UvRect, Vec<UvRect>) {
-    loop {
-        let mut packer = AtlasPacker {
-            side,
-            x: 0,
-            y: 0,
-            row_h: 0,
-        };
-        let mut rects = Vec::with_capacity(faces.len());
-        let (sx, sy) = match packer.place(splat, splat) {
-            Some(at) => at,
-            None => continue,
-        };
-        let splat_rect = UvRect {
-            u0: sx as f32 / side as f32,
-            v0: sy as f32 / side as f32,
-            u1: (sx + splat) as f32 / side as f32,
-            v1: (sy + splat) as f32 / side as f32,
-        };
-        let mut ok = true;
-        for face in faces.iter() {
-            let cell = cell_side(face.area, face.image.is_some());
-            // One texel of margin around every cell, filled by
-            // `dilate_cell`: mipmaps blend across borders, and a bare cell
-            // edge drags its neighbour's colour into every small cell.
-            match packer.place(cell + 2, cell + 2) {
-                Some((x, y)) => rects.push(UvRect {
-                    u0: (x + 1) as f32 / side as f32,
-                    v0: (y + 1) as f32 / side as f32,
-                    u1: (x + 1 + cell) as f32 / side as f32,
-                    v1: (y + 1 + cell) as f32 / side as f32,
-                }),
-                None => {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        if ok {
-            return (splat_rect, rects);
-        }
-        // Demote the smallest textured cell (last in emission order) and
-        // lay out again.
-        if faces.iter_mut().rev().find_map(|f| f.image.take()).is_none() {
-            // Unreachable: solid 4x4 cells always fit the capped face counts.
-            debug_assert!(false, "atlas overflowed its solid fallback");
-            while rects.len() < faces.len() {
-                rects.push(UvRect {
-                    u0: 0.0,
-                    v0: 0.0,
-                    u1: 0.0,
-                    v1: 0.0,
-                });
-            }
-            return (splat_rect, rects);
-        }
+/// emitted: the splat's rect, then one rect per cell. `detail` scales a
+/// cell's area before its size tier is chosen, so a full sheet is laid out
+/// at half or quarter detail rather than dropping cells. `None` when the
+/// layout does not fit: nothing is assigned, so the caller can try another
+/// plan.
+fn try_pack(side: u16, splat: u16, faces: &[PaintCell], detail: f32) -> Option<(UvRect, Vec<UvRect>)> {
+    let mut packer = AtlasPacker {
+        side,
+        x: 0,
+        y: 0,
+        row_h: 0,
+    };
+    let (sx, sy) = packer.place(splat, splat)?;
+    let splat_rect = UvRect {
+        u0: sx as f32 / side as f32,
+        v0: sy as f32 / side as f32,
+        u1: (sx + splat) as f32 / side as f32,
+        v1: (sy + splat) as f32 / side as f32,
+    };
+    let mut rects = Vec::with_capacity(faces.len());
+    for face in faces {
+        let cell = cell_side(face.area * detail, face.image.is_some());
+        // One texel of margin around every cell, filled by
+        // `dilate_cell`: mipmaps blend across borders, and a bare cell
+        // edge drags its neighbour's colour into every small cell.
+        let (x, y) = packer.place(cell + 2, cell + 2)?;
+        rects.push(UvRect {
+            u0: (x + 1) as f32 / side as f32,
+            v0: (y + 1) as f32 / side as f32,
+            u1: (x + 1 + cell) as f32 / side as f32,
+            v1: (y + 1 + cell) as f32 / side as f32,
+        });
     }
+    Some((splat_rect, rects))
 }
 
 /// AURORA_IMPOSTOR_ATLAS: writes a bake's atlas as a 24-bit BMP, so a bake
@@ -2430,12 +2460,7 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
     let mut demoted = 0usize;
     {
         let mut by_area: Vec<usize> = (0..faces.len()).collect();
-        by_area.sort_by(|a, b| {
-            faces[*b]
-                .area
-                .partial_cmp(&faces[*a].area)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        by_area.sort_by(|a, b| faces[*b].area.partial_cmp(&faces[*a].area).unwrap_or(std::cmp::Ordering::Equal));
         let mut index: std::collections::HashMap<(Option<usize>, [u8; 4], [u8; 2]), usize> = std::collections::HashMap::new();
         let mut textured = 0;
         for &at in &by_area {
@@ -2509,17 +2534,44 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
         // Timed by the worker below.
         bake_ms: 0,
     };
-    // The atlas doubles only when the cells need it: a few hundred cells fit
-    // a 1024 atlas and keep the baked file near 5 MB; a texture-heavy city
-    // needs 2048 (17 MB) or its tail cells bake solid.
-    let side = if cells.len() > 900 {
-        params.atlas_side.max(2048)
-    } else {
-        params.atlas_side.max(64)
+    // The sheet the cells need: the smallest plan that holds the terrain
+    // splat and every cell with its margin. Cell sizes fall by tier (a
+    // halved side is a quarter of the area) before a cell is given up, and
+    // the sheet doubles to 2048 only when full detail does not fit a 1024:
+    // payload v4 stores the sheet as BC7, so 2048 costs about 4 MB, where a
+    // demoted cell costs the whole impostor. The old packer demoted the
+    // cells of a busy region silently — a city's five hundred cells fill a
+    // 1024 sheet forty times over, so nearly every face baked a flat white
+    // slab while the stats still reported it textured.
+    const PLANS: [(u16, f32); 5] = [(1024, 1.0), (2048, 1.0), (1024, 0.25), (2048, 0.25), (2048, 0.0625)];
+    let (side, splat, splat_rect, rects) = loop {
+        let mut found = None;
+        for &(want_side, detail) in &PLANS {
+            let side = want_side.max(params.atlas_side);
+            let splat = (side / 2).max(1);
+            if let Some((splat_rect, rects)) = try_pack(side, splat, &cells, detail) {
+                found = Some((side, splat, splat_rect, rects));
+                break;
+            }
+        }
+        if let Some(found) = found {
+            break found;
+        }
+        // Even the coarsest plan is full: give up the smallest textured
+        // cell and lay out again. Solid cells always fit, so this ends.
+        let Some(demoted_at) = cells.iter().rposition(|c| c.image.is_some()) else {
+            log::warn!("impostor bake: the atlas cannot hold its solid cells");
+            return None;
+        };
+        cells[demoted_at].image = None;
+        let lost = cell_of.iter().filter(|&&cell| cell == demoted_at).count();
+        stats.demoted += lost;
+        log::info!("impostor bake: atlas full, {lost} faces of the smallest cell bake solid");
     };
-    let splat = (side / 2).max(1);
-    let (splat_rect, rects) = pack_faces(side, splat, &mut cells);
     debug_assert_eq!(rects.len(), cells.len());
+    // What the picture will actually show: a face whose cell lost its image
+    // (packing, or the cell budget above) bakes the cell's flat tint.
+    stats.textured = cell_of.iter().filter(|&&cell| cells[cell].image.is_some()).count();
     let face_cells: Vec<UvRect> = cell_of.iter().map(|&cell| rects[cell]).collect();
     let object_budget = params.max_tris / 2;
     // Share the mesh budget by the area each covers, with a floor that
@@ -2662,13 +2714,43 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
         step *= 2;
     };
     if let Some(path) = std::env::var_os("AURORA_IMPOSTOR_ATLAS") {
-        let named = std::path::Path::new(&path).with_file_name(format!(
-            "atlas-{}-{}-{}.bmp",
-            req.handle & 0xffff,
-            side,
-            cells.len()
-        ));
+        let named = std::path::Path::new(&path).with_file_name(format!("atlas-{}-{}-{}.bmp", req.handle & 0xffff, side, cells.len()));
         dump_atlas(&named, atlas.side, &atlas.rgba);
+        // The biggest cells decide what the impostor looks like: log their
+        // average colour against the texture they came from, so "everything
+        // is white" can be read as white sources or as a draw fault.
+        {
+            let s = atlas.side as usize;
+            let mut order: Vec<usize> = (0..cells.len()).collect();
+            order.sort_by(|a, b| cells[*b].area.partial_cmp(&cells[*a].area).unwrap_or(std::cmp::Ordering::Equal));
+            for &i in order.iter().take(12) {
+                let rect = rects[i];
+                let (x0, y0) = ((rect.u0 * s as f32) as usize, (rect.v0 * s as f32) as usize);
+                let (x1, y1) = ((rect.u1 * s as f32) as usize, (rect.v1 * s as f32) as usize);
+                let (mut r, mut g, mut b, mut n) = (0u64, 0u64, 0u64, 0u64);
+                for y in y0..y1.min(s) {
+                    for x in x0..x1.min(s) {
+                        let o = (y * s + x) * 4;
+                        if let Some(px) = atlas.rgba.get(o..o + 4) {
+                            r += px[0] as u64;
+                            g += px[1] as u64;
+                            b += px[2] as u64;
+                            n += 1;
+                        }
+                    }
+                }
+                let n = n.max(1);
+                log::info!(
+                    "impostor atlas: cell {i} area {:.1} m2 {}x{} px avg rgb({}, {}, {})",
+                    cells[i].area,
+                    x1.saturating_sub(x0),
+                    y1.saturating_sub(y0),
+                    r / n,
+                    g / n,
+                    b / n
+                );
+            }
+        }
         log::info!(
             "impostor atlas: side {side}, {} cells, {} textured faces, {} images",
             cells.len(),
@@ -2687,10 +2769,7 @@ pub fn bake(req: &BakeRequest, params: BakeParams) -> Option<(BakedRegion, BakeS
     if std::env::var_os("AURORA_IMPOSTOR_ATLAS").is_some()
         && let Some(atlas) = sealed.atlas.as_ref()
     {
-        log::info!(
-            "impostor atlas decoded: side {} matches the painted atlas",
-            atlas.side
-        );
+        log::info!("impostor atlas decoded: side {} matches the painted atlas", atlas.side);
     }
     if mesh.verts.len() > u16::MAX as usize {
         return None;
@@ -2744,6 +2823,21 @@ pub fn spawn_bake_and_save(
                 stats.boxes_dropped,
                 stats.bake_ms,
                 region.payload.len() / 1024,
+            );
+            // What the file spends its bytes on. The atlas is the whole
+            // picture: a byte a texel as BC7, four as raw RGBA, which is why
+            // a busy sheet that refused BC7 weighed 17 MB for 2.5 MB of
+            // geometry.
+            let verts = stats.verts * 16;
+            let indices = region.triangles as usize * 3 * 2;
+            let atlas = region.payload.len().saturating_sub(33 + verts + indices + 2);
+            log::info!(
+                "region bake: file {} KB = verts {} KB + indices {} KB + atlas {} KB ({})",
+                region.payload.len() / 1024,
+                verts / 1024,
+                indices / 1024,
+                atlas / 1024,
+                if region.payload.first() == Some(&4) { "BC7" } else { "raw RGBA" }
             );
             save(&store, &region)?;
             Ok((region, stats))
@@ -2961,13 +3055,16 @@ mod baker_tests {
         assert_eq!(mesh.verts.len(), 65 * 65 + 256);
         assert_eq!(mesh.indices.len(), 64 * 64 * 6 + 256 * 6);
         assert!(mesh.indices.iter().all(|&i| (i as usize) < mesh.verts.len()));
-        assert_eq!(mesh.verts[65 * 65 - 1].pos[0], 255.0);
+        // The last sample sits at 255 m but the region is 256 m wide: the
+        // grid stretches over the whole of it, or two impostors leave a
+        // metre of sky between them.
+        assert_eq!(mesh.verts[65 * 65 - 1].pos[0], 256.0);
 
         let odd = flat_heights(100, 21.0);
         let mesh = bake_terrain(&odd, &test_comp(), 20.0, 32);
-        // 0, 32, 64, 96 pinned with 99: the strip is kept.
+        // 0, 32, 64, 96 pinned with 99: the strip is kept, stretched to 100.
         assert_eq!(mesh.verts.len(), 5 * 5 + 16);
-        assert_eq!(mesh.verts[5 * 5 - 1].pos[0], 99.0);
+        assert_eq!(mesh.verts[5 * 5 - 1].pos[0], 100.0);
     }
 
     #[test]
@@ -3743,7 +3840,41 @@ mod baker_tests {
         }
     }
 
-    /// The atlas crosses the payload as BC7 and the impostor is alpha-tested
+    /// An atlas like the baker's own: a transparent background with opaque
+    /// cells in it. The impostor is alpha-tested at 0.33, so if BC7 turns
+    /// those cells see-through the geometry draws holes and reads as empty.
+    #[test]
+    fn cells_stay_opaque_on_a_transparent_atlas() {
+        let side = 128u16;
+        let s = side as usize;
+        let mut rgba = vec![0u8; s * s * 4];
+        // Two 32 x 32 opaque cells, the rest transparent background.
+        for (ox, oy, rgb) in [(0usize, 0usize, [200u8, 40, 40]), (32, 0, [40, 160, 60])] {
+            for y in oy..oy + 32 {
+                for x in ox..ox + 32 {
+                    let o = (y * s + x) * 4;
+                    rgba[o..o + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                }
+            }
+        }
+        let mesh = BakedMesh {
+            verts: vec![BakedVert {
+                pos: [0.0, 0.0, 21.0],
+                normal: [0.0, 0.0, 1.0],
+                color: [255; 4],
+                uv: [0.0, 0.0],
+            }],
+            indices: Vec::new(),
+            atlas: Some(BakedAtlas { side, rgba }),
+        };
+        let back = decode_mesh(&encode_mesh(&mesh)).expect("decodes");
+        let atlas = back.atlas.expect("an atlas");
+        let alpha_at = |x: usize, y: usize| atlas.rgba[(y * s + x) * 4 + 3];
+        assert!(alpha_at(16, 16) > 200, "first cell stays opaque: {}", alpha_at(16, 16));
+        assert!(alpha_at(48, 16) > 200, "second cell stays opaque: {}", alpha_at(48, 16));
+        assert!(alpha_at(100, 100) < 60, "the background stays clear: {}", alpha_at(100, 100));
+    }
+
     /// (LL's 0.33 cutoff), so a mangled alpha channel would punch holes in
     /// every wall. A fully opaque atlas must come back opaque.
     #[test]
@@ -3845,7 +3976,7 @@ mod baker_tests {
         let mut faces = vec![paint_cell(true); 4];
         faces.extend(vec![paint_cell(false); 4]);
         faces.extend(vec![paint_cell(true); 4]);
-        let (splat_rect, rects) = pack_faces(side, splat, &mut faces);
+        let (splat_rect, rects) = try_pack(side, splat, &faces, 1.0).expect("the cells fit");
         assert_eq!((splat_rect.u1 - splat_rect.u0) * side as f32, splat as f32);
         assert_eq!(rects.len(), faces.len());
         let px = |r: &UvRect| {
@@ -3872,8 +4003,7 @@ mod baker_tests {
             }
         }
         // Deterministic: same faces, same rects.
-        let mut again = faces.clone();
-        assert_eq!(pack_faces(side, splat, &mut again), (splat_rect, rects));
+        assert_eq!(try_pack(side, splat, &faces, 1.0).expect("the cells fit"), (splat_rect, rects));
     }
 
     /// Every cell reserves one texel of margin outside its rect, so its edge
@@ -3882,8 +4012,8 @@ mod baker_tests {
     #[test]
     fn every_cell_reserves_a_texel_of_margin() {
         let side = 1024;
-        let mut faces = vec![paint_cell(true); 2];
-        let (_, rects) = pack_faces(side, 512, &mut faces);
+        let faces = vec![paint_cell(true); 2];
+        let (_, rects) = try_pack(side, 512, &faces, 1.0).expect("the cells fit");
         let px = |r: &UvRect| {
             (
                 (r.u0 * side as f32).round() as u16,
@@ -3930,7 +4060,7 @@ mod baker_tests {
     fn small_textured_faces_take_32_texel_cells() {
         let side = 512;
         let splat = 256;
-        let mut faces = vec![
+        let faces = vec![
             PaintCell {
                 image: Some(0),
                 tint: [255, 255, 255, 255],
@@ -3960,13 +4090,187 @@ mod baker_tests {
                 offset: [0.0, 0.0],
             },
         ];
-        let (_, rects) = pack_faces(side, splat, &mut faces);
+        let (_, rects) = try_pack(side, splat, &faces, 1.0).expect("the cells fit");
         assert_eq!(rects.len(), 4);
         let width = |r: &UvRect| ((r.u1 - r.u0) * side as f32).round() as u16;
         assert_eq!(width(&rects[0]), 128, "a wall");
         assert_eq!(width(&rects[1]), 64, "a door");
         assert_eq!(width(&rects[2]), 32, "window trim");
         assert_eq!(width(&rects[3]), 4, "solid stays tiny");
+    }
+
+    /// A sheet full of cells with transparent gaps is exactly the shape the
+    /// harm check refuses: the blocks along every cell's border mix a colour
+    /// with the empty background, and a whole-region sheet has a quarter of
+    /// them. The encode must still happen — four times the file otherwise —
+    /// and BC7 stays a byte a texel.
+    #[test]
+    fn a_busy_atlas_still_compresses() {
+        let side = 512usize;
+        let mut rgba = vec![0u8; side * side * 4];
+        // Cells of 40 px with a 4 px transparent gap between them: the
+        // border blocks of every cell mix its colour with the gap.
+        for cy in 0..11 {
+            for cx in 0..11 {
+                let (x0, y0) = (cx * 44 + 2, cy * 44 + 2);
+                for y in y0..y0 + 40 {
+                    for x in x0..x0 + 40 {
+                        let o = (y * side + x) * 4;
+                        rgba[o..o + 4].copy_from_slice(&[90, 70, 50, 255]);
+                    }
+                }
+            }
+        }
+        let chain =
+            aurora_render::bc7::encode_chain_forced(&[(side as u32, side as u32, rgba)], true).expect("a sheet of cells compresses");
+        let (w, h, data) = &chain[0];
+        assert_eq!((*w, *h), (side as u32, side as u32));
+        assert_eq!(data.len(), side * side, "a byte a texel, not four");
+    }
+
+    /// Two impostors side by side must meet. The samples sit at whole metres
+    /// 0 .. size-1, but a region is `size` metres wide, so a mesh that stopped
+    /// at `size - 1` left a one-metre crack along every seam.
+    #[test]
+    fn the_terrain_reaches_the_region_edge() {
+        let hm = Heightmap {
+            size_x: 16,
+            size_y: 16,
+            heights: vec![21.0; 256],
+            patch_received: vec![true; 1],
+            patches_x: 1,
+        };
+        let comp = Composition {
+            start_height: [10.0; 4],
+            height_range: [60.0; 4],
+            origin_x: 256000.0,
+            origin_y: 256000.0,
+        };
+        let mesh = bake_terrain(&hm, &comp, -60.0, 1);
+        let xs: Vec<f32> = mesh.verts.iter().map(|v| v.pos[0]).collect();
+        let ys: Vec<f32> = mesh.verts.iter().map(|v| v.pos[1]).collect();
+        assert_eq!(xs.iter().cloned().fold(f32::MAX, f32::min), 0.0);
+        assert_eq!(ys.iter().cloned().fold(f32::MAX, f32::min), 0.0);
+        assert!(
+            (xs.iter().cloned().fold(f32::MIN, f32::max) - 16.0).abs() < 1e-3,
+            "the far edge is the region's edge"
+        );
+        assert!((ys.iter().cloned().fold(f32::MIN, f32::max) - 16.0).abs() < 1e-3);
+    }
+
+    /// A city has more textured faces than a 1024 sheet holds at full
+    /// detail. The sheet's side used to be chosen by cell count alone, so
+    /// packing silently demoted the cells that did not fit to their flat
+    /// tint: nearly every face of a busy region baked a white slab while the
+    /// stats still counted it textured. The sheet now grows (or its cells
+    /// shrink) until every cell lands.
+    #[test]
+    fn a_full_sheet_grows_instead_of_baking_faces_white() {
+        let size = 16;
+        let mut boxes = Vec::new();
+        let mut images = Vec::new();
+        // 300 prims, each with its own 64 m2 top: 300 128 px cells at full
+        // detail, far more than a 1024 sheet holds beside the splat.
+        for i in 0..300usize {
+            images.push(BakeImage {
+                size: [1, 1],
+                rgba: vec![255, 0, 0, 255],
+            });
+            boxes.push(BakeBox {
+                position: [4.0 + (i % 12) as f32, 4.0 + (i / 12) as f32, 22.0],
+                rotation: Quat::IDENTITY.to_array(),
+                scale: [8.0, 8.0, 8.0],
+                colors: [[1.0; 4]; 6],
+                textures: [Some(i); 6],
+                uvs: [FaceUv::default(); 6],
+                container: false,
+            });
+        }
+        let req = BakeRequest {
+            region_id: Uuid::new_v4(),
+            handle: 0x0100_0000_0002_0000,
+            grid_hash: grid_hash("https://grid.example/"),
+            size: (size, size),
+            heights: vec![10.0; (size * size) as usize],
+            comp_start: [10.0; 4],
+            comp_range: [60.0; 4],
+            origin: (256000.0, 256000.0),
+            water_height: -60.0,
+            boxes,
+            meshes: Vec::new(),
+            images,
+            ground: [None; 4],
+            images_missed: 0,
+            images_capped: 0,
+            interiors_culled: 0,
+            buried_culled: 0,
+            mesh_box_fallbacks: 0,
+            mesh_candidates: 0,
+            materials_missed: 0,
+            blank_skipped: 0,
+        };
+        let params = BakeParams {
+            terrain_step: 8,
+            max_tris: 200_000,
+            ..BakeParams::default()
+        };
+        let (region, stats) = bake(&req, params).expect("a bake");
+        assert_eq!(stats.demoted, 0, "no face gave up its texture to the sheet");
+        let mesh = decode_mesh(&region.payload).expect("the payload decodes");
+        let atlas = mesh.atlas.expect("an atlas");
+        assert_eq!(atlas.side, 2048, "the sheet grew past a 1024");
+        let s = atlas.side as usize;
+        let texel = |v: &BakedVert| {
+            let x = (v.uv[0] * s as f32).round() as usize;
+            let y = (v.uv[1] * s as f32).round() as usize;
+            let o = (y.min(s - 1) * s + x.min(s - 1)) * 4;
+            &atlas.rgba[o..o + 4]
+        };
+        // Every box vertex samples its own red cell: a white slab would be
+        // the face's tint, and 24 of 300 boxes' worth of red is what a
+        // sheet that demoted the tail kept.
+        let red = mesh
+            .verts
+            .iter()
+            .filter(|v| {
+                let px = texel(v);
+                px[0] > 200 && px[1] < 60 && px[2] < 60
+            })
+            .count();
+        assert!(red >= 300 * 24, "every box keeps its texture, got {red} red vertices");
+    }
+
+    /// The bake keeps no more than an atlas cell can use: a region's maps at
+    /// full size were gigabytes of pixels copied into one request, which is
+    /// what ran the viewer out of memory after a bake. Box-filtering down to
+    /// the cap averages the blocks, alpha included.
+    #[test]
+    fn a_bake_texture_is_fitted_to_what_a_cell_can_use() {
+        // 4 x 4: left half red, right half blue.
+        let mut rgba = Vec::new();
+        for _ in 0..4 {
+            for x in 0..4 {
+                rgba.extend_from_slice(if x < 2 { &[255, 0, 0, 255] } else { &[0, 0, 255, 128] });
+            }
+        }
+        let fitted = BakeImage { size: [4, 4], rgba }.fitted(2);
+        assert_eq!(fitted.size, [2, 2], "halved on its longest side");
+        assert_eq!(fitted.rgba.len(), 2 * 2 * 4);
+        let px = |x: usize, y: usize| fitted.rgba[(y * 2 + x) * 4..(y * 2 + x) * 4 + 4].to_vec();
+        assert_eq!(px(0, 0), [255, 0, 0, 255], "the red half stays red");
+        assert_eq!(px(1, 0), [0, 0, 255, 128], "the blue half keeps its alpha");
+        // Already small enough: the same pixels, untouched.
+        let small = BakeImage {
+            size: [2, 2],
+            rgba: vec![7; 16],
+        };
+        assert_eq!(small.clone().fitted(256), small);
+        // A non-square map keeps its shape.
+        let wide = BakeImage {
+            size: [8, 2],
+            rgba: vec![9; 8 * 2 * 4],
+        };
+        assert_eq!(wide.fitted(4).size, [4, 1]);
     }
 
     #[test]

@@ -16,7 +16,7 @@ pub const WINDOW: &str = "region_sweep";
 pub const RADII: [f32; 2] = [512.0, 1024.0];
 
 pub enum SweepUiAction {
-    Start(f32),
+    Start { radius_m: f32, skip_baked: bool },
     Cancel,
     BakeCurrent,
     StartTour(f32),
@@ -26,6 +26,8 @@ pub enum SweepUiAction {
 #[derive(Default)]
 pub struct RegionSweepUi {
     radius_m: f32,
+    /// Only fill the holes: leave every region that already has a bake.
+    skip_baked: bool,
 }
 
 impl RegionSweepUi {
@@ -77,6 +79,8 @@ impl RegionSweepUi {
             for radius_m in RADII {
                 widgets::radio_value(ui, p, &mut self.radius_m, radius_m, Self::radius_label(radius_m));
             }
+            ui.add_space(6.0);
+            widgets::switch_labeled(ui, p, &mut self.skip_baked, aurora_i18n::tr!("region-sweep-skip-baked"));
             ui.add_space(8.0);
             if widgets::action_button(
                 ui,
@@ -88,7 +92,10 @@ impl RegionSweepUi {
             )
             .clicked()
             {
-                action = Some(SweepUiAction::Start(self.radius_m));
+                action = Some(SweepUiAction::Start {
+                    radius_m: self.radius_m,
+                    skip_baked: self.skip_baked,
+                });
             }
             ui.add_space(4.0);
             if widgets::action_button(

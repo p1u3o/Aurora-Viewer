@@ -904,6 +904,7 @@ region-sweep-radius = 半径
 region-sweep-512m = 512 m（隣接リージョン）
 region-sweep-1km = 1 km（周辺リージョン）
 region-sweep-start = 開始
+region-sweep-skip-baked = キャッシュ済みのリージョンをスキップ
 region-sweep-progress = { $tracked } リージョン中 { $baked } をキャッシュ済み
 region-sweep-done = 隣接リージョンをキャッシュしました：{ $baked } 件。
 region-sweep-timed-out = 時間切れのため中断しました：{ $tracked } リージョン中 { $baked } をキャッシュ済み。

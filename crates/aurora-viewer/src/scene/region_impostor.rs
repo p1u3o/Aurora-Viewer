@@ -45,6 +45,12 @@ fn in_range(center: Vec3, eye: Vec3, radius: f32, range: f32) -> bool {
 /// How long a missing or damaged file is left alone before it is tried
 /// again: the sweep of the next task writes it while the region is down.
 const RETRY_INTERVAL: Duration = Duration::from_secs(30);
+/// How often the store is listed for bakes to draw. A header a file, and it
+/// is what finds the neighbourhood's impostors after a relog.
+const CACHED_LIST_INTERVAL: Duration = Duration::from_secs(20);
+/// How often one cached impostor may be loaded: a file read, a BC7 decode of
+/// the atlas and a mesh upload, so not one per frame each.
+const CACHED_LOAD_INTERVAL: Duration = Duration::from_millis(250);
 
 /// How long a due bake waits for its region's textures, in syncs: at 60 fps
 /// this holds a region back for about 30 seconds, after which it bakes with
@@ -57,6 +63,14 @@ const TEXTURE_WAIT_LIMIT: u32 = 1800;
 /// only dropped keeps its impostor.
 fn should_evict_gpu(in_regions: bool, in_dropped: bool) -> bool {
     in_regions || !in_dropped
+}
+
+/// Whether a cached-only impostor is done: its region never streamed and
+/// never dropped in this session, so the cache's own range is what keeps it
+/// or lets it go (with a little slack, so one standing on the edge does not
+/// blink in and out with every step).
+fn cached_expired(center: Vec3, eye: Vec3, radius: f32, range: f32) -> bool {
+    !in_range(center, eye, radius, range * 1.15)
 }
 
 /// Whether the scene's opportunistic bake of this region waits: only the
@@ -75,10 +89,15 @@ fn wait_for_textures(first_bake: bool, textures_idle: bool) -> bool {
 pub fn bake_pixels(textures: &super::textures::TextureStreamer, id: &Uuid) -> Option<crate::world::region_impostors::BakeImage> {
     let source = textures.preview_source(id);
     let image = source.clone().image(*id).or_else(|| source.whole_image(*id))?;
-    Some(crate::world::region_impostors::BakeImage {
-        size: image.size,
-        rgba: image.rgba.to_vec(),
-    })
+    Some(
+        crate::world::region_impostors::BakeImage {
+            size: image.size,
+            rgba: image.rgba.to_vec(),
+        }
+        // No cell is finer than 128 texels: keeping the decoder's full size
+        // copied gigabytes of pixels into one bake.
+        .fitted(crate::world::region_impostors::MAX_BAKE_TEXTURE_SIDE),
+    )
 }
 /// The colour texture stays small: one texel per vertex, mipmapped.
 const MAX_TEXTURE_SIDE: u32 = 512;
@@ -90,6 +109,10 @@ struct ImpostorGpu {
     offset: Option<Vec3>,
     center: Vec3,
     radius: f32,
+    /// Drawn from the store alone: a region this session never connected to
+    /// and never saw drop. It stays while it is in range instead of going
+    /// with the next sync.
+    cached: bool,
 }
 
 /// Handle for the one-off preview impostor: never a real region (grid
@@ -114,6 +137,16 @@ pub struct RegionImpostors {
     /// How many syncs a due region has been held back waiting for its
     /// textures: a map that never arrives must not stop the bake for ever.
     texture_waits: HashMap<RegionHandle, u32>,
+    /// The store's bakes, listed every [`CACHED_LIST_INTERVAL`]: with nothing
+    /// dropped yet (a fresh login), this is what says which regions can be
+    /// drawn from their file.
+    cached: Vec<crate::world::region_impostors::CachedEntry>,
+    cached_listed_at: Option<Instant>,
+    /// When the last cached impostor went up, so the store is not decoded
+    /// into the GPU one file per frame.
+    cached_loaded_at: Option<Instant>,
+    /// Handles whose file would not load, left alone like a dropped region.
+    cached_failed: HashMap<RegionHandle, Instant>,
     preview: Option<ImpostorGpu>,
     range: f32,
     mesh_lod: u32,
@@ -127,6 +160,10 @@ impl Default for RegionImpostors {
             last_bake: HashMap::new(),
             skipped: HashMap::new(),
             texture_waits: HashMap::new(),
+            cached: Vec::new(),
+            cached_listed_at: None,
+            cached_loaded_at: None,
+            cached_failed: HashMap::new(),
             preview: None,
             range: DEFAULT_RANGE_M,
             mesh_lod: crate::world::region_impostors::MESH_LOD_DEFAULT,
@@ -249,7 +286,15 @@ fn make_record(tex: u32, offset: Vec3, handle: RegionHandle) -> DrawRecord {
         // Alpha-tested like a masked legacy face: cutout foliage (leaf
         // planes with transparent texels) draws its holes instead of its
         // quads. Solid faces carry full alpha and are unaffected.
-        flags: [flags::LEGACY_MAT | flags::ALPHA_MASK, 0, 0, 0],
+        //
+        // Deliberately not `LEGACY_MAT`: that flag is what the live scene
+        // sets for a face that has an LL material, and the shader then reads
+        // the material's specular map and colour (`m.legacy_spec`, with
+        // `mr_s` = WHITE and the record's default white specular colour)
+        // and adds a broad white highlight over the baked texture, which
+        // washed every impostor face out to near white. A bake carries no
+        // material: its faces draw like a plain texture-entry face.
+        flags: [flags::ALPHA_MASK, 0, 0, 0],
         params: [0.0, 0.0, 0.0, MASK_CUTOFF],
         identity: [
             aurora_render::oit_tie(*b"auroraregionimp!", (handle ^ (handle >> 32)) as u32),
@@ -268,7 +313,7 @@ impl RegionImpostors {
         renderer.records.free(impostor.record);
     }
 
-    fn upload(renderer: &mut Renderer, handle: RegionHandle, mesh: &BakedMesh, offset: Vec3) -> Option<ImpostorGpu> {
+    fn upload(renderer: &mut Renderer, handle: RegionHandle, mesh: &BakedMesh, offset: Vec3, cached: bool) -> Option<ImpostorGpu> {
         // The atlas rides along when the payload has one (v3); colour-only
         // files (v2) keep the one-texel-per-vertex texture.
         let (vertices, indices, tex_side, rgba) = match &mesh.atlas {
@@ -309,6 +354,7 @@ impl RegionImpostors {
             offset: Some(offset),
             center,
             radius,
+            cached,
         })
     }
 
@@ -322,7 +368,7 @@ impl RegionImpostors {
     pub fn preview_payload(&mut self, renderer: &mut Renderer, envelope: &[u8], offset: Vec3) -> Option<(Vec3, f32)> {
         let region = decode(envelope)?;
         let mesh = decode_mesh(&region.payload)?;
-        let impostor = Self::upload(renderer, PREVIEW_HANDLE, &mesh, offset)?;
+        let impostor = Self::upload(renderer, PREVIEW_HANDLE, &mesh, offset, false)?;
         let framed = (impostor.center, impostor.radius);
         if let Some(old) = self.preview.replace(impostor) {
             Self::free_gpu(renderer, old);
@@ -376,11 +422,23 @@ impl RegionImpostors {
         // Live regions evict too, not just forgotten ones: the handshake
         // puts a reconnected region back in `regions` while its bake is
         // still on the GPU, and it would draw over the streaming region.
+        // A cached-only impostor (a region this session never streamed and
+        // never saw drop) is not "forgotten": it stays while the cache's own
+        // range holds it, and only then goes.
+        let eye = world.agent.position;
         let stale: Vec<RegionHandle> = self
             .gpu
-            .keys()
-            .filter(|h| should_evict_gpu(world.regions.contains_key(*h), world.dropped_regions.contains_key(*h)))
-            .copied()
+            .iter()
+            .filter(|(handle, impostor)| {
+                let live = world.regions.contains_key(*handle);
+                let dropped = world.dropped_regions.contains_key(*handle);
+                if impostor.cached && !live && !dropped {
+                    let center = impostor.center + impostor.offset.unwrap_or(Vec3::ZERO);
+                    return cached_expired(center, eye, impostor.radius, self.range);
+                }
+                should_evict_gpu(live, dropped)
+            })
+            .map(|(handle, _)| *handle)
             .collect();
         for handle in stale {
             if let Some(impostor) = self.gpu.remove(&handle) {
@@ -418,12 +476,8 @@ impl RegionImpostors {
         // that never arrives (a 403, a lost asset) cannot hold the region
         // back for ever. Skipping leaves the region due, and the
         // dropped-region load below still runs.
-        let mut skip = due.is_some_and(|handle| {
-            wait_for_textures(!self.last_bake.contains_key(&handle), textures_idle)
-        });
-        if !skip
-            && let Some(handle) = due
-        {
+        let mut skip = due.is_some_and(|handle| wait_for_textures(!self.last_bake.contains_key(&handle), textures_idle));
+        if !skip && let Some(handle) = due {
             let (ready, total) = world.impostor_textures_ready(handle, textures_ready);
             if total > 0 && ready * 10 < total * 9 {
                 let waits = self.texture_waits.entry(handle).or_insert(0);
@@ -492,7 +546,7 @@ impl RegionImpostors {
                 self.skipped.insert(handle, now);
                 continue;
             };
-            match Self::upload(renderer, handle, &mesh, offset) {
+            match Self::upload(renderer, handle, &mesh, offset, false) {
                 Some(impostor) => {
                     let age = loaded.age_at(SystemTime::now()).map(|d| d.as_secs()).unwrap_or(u64::MAX);
                     log::info!("region impostor: showing {handle:#x} ({} triangles, {age} s old)", loaded.triangles);
@@ -501,6 +555,74 @@ impl RegionImpostors {
                 None => {
                     log::warn!("region impostor: cannot upload the baked mesh of region {handle:#x}");
                     self.skipped.insert(handle, now);
+                }
+            }
+        }
+        // After a relog nothing has dropped: the regions around the agent are
+        // either streaming (they draw themselves) or beyond the draw distance
+        // with a bake from an earlier session. The store is what shows those,
+        // so it is listed on a timer and the nearest bake in range loaded,
+        // one at a time: the files are there, and they used to be ignored
+        // until the region dropped in this session.
+        if self
+            .cached_listed_at
+            .is_none_or(|at| now.duration_since(at) >= CACHED_LIST_INTERVAL)
+        {
+            self.cached = crate::world::region_impostors::list(&store);
+            self.cached_listed_at = Some(now);
+            self.cached_failed.retain(|_, at| now.duration_since(*at) < RETRY_INTERVAL);
+        }
+        if self
+            .cached_loaded_at
+            .is_none_or(|at| now.duration_since(at) >= CACHED_LOAD_INTERVAL)
+        {
+            let mut nearest: Option<(f32, RegionHandle, Uuid, (u32, u32))> = None;
+            for entry in &self.cached {
+                let handle = entry.handle;
+                if entry.grid_hash != grid_hash
+                    || self.gpu.contains_key(&handle)
+                    || world.regions.contains_key(&handle)
+                    || world.dropped_regions.contains_key(&handle)
+                    || self
+                        .cached_failed
+                        .get(&handle)
+                        .is_some_and(|at| now.duration_since(*at) < RETRY_INTERVAL)
+                {
+                    continue;
+                }
+                let Some(offset) = world.region_offset(handle) else { continue };
+                let middle = offset + Vec3::new(entry.size.0 as f32 / 2.0, entry.size.1 as f32 / 2.0, 0.0);
+                let radius = (entry.size.0.max(entry.size.1) as f32) * std::f32::consts::SQRT_2 * 0.5;
+                if !in_range(middle, eye, radius, self.range) {
+                    continue;
+                }
+                let away = (middle - eye).length();
+                if nearest.is_none_or(|(best, ..)| away < best) {
+                    nearest = Some((away, handle, entry.region_id, entry.size));
+                }
+            }
+            if let Some((_, handle, region_id, size)) = nearest {
+                self.cached_loaded_at = Some(now);
+                let key = crate::world::region_impostors::cache_key(region_id, handle, grid_hash);
+                let loaded =
+                    crate::world::region_impostors::load(&store, key).filter(|loaded| loaded.is_for(region_id, handle, grid_hash, size));
+                let offset = world.region_offset(handle);
+                match (loaded.and_then(|loaded| decode_mesh(&loaded.payload).map(|m| (loaded, m))), offset) {
+                    (Some((loaded, mesh)), Some(offset)) => match Self::upload(renderer, handle, &mesh, offset, true) {
+                        Some(impostor) => {
+                            log::info!(
+                                "region impostor: showing the cached bake of {handle:#x} ({} triangles)",
+                                loaded.triangles
+                            );
+                            self.gpu.insert(handle, impostor);
+                        }
+                        None => {
+                            self.cached_failed.insert(handle, now);
+                        }
+                    },
+                    _ => {
+                        self.cached_failed.insert(handle, now);
+                    }
                 }
             }
         }
@@ -543,6 +665,9 @@ impl RegionImpostors {
         }
         self.last_bake.clear();
         self.skipped.clear();
+        self.cached.clear();
+        self.cached_listed_at = None;
+        self.cached_failed.clear();
         self.clear_preview(renderer);
     }
 }
@@ -565,6 +690,18 @@ mod tests {
         assert_ne!(record.flags[0] & flags::ALPHA_MASK, 0, "cutout foliage draws its holes");
         assert_eq!(record.flags[0] & flags::ALPHA_BLEND, 0, "still opaque blending");
         assert_eq!(record.params[3], MASK_CUTOFF, "LL's no-material mask cutoff");
+    }
+
+    /// A bake has no LL material, and a record that claims one (`LEGACY_MAT`)
+    /// makes the shader read the default white specular colour with a white
+    /// specular map, adding a broad highlight over the baked texture: every
+    /// face washed out to near white, whatever the atlas held.
+    #[test]
+    fn an_impostor_is_not_a_legacy_material() {
+        let record = make_record(7, Vec3::ZERO, PREVIEW_HANDLE);
+        assert_eq!(record.flags[0] & flags::LEGACY_MAT, 0, "no material, no material path");
+        assert_eq!(record.spec_color, [1.0, 1.0, 1.0, 0.0], "the default it must not read");
+        assert_eq!(record.legacy[2], 0.0, "no glossiness");
     }
 
     #[test]
@@ -599,6 +736,23 @@ mod tests {
         assert!(should_evict_gpu(true, true), "live wins while both maps hold it");
         assert!(!should_evict_gpu(false, true), "a dropped region keeps its bake");
         assert!(should_evict_gpu(false, false), "a forgotten region frees its bake");
+    }
+
+    /// A bake loaded from the store alone (a fresh login, nothing dropped
+    /// yet) is in neither map; the old sweep freed it on the next sync, which
+    /// is why the files were there and nothing was drawn. It stays while the
+    /// cache's range holds it, with slack at the edge.
+    #[test]
+    fn a_cached_impostor_stays_in_range_and_goes_out_of_it() {
+        let eye = Vec3::ZERO;
+        let radius = 181.0; // a 256 m region's half-diagonal
+        assert!(!cached_expired(Vec3::new(1200.0, 0.0, 0.0), eye, radius, 1536.0));
+        // just past the range: still held by the slack
+        assert!(!cached_expired(Vec3::new(1700.0, 0.0, 0.0), eye, radius, 1536.0));
+        // well past it: let go
+        assert!(cached_expired(Vec3::new(2100.0, 0.0, 0.0), eye, radius, 1536.0));
+        // the slack follows the knob
+        assert!(cached_expired(Vec3::new(600.0, 0.0, 0.0), eye, radius, 256.0));
     }
 
     #[test]

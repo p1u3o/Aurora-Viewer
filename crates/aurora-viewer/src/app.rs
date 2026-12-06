@@ -3962,7 +3962,7 @@ impl App {
     /// Start a sweep: unrefuse the neighbours (the per-frame sync sends
     /// it), raise `Far` to the radius (the controls carry it), and bake
     /// every region once it is in.
-    fn start_region_sweep(&mut self, radius_m: f32) {
+    fn start_region_sweep(&mut self, radius_m: f32, skip_baked: bool) {
         if self.region_tour.is_active() {
             self.world
                 .system_notice(aurora_i18n::tr!("region-sweep-busy"), crate::world::notice_topics::Topic::Info);
@@ -3976,12 +3976,18 @@ impl App {
             .copied()
             .filter(|h| Some(*h) != self.world.main_region)
             .collect();
-        self.region_sweep
-            .start(crate::world::region_sweep::SweepParams { radius_m }, &connected, Instant::now());
+        self.region_sweep.start(
+            crate::world::region_sweep::SweepParams { radius_m, skip_baked },
+            &connected,
+            Instant::now(),
+        );
         self.failed_sweep_bakes.clear();
         self.last_sweep_check = None;
         self.panels.region_sweep = true;
-        log::info!("region sweep: connecting neighbours within {radius_m} m");
+        log::info!(
+            "region sweep: connecting neighbours within {radius_m} m{}",
+            if skip_baked { ", leaving what is already baked" } else { "" }
+        );
     }
 
     /// Whether this region is worth the sweep's wait: a neighbour within
@@ -3998,10 +4004,9 @@ impl App {
         dx * dx + dy * dy <= (radius_m as f64) * (radius_m as f64)
     }
 
-    /// This region's fresh baked file, if any: baked recently enough to
-    /// count, for the region and grid now connected. The sweep and the tour
-    /// share the lookup; they differ only in what counts as good enough.
-    fn fresh_baked_file(&self, handle: aurora_net::RegionHandle) -> Option<crate::world::region_impostors::BakedRegion> {
+    /// This region's bake in the store, whatever its age, when the envelope
+    /// is really its own. `None` when the region's handshake is not in yet.
+    fn baked_file(&self, handle: aurora_net::RegionHandle) -> Option<crate::world::region_impostors::BakedRegion> {
         use crate::world::region_impostors::{cache_key, grid_hash, load};
         let region = self.world.regions.get(&handle)?;
         let info = region.info.as_ref()?;
@@ -4011,17 +4016,30 @@ impl App {
         let store = self.world.cache_dir.clone()?;
         let key = cache_key(info.region_id, handle, grid_hash(&self.world.grid_name));
         let baked = load(&store, key)?;
-        (baked.is_for(info.region_id, handle, baked.grid_hash, baked.size)
-            && baked
+        baked.is_for(info.region_id, handle, baked.grid_hash, baked.size).then_some(baked)
+    }
+
+    /// This region's fresh baked file, if any: baked recently enough to
+    /// count, for the region and grid now connected. The sweep and the tour
+    /// share the lookup; they differ only in what counts as good enough.
+    fn fresh_baked_file(&self, handle: aurora_net::RegionHandle) -> Option<crate::world::region_impostors::BakedRegion> {
+        self.baked_file(handle).filter(|baked| {
+            baked
                 .age_at(std::time::SystemTime::now())
-                .is_some_and(|age| age <= crate::world::region_sweep::FRESH_AGE))
-        .then_some(baked)
+                .is_some_and(|age| age <= crate::world::region_sweep::FRESH_AGE)
+        })
     }
 
     /// This region has a file baked recently enough to count: the sweep
     /// never re-bakes what the scene already keeps fresh.
     fn sweep_file_fresh(&self, handle: aurora_net::RegionHandle) -> bool {
         self.fresh_baked_file(handle).is_some()
+    }
+
+    /// This region has a bake at all, however old: what the sweep counts when
+    /// it was told to leave the regions already baked alone.
+    fn sweep_file_present(&self, handle: aurora_net::RegionHandle) -> bool {
+        self.baked_file(handle).is_some()
     }
 
     /// This region has a file good enough to skip the tour's visit bake:
@@ -4038,9 +4056,17 @@ impl App {
     /// never re-bakes what the scene already keeps.
     fn sweep_freshness_pass(&mut self) {
         let queue = self.region_sweep.bake_queue();
+        // A sweep told to leave what is baked alone takes any file; the
+        // ordinary one refreshes the files older than `FRESH_AGE`.
+        let skip_baked = self.region_sweep.skips_baked();
         let mut fresh = 0;
         for handle in &queue {
-            if self.sweep_file_fresh(*handle) {
+            let done = if skip_baked {
+                self.sweep_file_present(*handle)
+            } else {
+                self.sweep_file_fresh(*handle)
+            };
+            if done {
                 self.region_sweep.note_baked(*handle);
                 fresh += 1;
             }
@@ -4137,10 +4163,7 @@ impl App {
                 woken += 1;
             }
         }
-        log::info!(
-            "region bake: {} textures for this region, {woken} never fetched before",
-            ids.len()
-        );
+        log::info!("region bake: {} textures for this region, {woken} never fetched before", ids.len());
         self.tick_manual_bake();
     }
 
@@ -4167,7 +4190,7 @@ impl App {
         let mut params: BakeParams = lod_params(0.0);
         let mesh_lod = self.settings.debug.region_impostor_mesh_lod;
         params.mesh_tris_per_object = mesh_tris_for_lod(params.mesh_tris_per_object, mesh_lod);
-        let Some(req) = self.world.impostor_bake_request(
+        let request = self.world.impostor_bake_request(
             main,
             params.ground_band,
             &|id| crate::scene::region_impostor::bake_pixels(&self.scene.textures, &id),
@@ -4175,7 +4198,16 @@ impl App {
             params.max_mesh_snapshots,
             self.settings.debug.region_impostor_cull_interiors,
             true,
-        ) else {
+        );
+        // The request already holds its own copy of the pixels, which were
+        // woken and pinned only for it. Keeping a whole region's maps decoded
+        // (5950 of them in one measurement) is what ran the viewer out of
+        // memory once a bake was done: let them be lowered and evicted again
+        // like any other texture.
+        for id in self.world.impostor_texture_ids(main) {
+            self.scene.textures.release_bake(&id);
+        }
+        let Some(req) = request else {
             self.world.system_notice(
                 aurora_i18n::tr!("region-sweep-nothing-to-bake"),
                 crate::world::notice_topics::Topic::Info,
@@ -4504,6 +4536,14 @@ impl App {
     fn end_region_tour(&mut self) {
         self.region_tour.stop();
         self.panels.region_sweep = false;
+    }
+
+    /// A bake landed while the Cached Regions window watches: show the new
+    /// file without waiting for the window to reopen.
+    fn note_bake_landed(&mut self) {
+        if self.panels.cached_regions {
+            self.refresh_cached_regions();
+        }
     }
 
     /// Reload the Cached Regions window from the store: this grid's baked
@@ -12778,7 +12818,7 @@ impl App {
             crate::demo::region_impostor_step(&mut self.world, self.frame_count);
             crate::demo::region_sweep_step(&mut self.world, self.frame_count);
             if std::env::var_os("AURORA_DEMO_REGION_SWEEP").is_some() && self.frame_count == 60 {
-                self.start_region_sweep(1024.0);
+                self.start_region_sweep(1024.0, false);
             }
             // A hand-started bake of the demo plaza, reported like a click.
             if std::env::var_os("AURORA_DEMO_BAKE_CURRENT").is_some() && self.frame_count == 60 {
@@ -24167,7 +24207,9 @@ impl App {
                         .sweep_ui
                         .show(&ctx, &p, &self.region_sweep, &self.region_tour, &mut open, Instant::now())
                     {
-                        Some(crate::ui::region_sweep::SweepUiAction::Start(radius_m)) => self.start_region_sweep(radius_m),
+                        Some(crate::ui::region_sweep::SweepUiAction::Start { radius_m, skip_baked }) => {
+                            self.start_region_sweep(radius_m, skip_baked)
+                        }
                         Some(crate::ui::region_sweep::SweepUiAction::Cancel) => self.region_sweep.cancel(),
                         Some(crate::ui::region_sweep::SweepUiAction::BakeCurrent) => self.bake_current_region(),
                         Some(crate::ui::region_sweep::SweepUiAction::StartTour(radius_m)) => self.start_region_tour(radius_m),

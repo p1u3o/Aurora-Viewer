@@ -925,6 +925,7 @@ region-sweep-radius = Rayon
 region-sweep-512m = 512 m (régions adjacentes)
 region-sweep-1km = 1 km (régions voisines)
 region-sweep-start = Démarrer
+region-sweep-skip-baked = Ignorer les régions déjà mises en cache
 region-sweep-progress = { $baked } régions sur { $tracked } mises en cache
 region-sweep-done = Régions voisines mises en cache : { $baked } enregistrées.
 region-sweep-timed-out = Balayage interrompu (délai dépassé) : { $baked } régions sur { $tracked } mises en cache.

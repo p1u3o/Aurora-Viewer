@@ -41,6 +41,20 @@ pub type Chain = Vec<(u32, u32, Vec<u8>)>;
 /// see-through texels. None when level 0 is not made of whole blocks, when
 /// a level is short, or when the texture would be harmed.
 pub fn encode_chain(mips: &[(u32, u32, Vec<u8>)], alpha: bool) -> Option<Chain> {
+    encode_chain_with(mips, alpha, true)
+}
+
+/// [`encode_chain`] without the harm check: for a composite the viewer makes
+/// itself (a bake's atlas), where a block straddling a cell and its
+/// transparent gap cannot be coded exactly whatever the mode, so the check
+/// refuses the whole sheet and the atlas is stored as raw RGBA, four times
+/// the bytes. The loss stays inside a block of a 16 to 128 px cell, seen
+/// from a kilometre away through mipmaps.
+pub fn encode_chain_forced(mips: &[(u32, u32, Vec<u8>)], alpha: bool) -> Option<Chain> {
+    encode_chain_with(mips, alpha, false)
+}
+
+fn encode_chain_with(mips: &[(u32, u32, Vec<u8>)], alpha: bool, checked: bool) -> Option<Chain> {
     let (w, h, _) = mips.first()?;
     if *w == 0 || *h == 0 || !w.is_multiple_of(4) || !h.is_multiple_of(4) {
         return None;
@@ -58,14 +72,18 @@ pub fn encode_chain(mips: &[(u32, u32, Vec<u8>)], alpha: bool) -> Option<Chain> 
         channels: if alpha { 4 } else { 3 },
         ..bc7::opaque_ultra_fast_settings()
     };
-    try_chain(&single_line, mips, alpha).or_else(|| alpha.then(|| try_chain(&bc7::alpha_ultra_fast_settings(), mips, alpha)).flatten())
+    try_chain(&single_line, mips, alpha, checked).or_else(|| {
+        alpha
+            .then(|| try_chain(&bc7::alpha_ultra_fast_settings(), mips, alpha, checked))
+            .flatten()
+    })
 }
 
 /// The chain encoded with `settings`, unless a level comes out harmed. Every
 /// level is checked, not only the first: what is on screen is most often a
 /// reduced level, and the reduced levels are the harder ones (more detail
 /// per block). Level 0 first, which settles most refusals at once.
-fn try_chain(settings: &bc7::EncodeSettings, mips: &[(u32, u32, Vec<u8>)], alpha: bool) -> Option<Chain> {
+fn try_chain(settings: &bc7::EncodeSettings, mips: &[(u32, u32, Vec<u8>)], alpha: bool, checked: bool) -> Option<Chain> {
     let mut out = Vec::with_capacity(mips.len());
     for (w, h, rgba) in mips {
         let mut blocks = encode_level(settings, *w, *h, rgba);
@@ -75,7 +93,7 @@ fn try_chain(settings: &bc7::EncodeSettings, mips: &[(u32, u32, Vec<u8>)], alpha
         if !alpha {
             seal_opaque(&mut blocks);
         }
-        if harmed(rgba, &blocks, *w, *h, alpha) {
+        if checked && harmed(rgba, &blocks, *w, *h, alpha) {
             return None;
         }
         out.push((*w, *h, blocks));

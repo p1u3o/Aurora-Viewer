@@ -1563,6 +1563,62 @@ impl PreviewSource {
     }
 }
 
+impl PreviewSource {
+    pub fn whole_image(&self, id: Uuid) -> Option<Arc<aurora_render::preview::Image>> {
+        if let Some(image) = &self.local {
+            return Some(image.clone());
+        }
+        if let Some((rgba, width, height)) = crate::demo::local_texture(&id) {
+            return Some(Arc::new(aurora_render::preview::Image {
+                size: [width, height],
+                rgba: rgba.into(),
+            }));
+        }
+        let bytes = if self.bytes.is_empty() {
+            crate::cache::read(&self.jpeg)
+                .or_else(|_| crate::cache::read(self.jpeg.with_extension("part")))
+                .ok()
+                .map(Arc::new)
+        } else {
+            Some(self.bytes.clone())
+        };
+        if let Some(bytes) = bytes
+            && let Ok(pixels) = aurora_assets::decode_j2k(&bytes, 0)
+        {
+            return Some(Arc::new(aurora_render::preview::Image {
+                size: [pixels.width, pixels.height],
+                rgba: super::jobs::to_rgba(pixels.components, &pixels.data, (pixels.width * pixels.height) as usize).into(),
+            }));
+        }
+        // A texture the client holds as BC7 blocks alone (it was read back
+        // from the transcoded cache at full resolution, and the JPEG 2000
+        // data is gone from memory and from the disk) still has its whole
+        // picture: the GPU level is level 0, so a save must not wait for
+        // `whole_image` to fail on bytes nothing will fetch again.
+        let texture_cache::Transcoded::Bc7(cached) = texture_cache::read(&self.blocks, 0)? else {
+            return None;
+        };
+        if cached.discard != 0 {
+            // only a coarse level is cached: a save would be blurrier than
+            // the texture, so the streamer has to bring the rest
+            return None;
+        }
+        let (width, height, blocks) = cached.levels.first()?;
+        let mut rgba = aurora_render::bc7::decode_level(blocks, *width, *height)?;
+        if !cached.alpha_channel || cached.alpha == AlphaKind::Opaque {
+            // (opaque BC7 encoders quantize alpha to 254: the world ignores
+            // the channel, and a save must too, as in `bake_image`)
+            for pixel in rgba.as_chunks_mut::<4>().0 {
+                pixel[3] = 255;
+            }
+        }
+        Some(Arc::new(aurora_render::preview::Image {
+            size: [*width, *height],
+            rgba: rgba.into(),
+        }))
+    }
+}
+
 impl TextureStreamer {
     /// At exit: the textures' downloaded bytes (`Entry::data`, up to
     /// thousands of files) are let go without freeing them on the main
@@ -2444,6 +2500,22 @@ impl TextureStreamer {
         e.need_px = e.need_px.max(4096.0);
         Self::settle(&mut self.todo, &mut self.counts, *id, e);
         fresh
+    }
+
+    /// Give a bake's textures back. `want_for_bake` wakes the maps of a whole
+    /// region and keeps their pixels for the worker; a busy region is
+    /// thousands of them (5950 in one measurement), and keeping every one
+    /// decoded at full size ran the viewer out of memory after the bake. The
+    /// textures stay known and streamed like any other once released: only
+    /// the "never lower, never evict" flag goes. A sculpt map still needs its
+    /// own pixels, so it keeps them.
+    pub fn release_bake(&mut self, id: &Uuid) {
+        let Some(e) = self.entries.get_mut(id) else { return };
+        if e.sculpt.is_some() {
+            return;
+        }
+        e.keep_pixels = false;
+        Self::settle(&mut self.todo, &mut self.counts, *id, e);
     }
 
     pub fn sculpt_map(&self, id: &Uuid) -> Option<Arc<SculptMap>> {
@@ -5015,6 +5087,34 @@ mod tests {
             assert!(e.has_work(), "a GPU texture does not supply a CPU sculpt map");
             assert!(e.needs_decode(0));
         }
+    }
+
+    /// A bake wakes the maps of a whole region and keeps their pixels for the
+    /// worker: 5950 of them in one measurement, and keeping every one decoded
+    /// ran the viewer out of memory once the bake was done. Releasing them
+    /// puts them back under the ordinary budget, while a sculpt map keeps its
+    /// pixels (its triangles are rebuilt from them).
+    #[test]
+    fn a_bake_gives_its_textures_back_but_not_a_sculpt_map() {
+        let mut s = pressed(0, vec![(41, entry(Some(0), 64.0)), (42, entry(Some(0), 64.0))]);
+        let plain = Uuid::from_u128(41);
+        let sculpt = Uuid::from_u128(42);
+        s.want_for_bake(&plain);
+        s.want_for_bake(&sculpt);
+        assert!(s.entries[&plain].keep_pixels);
+        s.entries.get_mut(&sculpt).expect("entry").sculpt = Some(Arc::new(SculptMap {
+            width: 1,
+            height: 1,
+            components: 4,
+            pixels: vec![0; 32],
+        }));
+        s.release_bake(&plain);
+        s.release_bake(&sculpt);
+        // unknown ids are ignored rather than registered
+        s.release_bake(&Uuid::from_u128(43));
+        assert!(!s.entries[&plain].keep_pixels, "a texture is lowered like any other");
+        assert!(s.entries[&sculpt].keep_pixels, "a sculpt map still needs its pixels");
+        assert!(!s.entries.contains_key(&Uuid::from_u128(43)));
     }
 
     #[test]

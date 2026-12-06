@@ -8697,7 +8697,8 @@ pub fn region_impostor_step(world: &mut crate::world::World, frame: u64) {
 /// through the impostor draw path; the camera below frames the step.
 pub fn impostor_preview_path() -> Option<std::path::PathBuf> {
     static PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
-    PATH.get_or_init(|| std::env::var_os("AURORA_DEMO_IMPOSTOR_PREVIEW").map(std::path::PathBuf::from)).clone()
+    PATH.get_or_init(|| std::env::var_os("AURORA_DEMO_IMPOSTOR_PREVIEW").map(std::path::PathBuf::from))
+        .clone()
 }
 
 /// Where the file preview stands: the east step (256 m of empty plaza

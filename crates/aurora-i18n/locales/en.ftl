@@ -925,6 +925,7 @@ region-sweep-radius = Radius
 region-sweep-512m = 512 m (adjacent regions)
 region-sweep-1km = 1 km (nearby regions)
 region-sweep-start = Start
+region-sweep-skip-baked = Skip regions already baked
 region-sweep-progress = { $baked } of { $tracked } regions baked
 region-sweep-done = Neighbour regions cached: { $baked } baked.
 region-sweep-timed-out = Region sweep timed out: { $baked } of { $tracked } regions baked.

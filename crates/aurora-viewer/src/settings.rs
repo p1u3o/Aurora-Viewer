@@ -619,7 +619,6 @@ pub struct DebugView {
     /// How far cached region impostors draw, in metres (Developer only, the
     /// Debug Settings window, never saved): the horizon density test knob.
     /// Clamped 256–20000, back to 1536 at each launch.
-
     pub region_impostor_range: f32,
     /// Which mesh LOD region impostors bake (Developer only, the Debug
     /// Settings window, never saved): 0 lowest … 3 high, like the asset;

@@ -2104,6 +2104,12 @@ impl World {
         // Mesh objects baked as boxes, past the snapshot cap or after a
         // failed snapshot: flat instead of shaped. Diagnostics only.
         let mut mesh_box_fallbacks = 0usize;
+        // Split for the report: a mesh past the snapshot cap is geometry the
+        // region has but this bake's budget did not reach, where a failed
+        // snapshot is geometry whose file is missing or unreadable. They call
+        // for opposite fixes.
+        let mut mesh_capped = 0usize;
+        let mut mesh_unreadable = 0usize;
         for (idx, _) in self.objects.iter().filter(|(_, o)| o.key.region == handle) {
             if attempted.contains(&idx) {
                 continue;
@@ -2131,6 +2137,7 @@ impl World {
                 if capped_mesh {
                     one.container = false;
                     mesh_box_fallbacks += 1;
+                    mesh_capped += 1;
                 }
                 boxes.push(one);
             }
@@ -2150,9 +2157,19 @@ impl World {
                         one.container = false;
                         boxes.push(one);
                         mesh_box_fallbacks += 1;
+                        mesh_unreadable += 1;
                     }
                 }
             }
+        }
+        if diagnose {
+            log::info!(
+                "impostor debug: {} meshes snapshotted, {} boxed: {} past the snapshot cap, {} unreadable",
+                meshes.len(),
+                mesh_box_fallbacks,
+                mesh_capped,
+                mesh_unreadable
+            );
         }
         // Drop the interior first: a culled object's texture never spends
         // the image budget, and its faces never take textured cells. The
@@ -2215,7 +2232,11 @@ impl World {
                 log::info!(
                     "impostor debug: tree {idx} species {}{} pixels {} scale {:?}",
                     &species.texture.to_string()[..8],
-                    if species.texture == aurora_prim::te::BLANK_TEXTURE { "=blank" } else { "" },
+                    if species.texture == aurora_prim::te::BLANK_TEXTURE {
+                        "=blank"
+                    } else {
+                        ""
+                    },
                     pixels,
                     o.scale
                 );
