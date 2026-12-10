@@ -498,10 +498,11 @@ impl DrawRecord {
 
     /// Bits 8..24 of `identity[2]`: a worn rigged face's garment shell in
     /// units of 1/64 mm (the viewer's `scene/garment_layers.rs`): the outer
-    /// garment of a detected pair pushes its placed vertices out along
-    /// their normals by this much in the eye-view passes (`placed_ep` in
-    /// object.wgsl), so a garment under it is hidden where it pokes through
-    /// by less than the shell. 0 (the default) leaves the face untouched.
+    /// garment of a detected pair has its depth pulled nearer by this
+    /// much in the eye views (`eye_clip` in object.wgsl; its screen
+    /// position never moves), so a garment under it is hidden where it
+    /// pokes through by less than the shell. 0 (the default) leaves the
+    /// face untouched.
     pub const GARMENT_SHELL_SHIFT: u32 = 8;
     pub const GARMENT_SHELL_MAX: u32 = 0xFFFF;
 
@@ -3852,7 +3853,7 @@ mod tests {
         let wgsl = include_str!("shaders/common.wgsl");
         assert!(wgsl.contains(&format!("const GARMENT_SHELL_SHIFT: u32 = {}u;", DrawRecord::GARMENT_SHELL_SHIFT)));
         assert!(wgsl.contains(&format!("const GARMENT_SHELL_MAX: u32 = {}u;", DrawRecord::GARMENT_SHELL_MAX)));
-        assert!(include_str!("shaders/object.wgsl").contains("fn placed_ep("));
+        assert!(include_str!("shaders/object.wgsl").contains("fn garment_shell("));
     }
 
     /// The shaders read the rank with the same bits, in the same flags word.

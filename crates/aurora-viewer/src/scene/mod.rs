@@ -5671,7 +5671,9 @@ impl Scene {
                     if worn_owner == *owner
                         && let Some(&rank) = ranks.get(&id)
                     {
-                        desired.insert(idx, rank as f32 * step);
+                        // capped: ranks over many garments must not pull
+                        // this one's depth nearer by more than the slider
+                        desired.insert(idx, (rank as f32 * step).min(0.032));
                     }
                 }
             }
@@ -5682,6 +5684,17 @@ impl Scene {
                 continue;
             }
             g.garment_thickness = want;
+            if want > 0.0 {
+                log::info!(
+                    "garment shell: object {} mesh {:?} shells {:.1} mm",
+                    idx,
+                    match g.geom {
+                        Some(GeomKey::Mesh { id, .. }) => id,
+                        _ => Uuid::nil(),
+                    },
+                    want * 1000.0
+                );
+            }
             for f in &g.faces {
                 let shell = garment_shell_for(want, f.pass);
                 if let Some(mut r) = renderer.records.get(f.record).copied()

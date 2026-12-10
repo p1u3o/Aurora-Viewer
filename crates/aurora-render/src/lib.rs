@@ -1367,19 +1367,6 @@ fn probe(@builtin(global_invocation_id) id:vec3<u32>) {{
         let prepass = position_steps(include_str!("shaders/object.wgsl"), "vs_depth");
         let scene = position_steps(include_str!("shaders/env.wgsl"), "vs_terrain");
         assert_eq!(prepass.len(), 3, "{prepass:?}");
-        // vs_depth places its vertex through placed_ep (the garment shell):
-        // a terrain record's shell is 0, so for the terrain that is the
-        // plain product vs_terrain computes.
-        let prepass: Vec<&str> = prepass
-            .iter()
-            .map(|l| {
-                if *l == "let ep = placed_ep(rec, in, model);" {
-                    "let ep = model * vec4<f32>(vertex_position(rec, in), 1.0);"
-                } else {
-                    l
-                }
-            })
-            .collect();
         assert_eq!(prepass, scene);
         // the opaque PBR terrain shares that prepass
         assert_eq!(position_steps(include_str!("shaders/env.wgsl"), "vs_terrain_pbr"), scene);
@@ -1389,8 +1376,7 @@ fn probe(@builtin(global_invocation_id) id:vec3<u32>) {{
     /// with `vs_depth` (the single-sample one, and with MSAA the one of
     /// the scene pass's own depth) and the scene pass tests `vs_main`
     /// against that depth. Plain, worn, rigged and anchored faces all go
-    /// through `eye_model` and `placed_ep` in both (the garment shell is
-    /// in that product, so a shelled face is placed alike in every eye view).
+    /// through `eye_model` in both.
     #[test]
     fn object_position_is_the_depth_prepass_position() {
         let src = include_str!("shaders/object.wgsl");
