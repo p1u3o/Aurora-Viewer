@@ -434,11 +434,13 @@ fn eye_model(rec: DrawRecord, in: VsIn) -> mat4x4<f32> {
 }
 
 // A worn rigged face's garment shell (DrawRecord::set_garment_shell, in
-// metres): the outer garment of a detected pair (the viewer's
-// scene/garment_layers.rs) has its depth pulled nearer by it in eye_clip,
-// so a garment under it fails the depth test where it pokes through by
-// less than the shell. The vertex itself does not move: its screen
-// position is the mesh's, only its depth value changes. 0: untouched.
+// metres): an inner garment of a detected pair (the viewer's
+// scene/garment_layers.rs) has its depth pushed back by it in eye_clip,
+// so it fails the depth test where it pokes through the outer garment
+// (whose depth is untouched) by less than the shell. The vertex itself
+// does not move: its screen position is the mesh's, only its depth
+// value changes. Non-rigged faces carry no shell and are never cut.
+// 0: untouched.
 fn garment_shell(rec: DrawRecord) -> f32 {
     return f32((rec.identity.z >> GARMENT_SHELL_SHIFT) & GARMENT_SHELL_MAX) / 64000.0;
 }
@@ -449,27 +451,35 @@ fn garment_shell(rec: DrawRecord) -> f32 {
 // worn layer lying exactly on the body wins on every face whatever the order
 // of the draw records. Rank 0 leaves the depth untouched.
 //
-// The face's garment shell (garment_shell above) pulls its depth nearer
-// by the shell in metres along the view ray instead: with reverse Z a
-// depth value's share of the distance is its own size (depth ~ near /
-// distance), so multiplying by 1 + shell / distance moves the surface
-// shell metres nearer the eye. Only the depth value changes, never the
-// screen position, so nothing grows: a garment under this face fails the
-// depth test where it pokes through by less than the shell and is not
-// drawn there. Shell 0 leaves the depth untouched.
+// The face's garment shell (garment_shell above) pushes its depth back
+// by the shell in metres along the view ray: projecting the vertex
+// moved shell metres farther from the eye along its ray gives exactly
+// that, at every distance and viewing angle (a multiplicative depth
+// factor would scale with distance and hide far too much). Only the
+// depth value changes, never the screen position, so nothing grows: an
+// inner garment's fragments fail the depth test where they poke
+// through an outer garment by less than the shell and are not drawn
+// there. Shell 0 leaves the depth untouched.
 //
 // Every pass that tests depth against another goes through it (prepasses
 // and scene pass). The planet's curvature bends it here (curve_eye), and
 // only here: the prepasses and the scene pass keep the same operations,
 // and `ep` stays the flat position the rest of the vertex uses.
 fn eye_clip(rec: DrawRecord, ep: vec4<f32>) -> vec4<f32> {
-    let clip = frame.eye_view_proj * curve_eye(ep);
+    var clip = frame.eye_view_proj * curve_eye(ep);
     let rank = (rec.flags.w >> LAYER_RANK_SHIFT) & LAYER_RANK_MAX;
     let shell = garment_shell(rec);
-    let distance = max(length(ep.xyz), 1e-4);
+    if (shell > 0.0) {
+        let distance = max(length(ep.xyz), 1e-4);
+        // the vertex shell metres farther along its ray: its clip
+        // position projects to the same screen point at the pushed-back
+        // depth (xyz scaled, w kept 1: scaling the homogeneous w too
+        // would scale the whole clip position and change nothing)
+        let moved = vec4<f32>(ep.xyz * (1.0 + shell / distance), 1.0);
+        clip = frame.eye_view_proj * curve_eye(moved);
+    }
     // reverse Z: a greater depth is nearer
-    let step = 1.0 + f32(rank) * LAYER_DEPTH_STEP + shell / distance;
-    return vec4<f32>(clip.xy, clip.z * step, clip.w);
+    return vec4<f32>(clip.xy, clip.z * (1.0 + f32(rank) * LAYER_DEPTH_STEP), clip.w);
 }
 
 struct VsOut {

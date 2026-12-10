@@ -30,18 +30,22 @@
 //! the shared joints is the outer one. Pairs too close to call (both
 //! fitted tight to the same body, so the poke comes only from their
 //! weights) are left alone: a wrong hide is worse than a poke. The
-//! verdict is cached per ordered asset pair for the session and is
-//! never sent to the grid; the scene gives the outer garment a shell
-//! (`DrawRecord::set_garment_shell`, scene/mod.rs) by its rank: how many
-//! garments on the same skeleton it is outer over.
+//! A "garment" here is a whole linkset: its prims are rigged together
+//! and are never judged against each other, only against other
+//! linksets on the same skeleton, once, when the worn set changes; the
+//! summaries behind the verdict are cached per mesh asset for the
+//! session and nothing is sent to the grid. The scene pushes the
+//! *inner* garment's depth back by a shell
+//! (`DrawRecord::set_garment_shell`, scene/mod.rs) — one step per
+//! garment detected over it — so its fragments fail the depth test
+//! where they poke through the outer one. The outer garment, and every
+//! non-rigged object, keep their true depth: nothing of theirs is cut.
 
 use super::anim::Rig;
 use aurora_assets::{MeshFace, SkinInfo};
 use glam::{Mat4, Vec3};
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use uuid::Uuid;
 
 /// A rigged mesh in its bind pose: per skeleton joint, the median
 /// distance (m) of the vertices it drives from that joint's bone
@@ -209,56 +213,28 @@ pub fn compare(a: &GarmentStats, b: &GarmentStats) -> PairOrder {
     }
 }
 
-/// Cache key of a pair verdict: its two mesh asset ids, sorted, so the
-/// same pair is judged once however the garments were met.
-pub type PairKey = (Uuid, Uuid);
-
-fn pair_key(a: Uuid, b: Uuid) -> PairKey {
-    if a <= b { (a, b) } else { (b, a) }
-}
-
-/// The verdict of one pair, judged from the summaries and cached: the
-/// outer asset of the pair, if either is called outer.
-fn pair_outer(a: Uuid, b: Uuid, stats: &HashMap<Uuid, Arc<GarmentStats>>, verdicts: &mut HashMap<PairKey, PairOrder>) -> Option<Uuid> {
-    let key = pair_key(a, b);
-    let order = *verdicts.entry(key).or_insert_with(|| {
-        let (sa, sb) = (stats.get(&key.0), stats.get(&key.1));
-        match (sa, sb) {
-            (Some(sa), Some(sb)) => compare(sa, sb),
-            _ => PairOrder::None,
-        }
-    });
-    match order {
-        PairOrder::FirstOuter => Some(key.0),
-        PairOrder::SecondOuter => Some(key.1),
-        PairOrder::None => None,
-    }
-}
-
-/// Shell rank of each asset worn on one skeleton: how many of the other
-/// assets present it is outer over (confident pairs only). An asset
-/// with no confident win has no rank and grows no shell. `verdicts`
-/// carries the session's pair cache between calls.
-pub fn shell_ranks(
-    assets: &[Uuid],
-    stats: &HashMap<Uuid, Arc<GarmentStats>>,
-    verdicts: &mut HashMap<PairKey, PairOrder>,
-) -> HashMap<Uuid, u32> {
-    let mut ranks: HashMap<Uuid, u32> = HashMap::new();
-    for (i, &a) in assets.iter().enumerate() {
-        if !stats.contains_key(&a) {
-            continue;
-        }
-        for &b in &assets[i + 1..] {
-            if a == b || !stats.contains_key(&b) {
-                continue;
-            }
-            if let Some(outer) = pair_outer(a, b, stats, verdicts) {
-                *ranks.entry(outer).or_default() += 1;
-            }
+/// The summary of a whole garment: its prims' summaries combined per
+/// joint (the count-weighted average of their medians, counts summed;
+/// an approximation of the median of the union, exact enough for the
+/// millimetre thresholds of `compare`). A garment is a linkset: its
+/// prims are rigged together and are never judged against each other,
+/// only against other garments on the same skeleton.
+pub fn combined(summaries: &[&GarmentStats]) -> Option<GarmentStats> {
+    let mut by_joint: HashMap<u8, (f32, u32)> = HashMap::new();
+    for summary in summaries {
+        for &(joint, median, count) in &summary.joints {
+            let entry = by_joint.entry(joint).or_default();
+            entry.0 += median * count as f32;
+            entry.1 += count;
         }
     }
-    ranks
+    let mut joints: Vec<(u8, f32, u32)> = by_joint
+        .into_iter()
+        .filter(|&(_, (_, count))| count >= MIN_PER_JOINT)
+        .map(|(joint, (weighted, count))| (joint, weighted / count as f32, count))
+        .collect();
+    joints.sort_by_key(|&(joint, _, _)| joint);
+    (!joints.is_empty()).then_some(GarmentStats { joints })
 }
 
 /// The user's choice (Preferences › Graphics, set from the app each
@@ -338,22 +314,16 @@ mod tests {
     }
 
     #[test]
-    fn shell_ranks_count_confident_wins_only() {
-        let (body, shirt, jacket) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
-        let mut all = HashMap::new();
-        all.insert(body, Arc::new(stats(&[(1, 0.030, 900), (2, 0.030, 900)])));
-        all.insert(shirt, Arc::new(stats(&[(1, 0.045, 900), (2, 0.045, 900)])));
-        all.insert(jacket, Arc::new(stats(&[(1, 0.060, 900), (2, 0.060, 900)])));
-        let mut verdicts = HashMap::new();
-        let ranks = shell_ranks(&[body, shirt, jacket], &all, &mut verdicts);
-        assert_eq!(ranks.get(&jacket), Some(&2));
-        assert_eq!(ranks.get(&shirt), Some(&1));
-        assert_eq!(ranks.get(&body), None);
-        // judged once: a second call reuses the cached verdicts
-        let judged = verdicts.len();
-        let again = shell_ranks(&[jacket, body], &all, &mut verdicts);
-        assert_eq!(again.get(&jacket), Some(&1));
-        assert_eq!(verdicts.len(), judged);
+    fn combined_merges_a_linkset_prims_per_joint() {
+        // a two-prim garment: upper prim on the chest, lower on the spine
+        let upper = stats(&[(2, 0.040, 100)]);
+        let lower = stats(&[(1, 0.050, 300), (2, 0.060, 100)]);
+        let whole = combined(&[&upper, &lower]).expect("combined");
+        assert_eq!(whole.joints.len(), 2);
+        // joint 2: the count-weighted average of 0.040 and 0.060
+        assert!((whole.joints[1].1 - 0.050).abs() < 1e-6, "{whole:?}");
+        assert_eq!(whole.joints[1].2, 200);
+        assert!(combined(&[]).is_none());
     }
 
     #[test]

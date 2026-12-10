@@ -497,12 +497,12 @@ impl DrawRecord {
     }
 
     /// Bits 8..24 of `identity[2]`: a worn rigged face's garment shell in
-    /// units of 1/64 mm (the viewer's `scene/garment_layers.rs`): the outer
-    /// garment of a detected pair has its depth pulled nearer by this
-    /// much in the eye views (`eye_clip` in object.wgsl; its screen
-    /// position never moves), so a garment under it is hidden where it
-    /// pokes through by less than the shell. 0 (the default) leaves the
-    /// face untouched.
+    /// units of 1/64 mm (the viewer's `scene/garment_layers.rs`): an
+    /// inner garment of a detected pair has its depth pushed back by
+    /// this much in the eye views (`eye_clip` in object.wgsl; its screen
+    /// position never moves), so it is hidden where it pokes through
+    /// the outer garment (whose depth is untouched) by less than the
+    /// shell. 0 (the default) leaves the face untouched.
     pub const GARMENT_SHELL_SHIFT: u32 = 8;
     pub const GARMENT_SHELL_MAX: u32 = 0xFFFF;
 

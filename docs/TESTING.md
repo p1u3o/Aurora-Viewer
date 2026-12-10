@@ -6519,9 +6519,9 @@ both open states and the selection count. Capture at frame 620.
   jacket towards the start camera. Without garment occlusion the red
   strip shows through the blue plate; with
   `AURORA_GARMENT_OCCLUSION=1` (or the Preferences switch) the jacket is
-  detected as outer from the bind poses and its 8 mm shell hides the
-  bulge (the shirt still shows past the jacket's edges, where the jacket
-  has no fragment). A red strip with the switch on
+  detected as outer from the bind poses and the shirt's depth is pushed
+  back by its 8 mm shell, hiding the bulge (the shirt still shows past
+  the jacket's edges, where the jacket has no fragment). A red strip with the switch on
   means the pair was not called (check the log for the demo's worn
   ids) or the shell no longer reaches the depth test.
 - **`AURORA_DEMO_LOD_REPAIR=1`**: one shape, a knot of 51,200 triangles on

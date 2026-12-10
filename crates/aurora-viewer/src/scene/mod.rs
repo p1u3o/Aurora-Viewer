@@ -530,10 +530,12 @@ pub struct ObjGpu {
     /// Rigged: where its blended faces come among those of its skeleton
     /// (`blend_order::RigOrder`).
     pub rig_order: Option<blend_order::RigOrder>,
-    /// Worn rigged garment detected as outer over others on its skeleton
-    /// (`garment_layers::shell_ranks`): its shell in metres, applied to
-    /// its faces' records when they are built or reclassified. 0: none.
-    pub garment_thickness: f32,
+    /// Worn rigged garment detected as inner under others on its
+    /// skeleton (`garment_layers`): by how much (m) its faces' depth is
+    /// pushed back, applied to its records when they are built or
+    /// reclassified. 0: none. The whole linkset shares one value, so
+    /// its prims keep their order among themselves.
+    pub garment_bias: f32,
     pub mat_generation: u64,
     /// Geometry faces the records were built for (fully transparent faces
     /// get no record, so `faces` can be shorter).
@@ -1227,7 +1229,7 @@ pub struct Scene {
     /// never flips when a finer level arrives.
     garment_stats: HashMap<Uuid, Arc<garment_layers::GarmentStats>>,
     /// Pair verdicts judged between those summaries, by sorted asset pair.
-    garment_verdicts: HashMap<garment_layers::PairKey, garment_layers::PairOrder>,
+    garment_verdicts: HashMap<(Uuid, u32, u32), garment_layers::PairOrder>,
     /// Garment shells may have changed (a worn object changed, a summary
     /// arrived): the next sync reassigns them (`sync_garments`).
     garments_dirty: bool,
@@ -2009,14 +2011,17 @@ impl RiggedLayer {
     }
 }
 
-/// The garment shell of a face of an object whose detected thickness is
-/// `thickness` (`garment_layers`, `ObjGpu::garment_thickness`): only the
-/// faces that write depth can hide what is under them, so a blended or
-/// hidden face grows none (phase 1: a sheer outer garment hides nothing).
-fn garment_shell_for(thickness: f32, pass: Pass) -> f32 {
+/// The garment shell to write on a face of an inner garment whose
+/// detected depth push-back is `bias` (`garment_layers`,
+/// `ObjGpu::garment_bias`): every face that is drawn tests depth, so
+/// only a hidden face gets none. Pushing an inner face back hides it
+/// where it pokes through an outer garment that kept its true depth;
+/// a blended outer garment writes no depth to hide against, so a
+/// blended inner face is simply pushed back against everything.
+fn garment_bias_for(bias: f32, pass: Pass) -> f32 {
     match pass {
-        Pass::Blend | Pass::Hidden => 0.0,
-        _ => thickness,
+        Pass::Hidden => 0.0,
+        _ => bias,
     }
 }
 
@@ -4360,7 +4365,7 @@ impl Scene {
                     continue;
                 };
                 let neither_rigged_nor_hud = !g.rigged && !g.hud;
-                let thickness = g.garment_thickness;
+                let thickness = g.garment_bias;
                 let fading = self.lod_fade.is_fading(idx);
                 let mut any = false;
                 for (fi, f) in g.faces.iter_mut().enumerate() {
@@ -4386,7 +4391,7 @@ impl Scene {
                     // (a rank follows the pass: a rigged face's, and a
                     // blended face's of an object neither rigged nor a HUD)
                     let rank = face_layer_rank(f, neither_rigged_nor_hud);
-                    let shell = garment_shell_for(thickness, pass);
+                    let shell = garment_bias_for(thickness, pass);
                     let shell_changed = renderer
                         .records
                         .get(record)
@@ -4449,7 +4454,7 @@ impl Scene {
             // (a new record has rank 0: only another one is written)
             let rank = face_layer_rank(f, neither_rigged_nor_hud).filter(|&rank| rank != 0);
             let leafy = leafy_slot(foliage, alpha, f.base_slot);
-            let shell = garment_shell_for(g.garment_thickness, pass);
+            let shell = garment_bias_for(g.garment_bias, pass);
             if (mode != 0 || rank.is_some() || leafy || shell > 0.0)
                 && let Some(mut r) = renderer.records.get(f.record).copied()
             {
@@ -5631,11 +5636,13 @@ impl Scene {
     }
 
     /// Garment shells (`garment_layers.rs`): when the choice or the worn
-    /// sets changed, judge each skeleton's worn rigged meshes against
-    /// each other and give the outer ones their shell (rank × the user's
-    /// millimetres), rewriting the records of the faces whose pass writes
-    /// depth. Runs only when dirty or when the user's choice changed;
-    /// judging itself is cached per asset pair.
+    /// sets changed, judge each skeleton's worn garments (linksets)
+    /// against each other once and give each inner one its depth
+    /// push-back (one step of the user's millimetres per garment
+    /// detected over it), rewriting its faces' records. Runs only when
+    /// dirty or when the user's choice changed; the verdicts are cached
+    /// per pair of garments for the session, so rotating the avatar
+    /// changes nothing here.
     fn sync_garments(&mut self, renderer: &mut Renderer) {
         let choice = garment_layers::user();
         if !self.garments_dirty && self.garment_applied == Some(choice) {
@@ -5646,9 +5653,13 @@ impl Scene {
         let (enabled, step) = choice;
         let mut desired: HashMap<usize, f32> = HashMap::new();
         if enabled && step > 0.0 {
-            // worn rigged mesh assets per skeleton owner
-            let mut by_owner: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
-            let mut worn: Vec<(usize, Uuid, Uuid)> = Vec::new();
+            // Worn rigged prims grouped by garment: a garment is a
+            // linkset, judged as a whole against other linksets on the
+            // same skeleton, never prim against prim within itself (its
+            // prims are rigged together; overlaps between them are the
+            // garment's own construction). Non-rigged prims never enter:
+            // they keep their true depth and are never cut by this.
+            let mut garments: HashMap<(Uuid, u32), (Vec<usize>, Vec<Uuid>)> = HashMap::new();
             for (idx, g) in self.gpu.iter().enumerate() {
                 let Some(rig) = g.rig_order else { continue };
                 if rig.face_detail || g.hud {
@@ -5657,36 +5668,71 @@ impl Scene {
                 let (Some(owner), Some(GeomKey::Mesh { id, .. })) = (g.skeleton_owner, g.geom) else {
                     continue;
                 };
-                worn.push((idx, owner, id));
-                let assets = by_owner.entry(owner).or_default();
-                if !assets.contains(&id) {
-                    assets.push(id);
+                let entry = garments.entry((owner, rig.root)).or_default();
+                entry.0.push(idx);
+                if !entry.1.contains(&id) {
+                    entry.1.push(id);
                 }
             }
-            // ranks are per skeleton: the same asset worn by two avatars
-            // over different companions does not share a rank
-            for (owner, assets) in &by_owner {
-                let ranks = garment_layers::shell_ranks(assets, &self.garment_stats, &mut self.garment_verdicts);
-                for &(idx, worn_owner, id) in &worn {
-                    if worn_owner == *owner
-                        && let Some(&rank) = ranks.get(&id)
-                    {
-                        // capped: ranks over many garments must not pull
-                        // this one's depth nearer by more than the slider
-                        desired.insert(idx, (rank as f32 * step).min(0.032));
+            // one bind-pose summary per garment, from its prims' summaries
+            let mut summaries: HashMap<(Uuid, u32), garment_layers::GarmentStats> = HashMap::new();
+            for (key, (_, assets)) in &garments {
+                let refs: Vec<&garment_layers::GarmentStats> =
+                    assets.iter().filter_map(|a| self.garment_stats.get(a).map(|s| &**s)).collect();
+                if let Some(summary) = garment_layers::combined(&refs) {
+                    summaries.insert(*key, summary);
+                }
+            }
+            // per skeleton: judge each pair of garments once (cached by
+            // the pair's roots for this owner); the inner one of a
+            // confident pair gains a step of depth push-back. Detected
+            // once per worn set, then applied unchanged whatever the
+            // camera does.
+            let mut steps: HashMap<(Uuid, u32), u32> = HashMap::new();
+            let mut owners: Vec<Uuid> = garments.keys().map(|k| k.0).collect();
+            owners.sort();
+            owners.dedup();
+            for owner in owners {
+                let keys: Vec<(Uuid, u32)> = garments
+                    .keys()
+                    .filter(|k| k.0 == owner && summaries.contains_key(*k))
+                    .copied()
+                    .collect();
+                for (i, &ka) in keys.iter().enumerate() {
+                    for &kb in &keys[i + 1..] {
+                        let (lo, hi) = if ka.1 <= kb.1 { (ka, kb) } else { (kb, ka) };
+                        let order = *self
+                            .garment_verdicts
+                            .entry((owner, lo.1, hi.1))
+                            .or_insert_with(|| garment_layers::compare(&summaries[&lo], &summaries[&hi]));
+                        match order {
+                            garment_layers::PairOrder::FirstOuter => *steps.entry(hi).or_default() += 1,
+                            garment_layers::PairOrder::SecondOuter => *steps.entry(lo).or_default() += 1,
+                            garment_layers::PairOrder::None => {}
+                        }
+                    }
+                }
+            }
+            for (key, (indices, _)) in &garments {
+                if let Some(&n) = steps.get(key) {
+                    // capped: garments detected over this one must not
+                    // push its depth back by more than the slider allows
+                    let bias = (n as f32 * step).min(0.032);
+                    for &idx in indices {
+                        desired.insert(idx, bias);
                     }
                 }
             }
         }
         for (idx, g) in self.gpu.iter_mut().enumerate() {
             let want = desired.get(&idx).copied().unwrap_or(0.0);
-            if g.garment_thickness == want {
+            if g.garment_bias == want {
                 continue;
             }
-            g.garment_thickness = want;
+            g.garment_bias = want;
             if want > 0.0 {
                 log::info!(
-                    "garment shell: object {} mesh {:?} shells {:.1} mm",
+                    "garment bias: object {} mesh {:?} pushed back {:.1} mm",
                     idx,
                     match g.geom {
                         Some(GeomKey::Mesh { id, .. }) => id,
@@ -5696,7 +5742,7 @@ impl Scene {
                 );
             }
             for f in &g.faces {
-                let shell = garment_shell_for(want, f.pass);
+                let shell = garment_bias_for(want, f.pass);
                 if let Some(mut r) = renderer.records.get(f.record).copied()
                     && (r.garment_shell() - shell).abs() > 1e-6
                 {
