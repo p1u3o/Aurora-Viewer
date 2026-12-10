@@ -5701,10 +5701,11 @@ impl Scene {
                 for (i, &ka) in keys.iter().enumerate() {
                     for &kb in &keys[i + 1..] {
                         let (lo, hi) = if ka.1 <= kb.1 { (ka, kb) } else { (kb, ka) };
-                        let order = *self
-                            .garment_verdicts
-                            .entry((owner, lo.1, hi.1))
-                            .or_insert_with(|| garment_layers::compare(&summaries[&lo], &summaries[&hi]));
+                        let order = *self.garment_verdicts.entry((owner, lo.1, hi.1)).or_insert_with(|| {
+                            let order = garment_layers::compare(&summaries[&lo], &summaries[&hi]);
+                            log::info!("garment verdict: avatar {owner} linksets {} vs {}: {order:?}", lo.1, hi.1);
+                            order
+                        });
                         match order {
                             garment_layers::PairOrder::FirstOuter => *steps.entry(hi).or_default() += 1,
                             garment_layers::PairOrder::SecondOuter => *steps.entry(lo).or_default() += 1,
@@ -5731,7 +5732,7 @@ impl Scene {
             }
             g.garment_bias = want;
             if want > 0.0 {
-                log::info!(
+                log::debug!(
                     "garment bias: object {} mesh {:?} pushed back {:.1} mm",
                     idx,
                     match g.geom {

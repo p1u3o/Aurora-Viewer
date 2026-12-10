@@ -25,7 +25,7 @@
 //! Aurora phase 1 detects the order itself, once per pair of mesh
 //! assets, from the bind pose: for each skeleton joint both garments
 //! follow, the median distance of their vertices from the joint's bone
-//! segment in the pose the meshes were uploaded in (the pose the
+//! axis in the pose the meshes were uploaded in (the pose the
 //! shader's skinning starts from). The garment sitting farther out over
 //! the shared joints is the outer one. Pairs too close to call (both
 //! fitted tight to the same body, so the poke comes only from their
@@ -49,7 +49,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// A rigged mesh in its bind pose: per skeleton joint, the median
 /// distance (m) of the vertices it drives from that joint's bone
-/// segment, and how many vertices they were. Built once on the geometry
+/// axis, and how many vertices they were. Built once on the geometry
 /// worker when a level of the mesh is built (`summarize`,
 /// scene/meshes.rs); `None` verdicts need no storage compactness beyond
 /// this: at most one entry per joint of the skeleton.
@@ -72,15 +72,17 @@ const MIN_DIFF_M: f32 = 0.002;
 /// (the smaller count per joint) on the winning side.
 const MIN_AGREE: f32 = 0.70;
 
-/// Distance from `p` to the segment `a`..`b`.
-fn segment_distance(p: Vec3, a: Vec3, b: Vec3) -> f32 {
+/// Radial distance from `p` to the bone axis line through `a` and `b`
+/// (not the clamped segment: a garment longer than another must not
+/// measure "farther out" merely for extending past the segment's ends,
+/// which would judge a shorter shirt inner to the body under it).
+fn axis_distance(p: Vec3, a: Vec3, b: Vec3) -> f32 {
     let ab = b - a;
     let len2 = ab.length_squared();
     if len2 <= 1e-12 {
         return p.distance(a);
     }
-    let t = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
-    p.distance(a + ab * t)
+    (p - a).cross(ab).length() / len2.sqrt()
 }
 
 /// Rest position of skeleton joint `j` (its default world matrix's
@@ -96,7 +98,7 @@ fn rest_pos(rig: &Rig, cache: &mut [Option<Vec3>], j: usize) -> Option<Vec3> {
 /// The bind-pose summary of one rigged mesh: every vertex goes to the
 /// joint of its largest skin weight (through the mesh's joint names,
 /// as the GPU skin bindings resolve them, `Rig::skin_bind`), at its
-/// distance from that joint's bone segment after the mesh's bind
+/// radial distance from that joint's bone axis after the mesh's bind
 /// shape — the space `mesh_to_faces` uploads. `None` without a skin,
 /// without weights, or without a joint worth counting.
 pub fn summarize(faces: &[MeshFace], skin: &SkinInfo, rig: &Rig) -> Option<GarmentStats> {
@@ -143,7 +145,7 @@ pub fn summarize(faces: &[MeshFace], skin: &SkinInfo, rig: &Rig) -> Option<Garme
                 .flatten()
                 .and_then(|parent| rest_pos(rig, &mut rest, parent))
                 .unwrap_or(a);
-            by_joint[skel].push(segment_distance(p, a, b));
+            by_joint[skel].push(axis_distance(p, a, b));
         }
     }
     let mut joints = Vec::new();
@@ -282,10 +284,12 @@ mod tests {
     }
 
     #[test]
-    fn segment_distance_is_to_the_segment_not_the_ends() {
-        assert!((segment_distance(Vec3::new(0.0, 3.0, 0.0), Vec3::ZERO, Vec3::X) - 3.0).abs() < 1e-6);
-        assert!((segment_distance(Vec3::new(2.0, 3.0, 0.0), Vec3::ZERO, Vec3::X) - 10f32.sqrt()).abs() < 1e-5);
-        assert!((segment_distance(Vec3::new(0.0, 0.0, 4.0), Vec3::ZERO, Vec3::ZERO) - 4.0).abs() < 1e-6);
+    fn axis_distance_is_radial_not_along_the_bone() {
+        assert!((axis_distance(Vec3::new(0.0, 3.0, 0.0), Vec3::ZERO, Vec3::X) - 3.0).abs() < 1e-6);
+        // past the segment's end the distance is still the radial one,
+        // not to the end point: length must not pose as thickness
+        assert!((axis_distance(Vec3::new(2.0, 3.0, 0.0), Vec3::ZERO, Vec3::X) - 3.0).abs() < 1e-6);
+        assert!((axis_distance(Vec3::new(0.0, 0.0, 4.0), Vec3::ZERO, Vec3::ZERO) - 4.0).abs() < 1e-6);
     }
 
     #[test]
