@@ -1672,7 +1672,10 @@ fn build_mesh_lod(
                 .as_ref()
                 .filter(|s| !s.joint_names.is_empty())
                 .map(|s| (0..s.joint_names.len()).map(|i| i.min(255) as u8).collect());
-            JobResult::geometry(key, mesh_to_faces(&faces, xform, map.as_deref()), (1.0, 0.0), pool)
+            // the bind-pose garment summary (scene/garment_layers.rs):
+            // once per built level, judged between pairs on the main thread
+            let garment = skin.as_deref().and_then(|skin| super::garment_layers::summarize(&faces, skin, rig));
+            JobResult::geometry(key, mesh_to_faces(&faces, xform, map.as_deref()), (1.0, 0.0), pool, garment)
         }
         Err(e) => {
             invalid_lods.fetch_or(1 << actual, Ordering::Relaxed);

@@ -2059,6 +2059,13 @@ pub struct Settings {
     /// (aurora-render oit_stochastic.rs), an estimate of that order from 8
     /// random samples per pixel, under MSAA too.
     pub blend_order: u8,
+    /// Hide an inner worn rigged garment where it pokes through the outer
+    /// one (`scene/garment_layers.rs`): the outer garment is detected
+    /// from the bind poses and grows a shell by `garment_shell_mm` per
+    /// layer in depth. Off by default until human validation.
+    pub garment_occlusion: bool,
+    /// The garment shell per layer, in millimetres (0..=32).
+    pub garment_shell_mm: u32,
     /// With FSR, its quality mode: 0 native AA, 1 quality (the default),
     /// 2 balanced, 3 performance, 4 ultra performance.
     pub fsr_quality: u8,
@@ -3337,6 +3344,8 @@ impl Default for Settings {
             shadow_intensity: SHADOW_INTENSITY,
             antialiasing: 6,
             blend_order: crate::graphics_presets::BLEND_ORDER_FULL,
+            garment_occlusion: false,
+            garment_shell_mm: 8,
             fsr_quality: 1,
             fsr_sharpness: 80,
             dlss: false,
@@ -4421,6 +4430,7 @@ impl Settings {
         if self.blend_order > crate::graphics_presets::BLEND_ORDER_STOCHASTIC {
             self.blend_order = crate::graphics_presets::BLEND_ORDER_FULL;
         }
+        self.garment_shell_mm = crate::scene::garment_layers::clamp_mm(self.garment_shell_mm);
         self.fsr_quality = self.fsr_quality.min(4);
         self.fsr_sharpness = self.fsr_sharpness.min(100);
         if self.dlss_model > 3 {

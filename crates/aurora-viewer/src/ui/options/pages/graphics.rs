@@ -1472,6 +1472,23 @@ fn image(cx: &mut Cx) {
             &field!(blend_order),
             |ui, s| blend_order_choice(ui, &p, &mut s.blend_order),
         );
+        // hiding an inner garment where it pokes through the outer one
+        // (scene/garment_layers.rs), beyond the Legacy Viewer
+        cx.toggle(
+            tr!("ui-options-garment-occlusion"),
+            tr!("ui-options-garment-occlusion-help"),
+            &field!(garment_occlusion),
+        );
+        let off = !cx.s.garment_occlusion;
+        cx.subs(off, |cx| {
+            cx.slider(
+                tr!("ui-options-garment-shell"),
+                "",
+                &field!(garment_shell_mm),
+                0..=32,
+                tr!("ui-options-garment-shell-unit"),
+            );
+        });
     });
     // FSR's own settings (aurora_render fsr.rs), greyed under another
     // anti-aliasing; DLSS's under its own name, where it draws instead

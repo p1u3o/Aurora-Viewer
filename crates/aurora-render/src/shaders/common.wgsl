@@ -553,6 +553,9 @@ const LAYER_DEPTH_STEP: f32 = 9.5367431640625e-7; // 2^-20
 const FLAG_STUDIO_STAGE: u32 = 536870912u; // flags.w bit 29, local scenery, not the avatar reveal
 const FLAG_PICK_IGNORES_ALPHA: u32 = 268435456u; // flags.w bit 28, Alt-focus keeps clear texels (emissive mask mode)
 const FOLIAGE_MARK: u32 = 1u; // identity.z bit 0, Aurora Weather's foliage (fs_canopy)
+// identity.z bits 8..24: garment shell thickness in 1/64 mm (types.rs DrawRecord::set_garment_shell, object.wgsl placed_ep)
+const GARMENT_SHELL_SHIFT: u32 = 8u;
+const GARMENT_SHELL_MAX: u32 = 65535u;
 const PORTAL_HALF_WIDTH: f32 = 1.0;
 const PORTAL_HALF_HEIGHT: f32 = 1.5;
 const PORTAL_SURFACE_SCALE: f32 = 1.16;

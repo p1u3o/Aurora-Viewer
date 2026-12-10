@@ -412,7 +412,14 @@ fn prev_placed_model(rec: DrawRecord, in: VsIn, eye: vec3<f32>) -> mat4x4<f32> {
 // placed as it was then. Its live morphs (lip_delta) count as they are now:
 // their motion is left out.
 fn motion_clips(rec: DrawRecord, in: VsIn, ep: vec4<f32>) -> mat2x4<f32> {
-    let prev = prev_placed_model(rec, in, frame.eye.xyz) * vec4<f32>(vertex_position(rec, in), 1.0);
+    let prev_model = prev_placed_model(rec, in, frame.eye.xyz);
+    var prev = prev_model * vec4<f32>(vertex_position(rec, in), 1.0);
+    // the garment shell as placed_ep applies it now, so the motion of a
+    // shelled vertex is the motion of the point that was drawn
+    let shell = garment_shell(rec);
+    if (shell > 0.0) {
+        prev += vec4<f32>(shelled_normal(rec, prev_model, in) * shell, 0.0);
+    }
     // both on this frame's curved planet: its centre moves with the camera,
     // which changes the drop by dÂ·Î”/R (a camera moving a metre a frame: a
     // fifth of a millimetre at 1 km on the Earth), no motion to show
@@ -431,6 +438,37 @@ fn skinned_model(rec: DrawRecord, in: VsIn) -> mat4x4<f32> {
 // changes).
 fn eye_model(rec: DrawRecord, in: VsIn) -> mat4x4<f32> {
     return placed_model(rec, in, frame.eye.xyz);
+}
+
+// A worn rigged face's garment shell (DrawRecord::set_garment_shell, in
+// metres): the outer garment of a detected pair (the viewer's
+// scene/garment_layers.rs) grows by it along its normals in the eye views,
+// so a garment under it fails the depth test where it pokes through by
+// less than the shell. 0: untouched.
+fn garment_shell(rec: DrawRecord) -> f32 {
+    return f32((rec.identity.z >> GARMENT_SHELL_SHIFT) & GARMENT_SHELL_MAX) / 64000.0;
+}
+
+// The vertex normal `model` places, made unit: the direction the shell
+// grows along (vs_main's shading normal, without its length).
+fn shelled_normal(rec: DrawRecord, model: mat4x4<f32>, in: VsIn) -> vec3<f32> {
+    let n = cofactor(model) * vertex_normal(rec, in);
+    let len = length(n);
+    return select(vec3<f32>(0.0), n / len, len > 1e-12);
+}
+
+// The placed vertex of the eye views (vs_main and the depth prepasses, so
+// they keep agreeing on a shelled face's depth): its position by `model`,
+// pushed out along its normal by the face's garment shell. Only the eye
+// views grow, by millimetres: picking and shadows keep the mesh as made
+// (vs_pick, vs_shadow do not go through here).
+fn placed_ep(rec: DrawRecord, in: VsIn, model: mat4x4<f32>) -> vec4<f32> {
+    var ep = model * vec4<f32>(vertex_position(rec, in), 1.0);
+    let shell = garment_shell(rec);
+    if (shell > 0.0) {
+        ep += vec4<f32>(shelled_normal(rec, model, in) * shell, 0.0);
+    }
+    return ep;
 }
 
 // Clip position of an eye view (`ep` relative to the eye) with the face's
@@ -740,7 +778,7 @@ fn vs_main(in: VsIn) -> VsOut {
         return none;
     }
     let model = eye_model(rec, in);
-    let ep = model * vec4<f32>(vertex_position(rec, in), 1.0);
+    let ep = placed_ep(rec, in, model);
     // (lighting, shadows and fog keep region coordinates)
     let wp = vec4<f32>(ep.xyz + frame.eye.xyz, ep.w);
     var out: VsOut;
@@ -886,7 +924,7 @@ fn fs_hud(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
 fn vs_depth(in: VsIn) -> DepthOut {
     let rec = records[in.instance];
     let model = eye_model(rec, in);
-    let ep = model * vec4<f32>(vertex_position(rec, in), 1.0);
+    let ep = placed_ep(rec, in, model);
     var out: DepthOut;
     out.clip = eye_clip(rec, ep);
     out.world_pos = ep.xyz + frame.eye.xyz;
@@ -954,7 +992,7 @@ fn normal_composition(rec: DrawRecord) -> f32 {
 fn vs_depth_normal(in: VsIn) -> DepthNormalOut {
     let rec = records[in.instance];
     let model = eye_model(rec, in);
-    let ep = model * vec4<f32>(vertex_position(rec, in), 1.0);
+    let ep = placed_ep(rec, in, model);
     var out: DepthNormalOut;
     out.clip = eye_clip(rec, ep);
     out.normal = cofactor(model) * vertex_normal(rec, in);
@@ -987,7 +1025,7 @@ fn vs_depth_mask_normal(in: VsIn) -> DepthMaskOut {
         return none;
     }
     let model = eye_model(rec, in);
-    let ep = model * vec4<f32>(vertex_position(rec, in), 1.0);
+    let ep = placed_ep(rec, in, model);
     var out: DepthMaskOut;
     out.clip = eye_clip(rec, ep);
     out.world_pos = ep.xyz + frame.eye.xyz;

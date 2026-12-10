@@ -190,6 +190,7 @@ Actual grid login and teleporting are performed by the human.
 | `AURORA_MAX_AVATARS`, `AURORA_MAX_COMPLEXITY`, `AURORA_AA`, `AURORA_PROJECTOR_SHADOWS` | Override these settings |
 | `AURORA_SHADOWS=0..4` | Override the shadow quality, the Shadows switch with it (details below) |
 | `AURORA_BLEND_ORDER=<0..5>` | Override the order of transparent surfaces: 0 sorted (Standard), 1 to 4 exact, from fast to full, 5 stochastic |
+| `AURORA_GARMENT_OCCLUSION=0\|1`, `AURORA_GARMENT_SHELL_MM=<0..32>` | Override "Hide clothing poking through an outer garment" and its shell thickness (Graphics › Image), for that launch only |
 | `AURORA_LOCAL_LIGHTS=0..64` | Overrides "Maximum nearby lights" (Graphics › Light) |
 | `AURORA_PROJECTOR_SHADOW_LIMIT=1..16` | Override the projector shadow budget (default 2) |
 | `AURORA_HDR=0\|1` | Overrides "HDR and Emissive" (Graphics › Image) |
@@ -6148,6 +6149,7 @@ both open states and the selection count. Capture at frame 620.
 | `AURORA_DEMO_MASK_255=<alpha>` | A texture of flat alpha 250-254 on two panels; the one with a Mask of cutoff 255 is hidden; 255: no alpha channel, shown whole (#2276) |
 | `AURORA_DEMO_RIGGED_PROP=1` | A rigged mesh chain rezzed on a cube ahead of the start position, and the same chain worn by our avatar |
 | `AURORA_DEMO_COPLANAR_LAYERS=1` | A worn dark layer lying exactly on a worn skin, in eight strips behind our avatar; `aux`: a blended bake over an add-on's own opaque face |
+| `AURORA_DEMO_GARMENT_POKE=1` | A red shirt poking 5 mm through a blue jacket behind our avatar (`AURORA_GARMENT_OCCLUSION=1` hides the poke) |
 | `AURORA_DEMO_VEILS=<n>[,<strings>[,<gap cm>]]` | A hall hung with `n` lace curtains, some crossing the others, and glowing strings among them: order and cost of many blended layers |
 | `AURORA_DEMO_COPLANAR_DECAL=1`, `mask`, `blend` or `layers` | Two dirt strips blended over a grass face of the same static mesh, 9 m along the start view (#3059); `layers`: three blended faces on it and on one another |
 | `AURORA_DEMO_LOD_REPAIR=1`, `switch`, `field` or `worn` | A mesh with collapsed levels of detail, one with heavy levels and one whose levels have the wrong shape, as uploaded and repaired, in rows at 6.5, 10, 36 and 71 m along the start view; `switch`: the two settings go off, then on again; `field`: one dense mesh in rows from 2.5 to 14 m, through the lighter versions of its high level; `worn`: the avatars of `AURORA_DEMO_CROWD` wear a dense rigged knot, through the lighter versions of what an avatar wears |
@@ -6510,6 +6512,18 @@ both open states and the selection count. Capture at frame 620.
   through it: a blended face, bake or not, lies over the opaque and masked
   faces under it (`rigged_layer_rank`). A dark strip means the blended
   bake ranks under the face it lies on again.
+- **`AURORA_DEMO_GARMENT_POKE=1`**: two rigged plates behind our avatar
+  (`demo_garment_poke.rs`), at frame 120: a red shirt at 0.30 m from the
+  torso bones and a blue jacket at 0.36 m, both bound to the spine and
+  the chest, the shirt's third strip bulging to 0.365 m, 5 mm past the
+  jacket towards the start camera. Without garment occlusion the red
+  strip shows through the blue plate; with
+  `AURORA_GARMENT_OCCLUSION=1` (or the Preferences switch) the jacket is
+  detected as outer from the bind poses and its 8 mm shell hides the
+  bulge (the shirt still shows past the jacket's edges, where the jacket
+  has no fragment). A red strip with the switch on
+  means the pair was not called (check the log for the demo's worn
+  ids) or the shell no longer reaches the depth test.
 - **`AURORA_DEMO_LOD_REPAIR=1`**: one shape, a knot of 51,200 triangles on
   a round base (`demo_lod_repair.rs`), as three mesh assets with the faults
   that "Repair poor levels of detail" (Preferences › Graphics,

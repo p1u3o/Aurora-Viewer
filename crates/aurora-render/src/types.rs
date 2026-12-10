@@ -410,8 +410,10 @@ pub struct DrawRecord {
     /// same on every launch; the stochastic masks are seeded by it and the
     /// triangle, oit_stochastic.rs). y: the prim's scene index plus one,
     /// shared by all its faces in the selection outline (zero is background).
-    /// z: marks ([`DrawRecord::FOLIAGE`]). w: its part in a change of its
-    /// object's level of detail ([`lod_fade_value`], 0: none).
+    /// z: marks ([`DrawRecord::FOLIAGE`] bit 0) and the garment shell
+    /// thickness in metres ([`DrawRecord::set_garment_shell`], bits 8..).
+    /// w: its part in a change of its object's level of detail
+    /// ([`lod_fade_value`], 0: none).
     pub identity: [u32; 4],
 }
 
@@ -492,6 +494,25 @@ impl DrawRecord {
 
     pub fn set_foliage(&mut self, on: bool) {
         self.identity[2] = (self.identity[2] & !Self::FOLIAGE) | if on { Self::FOLIAGE } else { 0 };
+    }
+
+    /// Bits 8..24 of `identity[2]`: a worn rigged face's garment shell in
+    /// units of 1/64 mm (the viewer's `scene/garment_layers.rs`): the outer
+    /// garment of a detected pair pushes its placed vertices out along
+    /// their normals by this much in the eye-view passes (`placed_ep` in
+    /// object.wgsl), so a garment under it is hidden where it pokes through
+    /// by less than the shell. 0 (the default) leaves the face untouched.
+    pub const GARMENT_SHELL_SHIFT: u32 = 8;
+    pub const GARMENT_SHELL_MAX: u32 = 0xFFFF;
+
+    pub fn garment_shell(&self) -> f32 {
+        (((self.identity[2] >> Self::GARMENT_SHELL_SHIFT) & Self::GARMENT_SHELL_MAX) as f32) / 64_000.0
+    }
+
+    pub fn set_garment_shell(&mut self, metres: f32) {
+        let mask = Self::GARMENT_SHELL_MAX << Self::GARMENT_SHELL_SHIFT;
+        let packed = (metres * 64_000.0).round().clamp(0.0, Self::GARMENT_SHELL_MAX as f32) as u32;
+        self.identity[2] = (self.identity[2] & !mask) | (packed << Self::GARMENT_SHELL_SHIFT);
     }
 
     /// [`lod_fade_value`] mode of the faces of an object's new level: shown
@@ -3806,6 +3827,32 @@ mod tests {
         );
         record.set_layer_rank(0);
         assert_eq!(record.flags[3], animation | flags::OBJECT_MASK_PICK | flags::WORLD_BLEND_PICK);
+    }
+
+    #[test]
+    fn garment_shell_keeps_the_foliage_mark_and_round_trips() {
+        let mut record = DrawRecord {
+            identity: [7, 42, DrawRecord::FOLIAGE, 9],
+            ..Default::default()
+        };
+        assert_eq!(record.garment_shell(), 0.0);
+        for metres in [0.0f32, 0.004, 0.008, 0.016, 0.032] {
+            record.set_garment_shell(metres);
+            assert!((record.garment_shell() - metres).abs() < 0.0001, "{metres}");
+            assert!(record.foliage(), "the foliage mark survives");
+            assert_eq!(record.identity[0], 7);
+            assert_eq!(record.identity[1], 42);
+            assert_eq!(record.identity[3], 9);
+        }
+        record.set_garment_shell(2.0);
+        assert!((record.garment_shell() - (DrawRecord::GARMENT_SHELL_MAX as f32) / 64_000.0).abs() < 0.0001);
+        record.set_garment_shell(-1.0);
+        assert_eq!(record.garment_shell(), 0.0);
+        record.set_garment_shell(0.008);
+        let wgsl = include_str!("shaders/common.wgsl");
+        assert!(wgsl.contains(&format!("const GARMENT_SHELL_SHIFT: u32 = {}u;", DrawRecord::GARMENT_SHELL_SHIFT)));
+        assert!(wgsl.contains(&format!("const GARMENT_SHELL_MAX: u32 = {}u;", DrawRecord::GARMENT_SHELL_MAX)));
+        assert!(include_str!("shaders/object.wgsl").contains("fn placed_ep("));
     }
 
     /// The shaders read the rank with the same bits, in the same flags word.

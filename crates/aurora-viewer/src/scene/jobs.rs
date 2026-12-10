@@ -152,6 +152,9 @@ pub enum JobResult {
     Geometry {
         key: GeomKey,
         geom: PreparedGeom,
+        /// A rigged mesh's bind-pose garment summary
+        /// (`garment_layers::summarize`), when the mesh has a skin.
+        garment: Option<super::garment_layers::GarmentStats>,
         /// LLVolume::getSurfaceArea (sculpts; 1 otherwise).
         area: f32,
         /// The swept grid's area of prims and sculpts (surface_area.rs).
@@ -268,11 +271,13 @@ impl JobResult {
         (faces, min, max): (Vec<FaceData>, Vec3, Vec3),
         (area, grid_area): (f32, f32),
         pool: Option<&StagingPool>,
+        garment: Option<super::garment_layers::GarmentStats>,
     ) -> Self {
         let pick = !matches!(key, GeomKey::AvatarPart(_) | GeomKey::AvatarMorph { .. });
         JobResult::Geometry {
             key,
             geom: PreparedGeom::new(faces, min, max, pick, pool),
+            garment,
             area,
             grid_area,
         }

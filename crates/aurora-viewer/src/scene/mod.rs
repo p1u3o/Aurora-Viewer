@@ -70,6 +70,7 @@ pub(crate) mod flexible;
 mod fog_ground;
 mod foot_scope;
 mod foot_support;
+pub mod garment_layers;
 pub mod geometry_need;
 mod grounding;
 mod hand_ik;
@@ -529,6 +530,10 @@ pub struct ObjGpu {
     /// Rigged: where its blended faces come among those of its skeleton
     /// (`blend_order::RigOrder`).
     pub rig_order: Option<blend_order::RigOrder>,
+    /// Worn rigged garment detected as outer over others on its skeleton
+    /// (`garment_layers::shell_ranks`): its shell in metres, applied to
+    /// its faces' records when they are built or reclassified. 0: none.
+    pub garment_thickness: f32,
     pub mat_generation: u64,
     /// Geometry faces the records were built for (fully transparent faces
     /// get no record, so `faces` can be shorter).
@@ -1217,6 +1222,18 @@ pub struct Scene {
     /// Avatars whose bake slots shown by their attachments (`bom_mask`)
     /// may have changed: something they wear changed, arrived or left.
     bom_stale: FastSet<usize>,
+    /// Bind-pose garment summaries by mesh asset (`garment_layers`): the
+    /// first level built of a mesh wins for the session, so a verdict
+    /// never flips when a finer level arrives.
+    garment_stats: HashMap<Uuid, Arc<garment_layers::GarmentStats>>,
+    /// Pair verdicts judged between those summaries, by sorted asset pair.
+    garment_verdicts: HashMap<garment_layers::PairKey, garment_layers::PairOrder>,
+    /// Garment shells may have changed (a worn object changed, a summary
+    /// arrived): the next sync reassigns them (`sync_garments`).
+    garments_dirty: bool,
+    /// The user's garment choice the current shells were assigned with:
+    /// a change reassigns them too.
+    garment_applied: Option<(bool, f32)>,
     /// What the lists look for in each object slot (list_index.rs).
     list_index: list_index::ListIndex,
     /// Objects with light parameters (kept by `sync_object`, which sees every
@@ -1992,6 +2009,17 @@ impl RiggedLayer {
     }
 }
 
+/// The garment shell of a face of an object whose detected thickness is
+/// `thickness` (`garment_layers`, `ObjGpu::garment_thickness`): only the
+/// faces that write depth can hide what is under them, so a blended or
+/// hidden face grows none (phase 1: a sheer outer garment hides nothing).
+fn garment_shell_for(thickness: f32, pass: Pass) -> f32 {
+    match pass {
+        Pass::Blend | Pass::Hidden => 0.0,
+        _ => thickness,
+    }
+}
+
 /// Layer rank to write on a face's record once its pass is known: a rigged
 /// face's (`rigged_layer_rank`), or a blended face's of an object that is
 /// neither rigged nor a HUD (`stacked_layer_rank`); `None` leaves the record
@@ -2355,6 +2383,10 @@ impl Scene {
             visit_tmp: Vec::new(),
             fresh_usage: Default::default(),
             bom_stale: Default::default(),
+            garment_stats: HashMap::new(),
+            garment_verdicts: HashMap::new(),
+            garments_dirty: false,
+            garment_applied: None,
             list_index: Default::default(),
             light_objects: Default::default(),
             light_textures: HashMap::new(),
@@ -2606,7 +2638,7 @@ impl Scene {
                 self.jobs.spawn_or(
                     move || {
                         let mesh = aurora_prim::generate_volume(&params, detail);
-                        JobResult::geometry(key, jobs::volume_to_faces(&mesh), (1.0, mesh.grid_area), pool.as_deref())
+                        JobResult::geometry(key, jobs::volume_to_faces(&mesh), (1.0, mesh.grid_area), pool.as_deref(), None)
                     },
                     failed,
                 );
@@ -2624,7 +2656,7 @@ impl Scene {
                             &sim.path(Vec3::ZERO, Quat::IDENTITY),
                             Vec3::ONE,
                         );
-                        JobResult::geometry(key, jobs::volume_to_faces(&mesh), (1.0, 0.0), pool.as_deref())
+                        JobResult::geometry(key, jobs::volume_to_faces(&mesh), (1.0, 0.0), pool.as_deref(), None)
                     },
                     failed,
                 );
@@ -2647,6 +2679,7 @@ impl Scene {
                             jobs::volume_to_faces(&mesh),
                             (mesh.surface_area, mesh.grid_area),
                             pool.as_deref(),
+                            None,
                         )
                     },
                     failed,
@@ -2664,6 +2697,7 @@ impl Scene {
                             jobs::volume_to_faces(&mesh),
                             (mesh.surface_area, mesh.grid_area),
                             pool.as_deref(),
+                            None,
                         )
                     },
                     failed,
@@ -2679,7 +2713,7 @@ impl Scene {
                     move || {
                         let s = aurora_prim::tree::tree_species(Some(species));
                         let mesh = aurora_prim::tree::generate_tree(s, plants::tree_lod(lod));
-                        JobResult::geometry(key, jobs::volume_to_faces(&mesh), (1.0, 0.0), pool.as_deref())
+                        JobResult::geometry(key, jobs::volume_to_faces(&mesh), (1.0, 0.0), pool.as_deref(), None)
                     },
                     failed,
                 );
@@ -2707,7 +2741,7 @@ impl Scene {
                 move || match lib.parts.get(part as usize) {
                     Some(p) => {
                         let (face, min, max) = morph::morphed(p, &w);
-                        JobResult::geometry(key, (vec![Some(face)], min, max), (1.0, 0.0), pool.as_deref())
+                        JobResult::geometry(key, (vec![Some(face)], min, max), (1.0, 0.0), pool.as_deref(), None)
                     }
                     None => JobResult::GeometryFailed { key },
                 },
@@ -2871,11 +2905,21 @@ impl Scene {
                 JobResult::Geometry {
                     key,
                     geom,
+                    garment,
                     area,
                     grid_area,
                 } => {
                     if grid_area > 0.0 {
                         self.grid_area.insert(key, grid_area);
+                    }
+                    // a rigged mesh's bind-pose garment summary
+                    // (garment_layers.rs): the first level built wins
+                    if let GeomKey::Mesh { id, .. } = key
+                        && let Some(stats) = garment
+                        && !self.garment_stats.contains_key(&id)
+                    {
+                        self.garment_stats.insert(id, Arc::new(stats));
+                        self.garments_dirty = true;
                     }
                     self.finish_geometry(renderer, key, geom, area)
                 }
@@ -4221,6 +4265,8 @@ impl Scene {
         self.stats.geom_pending = self.geom_pending;
         self.stats.jobs = self.jobs.pending();
         self.stats.sync_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        self.sync_garments(renderer);
+        step(&mut slow, "garments");
         // Textures changed alpha class (first texels, a finer level): the
         // faces using their slots are classified again (new faces are
         // classified when built).
@@ -4314,6 +4360,7 @@ impl Scene {
                     continue;
                 };
                 let neither_rigged_nor_hud = !g.rigged && !g.hud;
+                let thickness = g.garment_thickness;
                 let fading = self.lod_fade.is_fading(idx);
                 let mut any = false;
                 for (fi, f) in g.faces.iter_mut().enumerate() {
@@ -4339,7 +4386,12 @@ impl Scene {
                     // (a rank follows the pass: a rigged face's, and a
                     // blended face's of an object neither rigged nor a HUD)
                     let rank = face_layer_rank(f, neither_rigged_nor_hud);
-                    if (mode_changed || rank.is_some() || foliage_changed)
+                    let shell = garment_shell_for(thickness, pass);
+                    let shell_changed = renderer
+                        .records
+                        .get(record)
+                        .is_some_and(|r| (r.garment_shell() - shell).abs() > 1e-6);
+                    if (mode_changed || rank.is_some() || foliage_changed || shell_changed)
                         && let Some(mut r) = renderer.records.get(record).copied()
                     {
                         r.flags[0] = (r.flags[0] & !(flags::ALPHA_BLEND | flags::ALPHA_MASK)) | mode;
@@ -4347,6 +4399,7 @@ impl Scene {
                             r.set_layer_rank(rank);
                         }
                         r.set_foliage(leafy);
+                        r.set_garment_shell(shell);
                         renderer.records.set(record, r);
                     }
                     renderer.records.set_face(record, face);
@@ -4396,7 +4449,8 @@ impl Scene {
             // (a new record has rank 0: only another one is written)
             let rank = face_layer_rank(f, neither_rigged_nor_hud).filter(|&rank| rank != 0);
             let leafy = leafy_slot(foliage, alpha, f.base_slot);
-            if (mode != 0 || rank.is_some() || leafy)
+            let shell = garment_shell_for(g.garment_thickness, pass);
+            if (mode != 0 || rank.is_some() || leafy || shell > 0.0)
                 && let Some(mut r) = renderer.records.get(f.record).copied()
             {
                 r.flags[0] = (r.flags[0] & !(flags::ALPHA_BLEND | flags::ALPHA_MASK)) | mode;
@@ -4406,6 +4460,7 @@ impl Scene {
                 if leafy {
                     r.set_foliage(true);
                 }
+                r.set_garment_shell(shell);
                 renderer.records.set(f.record, r);
             }
             let face = cull_face(f, idx, fi == 0);
@@ -5575,6 +5630,70 @@ impl Scene {
         }
     }
 
+    /// Garment shells (`garment_layers.rs`): when the choice or the worn
+    /// sets changed, judge each skeleton's worn rigged meshes against
+    /// each other and give the outer ones their shell (rank × the user's
+    /// millimetres), rewriting the records of the faces whose pass writes
+    /// depth. Runs only when dirty or when the user's choice changed;
+    /// judging itself is cached per asset pair.
+    fn sync_garments(&mut self, renderer: &mut Renderer) {
+        let choice = garment_layers::user();
+        if !self.garments_dirty && self.garment_applied == Some(choice) {
+            return;
+        }
+        self.garments_dirty = false;
+        self.garment_applied = Some(choice);
+        let (enabled, step) = choice;
+        let mut desired: HashMap<usize, f32> = HashMap::new();
+        if enabled && step > 0.0 {
+            // worn rigged mesh assets per skeleton owner
+            let mut by_owner: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+            let mut worn: Vec<(usize, Uuid, Uuid)> = Vec::new();
+            for (idx, g) in self.gpu.iter().enumerate() {
+                let Some(rig) = g.rig_order else { continue };
+                if rig.face_detail || g.hud {
+                    continue;
+                }
+                let (Some(owner), Some(GeomKey::Mesh { id, .. })) = (g.skeleton_owner, g.geom) else {
+                    continue;
+                };
+                worn.push((idx, owner, id));
+                let assets = by_owner.entry(owner).or_default();
+                if !assets.contains(&id) {
+                    assets.push(id);
+                }
+            }
+            // ranks are per skeleton: the same asset worn by two avatars
+            // over different companions does not share a rank
+            for (owner, assets) in &by_owner {
+                let ranks = garment_layers::shell_ranks(assets, &self.garment_stats, &mut self.garment_verdicts);
+                for &(idx, worn_owner, id) in &worn {
+                    if worn_owner == *owner
+                        && let Some(&rank) = ranks.get(&id)
+                    {
+                        desired.insert(idx, rank as f32 * step);
+                    }
+                }
+            }
+        }
+        for (idx, g) in self.gpu.iter_mut().enumerate() {
+            let want = desired.get(&idx).copied().unwrap_or(0.0);
+            if g.garment_thickness == want {
+                continue;
+            }
+            g.garment_thickness = want;
+            for f in &g.faces {
+                let shell = garment_shell_for(want, f.pass);
+                if let Some(mut r) = renderer.records.get(f.record).copied()
+                    && (r.garment_shell() - shell).abs() > 1e-6
+                {
+                    r.set_garment_shell(shell);
+                    renderer.records.set(f.record, r);
+                }
+            }
+        }
+    }
+
     /// Object `idx` changed or arrived through the store: if it is worn, what
     /// its wearer's attachments show of its bakes is looked at again.
     fn note_worn_change(&mut self, world: &World, idx: usize) {
@@ -5582,6 +5701,8 @@ impl Scene {
             && let Some((_, wearer)) = Self::wearer_avatar(world, idx)
         {
             self.bom_stale.insert(wearer);
+            // what the wearer has on may have gained or lost a garment
+            self.garments_dirty = true;
         }
     }
 

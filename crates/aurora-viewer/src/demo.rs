@@ -195,6 +195,9 @@ pub mod freeze_world;
 /// Friendship offers in the middle of the screen (AURORA_DEMO_FRIEND_PROMPT).
 #[path = "demo_friend_prompt.rs"]
 pub mod friend_prompt;
+/// An inner garment poking through an outer one (AURORA_DEMO_GARMENT_POKE).
+#[path = "demo_garment_poke.rs"]
+pub mod garment_poke;
 #[path = "demo_geometry.rs"]
 pub mod geometry;
 /// Names and chat in the characters residents use (AURORA_DEMO_GLYPHS).
