@@ -5638,7 +5638,7 @@ impl Scene {
     /// Garment shells (`garment_layers.rs`): when the choice or the worn
     /// sets changed, judge each skeleton's worn garments (linksets)
     /// against each other once and give each inner one its depth
-    /// push-back (one step of the user's millimetres per garment
+    /// push-back (the user's millimetres, once, if any garment is
     /// detected over it), rewriting its faces' records. Runs only when
     /// dirty or when the user's choice changed; the verdicts are cached
     /// per pair of garments for the session, so rotating the avatar
@@ -5683,6 +5683,7 @@ impl Scene {
                     summaries.insert(*key, summary);
                 }
             }
+            let hand = garment_layers::hand_joints(&self.avatar_lib.rig);
             // per skeleton: judge each pair of garments once (cached by
             // the pair's roots for this owner); the inner one of a
             // confident pair gains a step of depth push-back. Detected
@@ -5702,8 +5703,17 @@ impl Scene {
                     for &kb in &keys[i + 1..] {
                         let (lo, hi) = if ka.1 <= kb.1 { (ka, kb) } else { (kb, ka) };
                         let order = *self.garment_verdicts.entry((owner, lo.1, hi.1)).or_insert_with(|| {
-                            let order = garment_layers::compare(&summaries[&lo], &summaries[&hi]);
-                            log::info!("garment verdict: avatar {owner} linksets {} vs {}: {order:?}", lo.1, hi.1);
+                            let (order, mean, agree, shared, verts) =
+                                garment_layers::compare_detail(&summaries[&lo], &summaries[&hi], &hand);
+                            log::info!(
+                                "garment verdict: avatar {owner} linksets {} vs {}: {order:?} (mean {:.1}mm agree {:.0}% shared {} joints {} verts)",
+                                lo.1,
+                                hi.1,
+                                mean * 1000.0,
+                                agree * 100.0,
+                                shared,
+                                verts
+                            );
                             order
                         });
                         match order {
@@ -5715,12 +5725,13 @@ impl Scene {
                 }
             }
             for (key, (indices, _)) in &garments {
-                if let Some(&n) = steps.get(key) {
-                    // capped: garments detected over this one must not
-                    // push its depth back by more than the slider allows
-                    let bias = (n as f32 * step).min(0.032);
+                if steps.contains_key(key) {
+                    // one step however many garments are over this one:
+                    // the slider is the deepest poke hidden, and
+                    // multiplying by the stack depth over-hides (the body
+                    // ends up pushed back by every layer above it)
                     for &idx in indices {
-                        desired.insert(idx, bias);
+                        desired.insert(idx, step);
                     }
                 }
             }

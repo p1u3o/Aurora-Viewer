@@ -36,8 +36,9 @@
 //! summaries behind the verdict are cached per mesh asset for the
 //! session and nothing is sent to the grid. The scene pushes the
 //! *inner* garment's depth back by a shell
-//! (`DrawRecord::set_garment_shell`, scene/mod.rs) — one step per
-//! garment detected over it — so its fragments fail the depth test
+//! (`DrawRecord::set_garment_shell`, scene/mod.rs) — the setting's
+//! millimetres, once however many garments are over it — so its
+//! fragments fail the depth test
 //! where they poke through the outer one. The outer garment, and every
 //! non-rigged object, keep their true depth: nothing of theirs is cut.
 
@@ -170,13 +171,39 @@ pub enum PairOrder {
     None,
 }
 
+/// Which rig joints are hands, wrists or fingers (`hand_joints`):
+/// pairs decided mostly over those joints are never called (below),
+/// because fingers and palms lie within millimetres of each other and
+/// of wrist wraps along most view rays, so any depth push-back there
+/// would erase fingers that merely overlap a wrap on screen.
+pub fn hand_joints(rig: &Rig) -> Vec<bool> {
+    let mut hand = vec![false; rig.len()];
+    for (name, &joint) in &rig.names {
+        if ["Hand", "Wrist", "Index", "Middle", "Ring", "Pinky", "Thumb"]
+            .iter()
+            .any(|part| name.contains(part))
+        {
+            hand[joint] = true;
+        }
+    }
+    hand
+}
+
+/// The figures behind a verdict, for the log: the count-weighted mean
+/// distance difference (m, first minus second), the agreeing share of
+/// the shared weight, and the shared joints and vertices behind them.
+pub type VerdictDetail = (PairOrder, f32, f32, usize, u32);
+
 /// Compare two summaries over their shared joints (both sorted by
 /// joint): count-weighted mean distance difference and agreement.
-pub fn compare(a: &GarmentStats, b: &GarmentStats) -> PairOrder {
+/// `hand`: `hand_joints` of the rig, or empty to skip the hand guard
+/// (tests over synthetic joints).
+pub fn compare_detail(a: &GarmentStats, b: &GarmentStats, hand: &[bool]) -> VerdictDetail {
     let (mut ia, mut ib) = (0, 0);
     let (mut shared, mut shared_verts) = (0usize, 0u32);
     let (mut diff_sum, mut weight_sum) = (0f32, 0f32);
     let (mut pos_weight, mut neg_weight) = (0f32, 0f32);
+    let mut hand_weight = 0f32;
     while ia < a.joints.len() && ib < b.joints.len() {
         let (ja, ma, ca) = a.joints[ia];
         let (jb, mb, cb) = b.joints[ib];
@@ -195,24 +222,38 @@ pub fn compare(a: &GarmentStats, b: &GarmentStats) -> PairOrder {
                 } else if diff < 0.0 {
                     neg_weight += w;
                 }
+                if hand.get(ja as usize).copied().unwrap_or(false) {
+                    hand_weight += w;
+                }
                 ia += 1;
                 ib += 1;
             }
         }
     }
+    let mean = if weight_sum > 0.0 { diff_sum / weight_sum } else { 0.0 };
+    let agree = if weight_sum > 0.0 {
+        pos_weight.max(neg_weight) / weight_sum
+    } else {
+        0.0
+    };
+    let none = (PairOrder::None, mean, agree, shared, shared_verts);
     if shared < MIN_SHARED_JOINTS || shared_verts < MIN_SHARED_VERTS || weight_sum <= 0.0 {
-        return PairOrder::None;
+        return none;
     }
-    let mean = diff_sum / weight_sum;
-    let winner = pos_weight.max(neg_weight);
-    if mean.abs() < MIN_DIFF_M || winner / weight_sum < MIN_AGREE || mean.signum() != (pos_weight - neg_weight).signum() {
-        return PairOrder::None;
+    // mostly hands: fingers and palms sit within millimetres of wraps
+    // and each other along most rays; never call such a pair
+    if !hand.is_empty() && hand_weight / weight_sum > 0.5 {
+        return none;
     }
-    if mean > 0.0 {
+    if mean.abs() < MIN_DIFF_M || agree < MIN_AGREE || mean.signum() != (pos_weight - neg_weight).signum() {
+        return none;
+    }
+    let order = if mean > 0.0 {
         PairOrder::FirstOuter
     } else {
         PairOrder::SecondOuter
-    }
+    };
+    (order, mean, agree, shared, shared_verts)
 }
 
 /// The summary of a whole garment: its prims' summaries combined per
@@ -283,6 +324,10 @@ mod tests {
         GarmentStats { joints: joints.to_vec() }
     }
 
+    fn compare(a: &GarmentStats, b: &GarmentStats) -> PairOrder {
+        compare_detail(a, b, &[]).0
+    }
+
     #[test]
     fn axis_distance_is_radial_not_along_the_bone() {
         assert!((axis_distance(Vec3::new(0.0, 3.0, 0.0), Vec3::ZERO, Vec3::X) - 3.0).abs() < 1e-6);
@@ -328,6 +373,27 @@ mod tests {
         assert!((whole.joints[1].1 - 0.050).abs() < 1e-6, "{whole:?}");
         assert_eq!(whole.joints[1].2, 200);
         assert!(combined(&[]).is_none());
+    }
+
+    #[test]
+    fn a_pair_decided_mostly_over_hands_is_never_called() {
+        // wrist bandages over the hands: fingers lie within millimetres
+        // of the wrap along most rays, so no push-back may erase them
+        let lib = crate::scene::avatar::AvatarLibrary::load();
+        let hand = hand_joints(&lib.rig);
+        let joints: Vec<u8> = hand.iter().enumerate().filter(|&(_, &h)| h).take(2).map(|(j, _)| j as u8).collect();
+        if joints.len() < 2 {
+            return;
+        }
+        let inner = GarmentStats {
+            joints: joints.iter().map(|&j| (j, 0.030, 500)).collect(),
+        };
+        let outer = GarmentStats {
+            joints: joints.iter().map(|&j| (j, 0.050, 500)).collect(),
+        };
+        assert_eq!(compare_detail(&inner, &outer, &hand).0, PairOrder::None);
+        // without the hand mask the same figures decide normally
+        assert_eq!(compare_detail(&inner, &outer, &[]).0, PairOrder::SecondOuter);
     }
 
     #[test]
