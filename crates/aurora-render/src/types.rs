@@ -516,6 +516,28 @@ impl DrawRecord {
         self.identity[2] = (self.identity[2] & !mask) | (packed << Self::GARMENT_SHELL_SHIFT);
     }
 
+    /// Bits 24..32 of `identity[2]`: the slot of this face's garment
+    /// in the radii buffer (`arena.rs` garment radii, the viewer's
+    /// `scene/garment_layers.rs`): per skeleton joint, the outermost
+    /// detected outer garment's bind-pose radius, which the vertex
+    /// shader compares each vertex's posed radial distance against
+    /// before applying the shell. Slot 255 (the default for faces
+    /// built before any sync, and for garments past the slot budget)
+    /// holds no radii — the shell then applies uniformly. 0 on a
+    /// record that was never given a slot.
+    pub const GARMENT_SLOT_SHIFT: u32 = 24;
+    pub const GARMENT_SLOT_MAX: u32 = 0xFF;
+
+    pub fn garment_slot(&self) -> u32 {
+        (self.identity[2] >> Self::GARMENT_SLOT_SHIFT) & Self::GARMENT_SLOT_MAX
+    }
+
+    pub fn set_garment_slot(&mut self, slot: u32) {
+        let mask = Self::GARMENT_SLOT_MAX << Self::GARMENT_SLOT_SHIFT;
+        let packed = slot.min(Self::GARMENT_SLOT_MAX) << Self::GARMENT_SLOT_SHIFT;
+        self.identity[2] = (self.identity[2] & !mask) | packed;
+    }
+
     /// [`lod_fade_value`] mode of the faces of an object's new level: shown
     /// where the dither is below the fade's progress.
     pub const LOD_FADE_IN: u32 = 1;

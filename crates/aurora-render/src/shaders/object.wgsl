@@ -445,47 +445,77 @@ fn garment_shell(rec: DrawRecord) -> f32 {
     return f32((rec.identity.z >> GARMENT_SHELL_SHIFT) & GARMENT_SHELL_MAX) / 64000.0;
 }
 
-// Whether this vertex sits inside the face's garment region
-// (garment_masks by instance, scene/garment_layers.rs): its dominant
-// skin joint is one of the region's joints — the same dominant-joint
-// attribution the summaries are built from (garment_layers.rs
-// summarize), so a garment's vertices land in the region exactly
-// where its summary said it overlaps the garment over it. A shell
-// pushes depth back by the same amount over the region for every
-// garment stacked there, so their relative order is kept (a push
-// scaled by each vertex's masked weight share would push a garment
-// whose vertices blend in outside joints less than the garment over
-// it, and the stack would flip: the body would poke through the
-// tank under a jacket; a majority-weight test would instead miss
-// vertices blending across a region boundary — a thigh weighted
-// hip+pelvis, a shoe weighted foot+ankle — and leave their poke
-// unhidden). Outside the region a garment keeps its true depth — a
-// trouser leg under a shirt over the waistband, and what sinks into
-// the skin from outside (a chain into the neck, a phone into a
-// pocket leg) is still clipped by the true surface there instead of
-// showing through a uniformly pushed-back one. A face without a
-// shell costs one branch on its (constant) shell.
+// Whether this vertex pokes outside the outer garment over it, and
+// so takes the shell's push-back (eye_clip): its posed radial
+// distance from its dominant joint's bone axis exceeds that joint's
+// outer radius (garment_radii by the record's garment slot: the
+// outermost detected outer garment's bind-pose radius there). Inside
+// the outer surface the vertex keeps its true depth — a body under
+// a tank it does not poke through is drawn normally and still loses
+// to the tank by depth where the tank covers it, and what sinks
+// into a garment from outside (a chain into the neck, a phone into
+// a trouser leg, within the shell depth of the pushed surface) is
+// still clipped by the true surface instead of showing through it.
+// Outside, the vertex is poking through the outer garment and hides
+// behind it exactly as in the uniform shell. This replaces the
+// per-region masks tried before (weight share, majority weight,
+// dominant-joint membership — all reverted in human validation):
+// those classified vertices by joint blends, which differ between
+// meshes rigged over the same body spot, and flipped stacks; the
+// radial test compares posed geometry against the outer surface
+// itself, so stacked garments agree. Fallbacks to the uniform push
+// (the region mask bit, currently all ones): no dominant joint, no
+// bind axis direction packed in the skin bind, an anchored face, or
+// no outer radius recorded at this joint. A face without a shell
+// costs one branch on its (constant) shell.
 fn garment_region(rec: DrawRecord, in: VsIn) -> f32 {
     if (garment_shell(rec) <= 0.0 || (rec.flags.x & FLAG_SKINNED) == 0u) {
         return 0.0;
     }
     var best_w = 0.0;
+    var best_k = 0u;
     var best_j = 0u;
     for (var k = 0u; k < 4u; k++) {
         let w = in.weights[k];
         if (w > best_w) {
             best_w = w;
+            best_k = k;
             best_j = skin_binds[rec.flags.z + in.joints[k]].joint.x;
         }
     }
-    if (best_w <= 0.0 || best_j >= 256u) {
+    if (best_w <= 0.0 || best_j >= 256u || (rec.flags.x & FLAG_ANCHORED) != 0u) {
         return 1.0;
     }
-    // the record's two vectors hold its eight mask words: word
-    // j >> 5 is component (j >> 5) & 3 of vector (j >> 7)
+    // the mask fallback (the record's two vectors hold its eight mask
+    // words: word j >> 5 is component (j >> 5) & 3 of vector (j >> 7))
     let m = best_j >> 5u;
     let word = garment_masks[in.instance * 2u + (m >> 2u)][m & 3u];
-    return select(0.0, 1.0, (word & (1u << (best_j & 31u))) != 0u);
+    let masked = select(0.0, 1.0, (word & (1u << (best_j & 31u))) != 0u);
+    let bind = skin_binds[rec.flags.z + in.joints[best_k]];
+    let dir_bind = vec3<f32>(bitcast<f32>(bind.joint.y), bitcast<f32>(bind.joint.z), bitcast<f32>(bind.joint.w));
+    if (dot(dir_bind, dir_bind) < 1e-6) {
+        return masked;
+    }
+    let pal = palettes[rec.flags.y + best_j];
+    let rot = mat3x3<f32>(pal[0].xyz, pal[1].xyz, pal[2].xyz);
+    let axis_dir = normalize(rot * dir_bind);
+    let world = (rec.model * skin_matrix(rec, in.joints, in.weights) * vec4<f32>(in.pos, 1.0)).xyz;
+    let rel = world - pal[3].xyz;
+    let radial = length(rel - axis_dir * dot(rel, axis_dir));
+    // the vertex's angle sector around the posed axis, in the frame
+    // the summaries used (axis_frame: e1 from the bind axis and its
+    // reference, rotated by the same palette rotation)
+    let reference = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(dir_bind.y) < 0.9);
+    let e1_bind = normalize(cross(reference, dir_bind));
+    let e2_bind = cross(dir_bind, e1_bind);
+    let ang = atan2(dot(rel, rot * e2_bind), dot(rel, rot * e1_bind));
+    let sector = u32(floor((ang + 3.14159265) * (8.0 / 6.2831853))) % 8u;
+    let slot = (rec.identity.z >> GARMENT_SLOT_SHIFT) & GARMENT_SLOT_MAX;
+    let radius = garment_radii[(slot * 256u + best_j) * 8u + sector];
+    if (radius <= 0.0) {
+        return masked;
+    }
+    return select(0.0, 1.0, radial > radius);
 }
 
 // Clip position of an eye view (`ep` relative to the eye) with the face's

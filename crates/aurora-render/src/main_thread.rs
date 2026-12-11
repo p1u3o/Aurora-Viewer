@@ -214,6 +214,7 @@ fn scene_gpu(
         prev_models: records.prev_models.clone(),
         prev_palettes: prev_palettes.clone(),
         garment_masks: records.garment_masks.clone(),
+        garment_radii: records.garment_radii.clone(),
         records_key: (records.generation, bind_generation),
         faces: records.faces.buffer().clone(),
         face_count: records.faces.len(),

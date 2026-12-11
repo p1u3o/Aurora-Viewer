@@ -536,13 +536,17 @@ pub struct ObjGpu {
     /// reclassified. 0: none. The whole linkset shares one value, so
     /// its prims keep their order among themselves.
     pub garment_bias: f32,
-    /// The joints over which that push-back applies (the regions an
-    /// outer garment was detected over this one,
-    /// `garment_layers::mask_words`): the vertex shader applies the
-    /// shell in full where a vertex's dominant skin joint is one of
-    /// these, so the garment keeps its true depth outside them.
-    /// Zeroed with the bias.
+    /// The vertex shader's region mask for the push-back (256 joints,
+    /// word `j >> 5`, bit `j & 31`, read by dominant joint): all ones
+    /// where the bias is set — the uniform fallback where no outer
+    /// radius is recorded (see `sync_garments`, object.wgsl
+    /// `garment_region`) — and zeroed with the bias.
     pub garment_mask: [u32; 8],
+    /// This garment's slot in the radii buffer (its outer garments'
+    /// per-joint, per-sector radii; the record's `garment_slot`),
+    /// assigned by `sync_garments`: 255 (no radii, uniform shell)
+    /// past the slot budget or before any sync.
+    pub garment_slot: u32,
     pub mat_generation: u64,
     /// Geometry faces the records were built for (fully transparent faces
     /// get no record, so `faces` can be shorter).
@@ -4473,6 +4477,7 @@ impl Scene {
                     r.set_foliage(true);
                 }
                 r.set_garment_shell(shell);
+                r.set_garment_slot(g.garment_slot);
                 renderer.records.set(f.record, r);
                 // a fresh record's mask starts at zero (arena alloc)
                 renderer.records.set_garment_mask(f.record, g.garment_mask);
@@ -5662,6 +5667,7 @@ impl Scene {
         let (enabled, step) = choice;
         let mut desired: HashMap<usize, f32> = HashMap::new();
         let mut desired_masks: HashMap<usize, [u32; 8]> = HashMap::new();
+        let mut desired_slots: HashMap<usize, u32> = HashMap::new();
         if enabled && step > 0.0 {
             // Worn rigged prims grouped by garment: a garment is a
             // linkset, judged as a whole against other linksets on the
@@ -5700,13 +5706,10 @@ impl Scene {
             // once per worn set, then applied unchanged whatever the
             // camera does.
             let mut steps: HashMap<(Uuid, u32), u32> = HashMap::new();
-            // per inner garment, the joints an outer garment was
-            // detected over it on (the union over its pairs): the
-            // shell pushes back only there (the shader scales it by
-            // each vertex's skin-weight share on these joints), so
-            // the garment keeps its true depth elsewhere — no
-            // outside-in reveals beyond the detected overlap
-            let mut overlap: HashMap<(Uuid, u32), Vec<u8>> = HashMap::new();
+            // per inner garment, its radii slot from the pairs that
+            // called it inner: each outer garment's surface folded in
+            // (`garment_layers::outer_radii`)
+            let mut radii: HashMap<(Uuid, u32), [f32; 2048]> = HashMap::new();
             let mut owners: Vec<Uuid> = garments.keys().map(|k| k.0).collect();
             owners.sort();
             owners.dedup();
@@ -5733,23 +5736,34 @@ impl Scene {
                             );
                             order
                         });
-                        let inner = match order {
-                            garment_layers::PairOrder::FirstOuter => Some(hi),
-                            garment_layers::PairOrder::SecondOuter => Some(lo),
-                            garment_layers::PairOrder::None => None,
-                        };
-                        if let Some(inner) = inner {
-                            *steps.entry(inner).or_default() += 1;
-                            let (a, b) = (&summaries[&lo], &summaries[&hi]);
-                            let shared: Vec<u8> = a
-                                .joints
-                                .iter()
-                                .map(|&(j, _, _)| j)
-                                .filter(|j| b.joints.iter().any(|&(k, _, _)| k == *j))
-                                .collect();
-                            overlap.entry(inner).or_default().extend(shared);
+                        match order {
+                            garment_layers::PairOrder::FirstOuter => {
+                                *steps.entry(hi).or_default() += 1;
+                                garment_layers::outer_radii(&summaries[&hi], &summaries[&lo], radii.entry(hi).or_insert([0.0; 2048]));
+                            }
+                            garment_layers::PairOrder::SecondOuter => {
+                                *steps.entry(lo).or_default() += 1;
+                                garment_layers::outer_radii(&summaries[&lo], &summaries[&hi], radii.entry(lo).or_insert([0.0; 2048]));
+                            }
+                            garment_layers::PairOrder::None => {}
                         }
                     }
+                }
+            }
+            // radii slots for the inner garments, in key order (the
+            // same worn set gets the same assignment every sync):
+            // slot 255 is the uniform fallback past the budget and is
+            // never written (its radii stay zero)
+            let mut slot_keys: Vec<(Uuid, u32)> = steps.keys().copied().collect();
+            slot_keys.sort();
+            let mut garment_slots: HashMap<(Uuid, u32), u32> = HashMap::new();
+            for (i, key) in slot_keys.iter().enumerate() {
+                let slot = (i as u32).min(255);
+                garment_slots.insert(*key, slot);
+                if slot < 255 {
+                    renderer
+                        .records
+                        .set_garment_radii(slot, radii.get(key).copied().unwrap_or([0.0; 2048]));
                 }
             }
             for (key, (indices, _)) in &garments {
@@ -5757,11 +5771,18 @@ impl Scene {
                     // one step however many garments are over this one:
                     // the slider is the deepest poke hidden, and
                     // multiplying by the stack depth over-hides (the body
-                    // ends up pushed back by every layer above it)
-                    let mask = garment_layers::mask_words(overlap.get(key).map_or(&[][..], Vec::as_slice).iter().copied());
+                    // ends up pushed back by every layer above it). The
+                    // region mask is all ones (the uniform fallback
+                    // where no outer radius is recorded); the radial
+                    // test in the vertex shader decides per vertex
+                    // whether it pokes outside its slot's outer surface
+                    // at all (object.wgsl garment_region).
+                    let mask = [u32::MAX; 8];
+                    let slot = garment_slots.get(key).copied().unwrap_or(255);
                     for &idx in indices {
                         desired.insert(idx, step);
                         desired_masks.insert(idx, mask);
+                        desired_slots.insert(idx, slot);
                     }
                 }
             }
@@ -5769,11 +5790,13 @@ impl Scene {
         for (idx, g) in self.gpu.iter_mut().enumerate() {
             let want = desired.get(&idx).copied().unwrap_or(0.0);
             let want_mask = desired_masks.get(&idx).copied().unwrap_or([0; 8]);
-            if g.garment_bias == want && g.garment_mask == want_mask {
+            let want_slot = desired_slots.get(&idx).copied().unwrap_or(255);
+            if g.garment_bias == want && g.garment_mask == want_mask && g.garment_slot == want_slot {
                 continue;
             }
             g.garment_bias = want;
             g.garment_mask = want_mask;
+            g.garment_slot = want_slot;
             if want > 0.0 {
                 log::debug!(
                     "garment bias: object {} mesh {:?} pushed back {:.1} mm",
@@ -5788,9 +5811,10 @@ impl Scene {
             for f in &g.faces {
                 let shell = garment_bias_for(want, f.pass);
                 if let Some(mut r) = renderer.records.get(f.record).copied()
-                    && (r.garment_shell() - shell).abs() > 1e-6
+                    && ((r.garment_shell() - shell).abs() > 1e-6 || r.garment_slot() != want_slot)
                 {
                     r.set_garment_shell(shell);
+                    r.set_garment_slot(want_slot);
                     renderer.records.set(f.record, r);
                 }
                 renderer.records.set_garment_mask(f.record, want_mask);

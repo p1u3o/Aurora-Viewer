@@ -37,14 +37,14 @@
 //! session and nothing is sent to the grid. The scene pushes the
 //! *inner* garment's depth back by a shell
 //! (`DrawRecord::set_garment_shell`, scene/mod.rs) — the setting's
-//! millimetres, once however many garments are over it, scaled per
-//! vertex by the skin-weight share on the joints an outer garment was
-//! detected over it on (`mask_words`, read in the vertex shader) —
-//! so its fragments fail the depth test where they poke through the
-//! outer one, and keep their true depth everywhere else: what sinks
-//! into the garment from outside is still clipped by it. The outer
-//! garment, and every non-rigged object, keep their true depth:
-//! nothing of theirs is cut.
+//! millimetres, once however many garments are over it — so its
+//! fragments fail the depth test where they poke through the outer
+//! one. The push is uniform over the garment: per-region variants
+//! were tried during human validation and reverted (different
+//! meshes rig the same body spot with different joint blends, so
+//! per-vertex classification disagreed between stacked garments and
+//! flipped their order). The outer garment, and every non-rigged
+//! object, keep their true depth: nothing of theirs is cut.
 
 use super::anim::Rig;
 use aurora_assets::{MeshFace, SkinInfo};
@@ -62,6 +62,34 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 pub struct GarmentStats {
     /// (skeleton joint, median distance m, vertices counted), by joint.
     pub joints: Vec<(u8, f32, u32)>,
+    /// Per joint, the median radial distance (m) and count in each of
+    /// the 8 angle sectors around the joint's bone axis (sector 0
+    /// from +e1 toward +e2, `axis_frame`), by joint. The vertex
+    /// shader's radial garment test compares a posed vertex against
+    /// the outer garment's radius in its own sector: a body is
+    /// elliptical, so one median per joint would miss front pokes
+    /// (smallest radius) and over-push at the sides. A sector with
+    /// no trusted count carries no radius (uniform fallback there).
+    pub sectors: Vec<(u8, [(f32, u32); SECTORS])>,
+}
+
+/// Angle sectors around a bone axis for `GarmentStats::sectors` and
+/// the radii buffer (object.wgsl uses the same count).
+pub const SECTORS: usize = 8;
+/// Vertices of one (joint, sector) before its median is trusted.
+const MIN_PER_SECTOR: u32 = 4;
+
+/// The bind-space frame of joint `j`'s bone axis: direction toward
+/// the parent's rest position and two perpendiculars (e1 from the
+/// axis and a reference axis, e2 completing the right-handed triad).
+/// The vertex shader rebuilds the same frame from the direction
+/// packed in the skin bind and rotates it by the joint's palette
+/// matrix, so sector indices agree between the summary and the GPU.
+pub(crate) fn axis_frame(dir: Vec3) -> (Vec3, Vec3, Vec3) {
+    let reference = if dir.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+    let e1 = reference.cross(dir).normalize();
+    let e2 = dir.cross(e1);
+    (e1, e2, dir)
 }
 
 /// Vertices of one joint before its median is trusted.
@@ -100,6 +128,24 @@ fn axis_distance(p: Vec3, a: Vec3, b: Vec3) -> f32 {
     (p - a).cross(ab).length() / len2.sqrt()
 }
 
+/// Bind-pose direction of skeleton joint `j`'s bone axis (rest
+/// position toward its parent's), packed into the mesh's skin binds
+/// (`joint.yzw` as float bits, scene/skin_binds.rs) for the vertex
+/// shader's radial garment test. Zero for the root and unknown
+/// joints (the test then falls back to the uniform shell).
+pub(crate) fn axis_dir(rig: &Rig, j: usize) -> [f32; 3] {
+    let rest = |j: usize| rig.default_world_inv.get(j).map(|m| m.inverse().w_axis.truncate());
+    let (Some(a), Some(parent)) = (rest(j), rig.parent.get(j).copied().flatten()) else {
+        return [0.0; 3];
+    };
+    let Some(b) = rest(parent) else {
+        return [0.0; 3];
+    };
+    let d = b - a;
+    let len = d.length();
+    if len <= 1e-9 { [0.0; 3] } else { (d / len).to_array() }
+}
+
 /// Rest position of skeleton joint `j` (its default world matrix's
 /// translation), computed once per joint into `cache`.
 fn rest_pos(rig: &Rig, cache: &mut [Option<Vec3>], j: usize) -> Option<Vec3> {
@@ -131,6 +177,7 @@ pub fn summarize(faces: &[MeshFace], skin: &SkinInfo, rig: &Rig) -> Option<Garme
         .collect();
     let mut rest: Vec<Option<Vec3>> = vec![None; rig.len()];
     let mut by_joint: Vec<Vec<f32>> = vec![Vec::new(); rig.len()];
+    let mut by_sector: Vec<[Vec<f32>; SECTORS]> = (0..rig.len()).map(|_| Default::default()).collect();
     for f in faces.iter().filter(|f| !f.is_empty()) {
         if f.joints.len() != f.positions.len() || f.weights.len() != f.positions.len() {
             continue;
@@ -161,17 +208,39 @@ pub fn summarize(faces: &[MeshFace], skin: &SkinInfo, rig: &Rig) -> Option<Garme
                 .and_then(|parent| rest_pos(rig, &mut rest, parent))
                 .unwrap_or(a);
             by_joint[skel].push(axis_distance(p, a, b));
+            // the vertex's angle sector around the axis (only with a
+            // real axis: the root joint's degenerate one has none)
+            let ab = b - a;
+            let len = ab.length();
+            if len > 1e-9 {
+                let (e1, e2, _) = axis_frame(ab / len);
+                let rel = p - a;
+                let ang = rel.dot(e2).atan2(rel.dot(e1));
+                let sector = (((ang + std::f32::consts::PI) / (2.0 * std::f32::consts::PI)) * SECTORS as f32).floor() as usize % SECTORS;
+                by_sector[skel][sector].push(axis_distance(p, a, b));
+            }
         }
     }
     let mut joints = Vec::new();
+    let mut sectors = Vec::new();
     for (j, distances) in by_joint.iter_mut().enumerate() {
         if distances.len() < MIN_PER_JOINT as usize || j > u8::MAX as usize {
             continue;
         }
         distances.sort_by(|a, b| a.total_cmp(b));
         joints.push((j as u8, distances[distances.len() / 2], distances.len() as u32));
+        let mut entry = [(0.0f32, 0u32); SECTORS];
+        for (s, sector_distances) in by_sector[j].iter_mut().enumerate() {
+            if sector_distances.len() >= MIN_PER_SECTOR as usize {
+                sector_distances.sort_by(|a, b| a.total_cmp(b));
+                entry[s] = (sector_distances[sector_distances.len() / 2], sector_distances.len() as u32);
+            }
+        }
+        if entry.iter().any(|&(_, count)| count > 0) {
+            sectors.push((j as u8, entry));
+        }
     }
-    (!joints.is_empty()).then_some(GarmentStats { joints })
+    (!joints.is_empty()).then_some(GarmentStats { joints, sectors })
 }
 
 /// Which of a pair of garments is outer, by their bind-pose summaries.
@@ -204,24 +273,6 @@ pub fn hand_chain_joints(rig: &Rig) -> Vec<bool> {
         }
     }
     hand
-}
-
-/// The 256-joint region mask of a garment's overlap with the garments
-/// over it, as uploaded to the GPU (`RecordStore::set_garment_mask`):
-/// word `j >> 5`, bit `j & 31`. The vertex shader pushes a vertex's
-/// depth back in full where its dominant skin joint is masked and
-/// not at all elsewhere, so a shell covers the
-/// region where an outer garment actually lies and nothing else (a
-/// trouser leg is not pushed back for a shirt over the waistband;
-/// the neck is not pushed back for trousers), and garments stacked
-/// in one region are all pushed by the same amount, keeping their
-/// order.
-pub fn mask_words(joints: impl IntoIterator<Item = u8>) -> [u32; 8] {
-    let mut words = [0u32; 8];
-    for j in joints {
-        words[(j >> 5) as usize] |= 1 << (j & 31);
-    }
-    words
 }
 
 /// The figures behind a verdict, for the log: the count-weighted mean
@@ -318,11 +369,19 @@ pub fn compare_detail(a: &GarmentStats, b: &GarmentStats, hand: &[bool]) -> Verd
 /// only against other garments on the same skeleton.
 pub fn combined(summaries: &[&GarmentStats]) -> Option<GarmentStats> {
     let mut by_joint: HashMap<u8, (f32, u32)> = HashMap::new();
+    let mut by_sector: HashMap<u8, [(f32, u32); SECTORS]> = HashMap::new();
     for summary in summaries {
         for &(joint, median, count) in &summary.joints {
             let entry = by_joint.entry(joint).or_default();
             entry.0 += median * count as f32;
             entry.1 += count;
+        }
+        for &(joint, secs) in &summary.sectors {
+            let entry = by_sector.entry(joint).or_default();
+            for (s, &(median, count)) in secs.iter().enumerate() {
+                entry[s].0 += median * count as f32;
+                entry[s].1 += count;
+            }
         }
     }
     let mut joints: Vec<(u8, f32, u32)> = by_joint
@@ -331,7 +390,43 @@ pub fn combined(summaries: &[&GarmentStats]) -> Option<GarmentStats> {
         .map(|(joint, (weighted, count))| (joint, weighted / count as f32, count))
         .collect();
     joints.sort_by_key(|&(joint, _, _)| joint);
-    (!joints.is_empty()).then_some(GarmentStats { joints })
+    let mut sectors: Vec<(u8, [(f32, u32); SECTORS])> = by_sector
+        .into_iter()
+        .map(|(joint, secs)| {
+            let averaged = secs.map(|(weighted, count)| {
+                if count >= MIN_PER_SECTOR {
+                    (weighted / count as f32, count)
+                } else {
+                    (0.0, 0)
+                }
+            });
+            (joint, averaged)
+        })
+        .filter(|&(_, secs)| secs.iter().any(|&(_, count)| count > 0))
+        .collect();
+    sectors.sort_by_key(|&(joint, _)| joint);
+    (!joints.is_empty()).then_some(GarmentStats { joints, sectors })
+}
+
+/// Fold one outer garment's surface into an inner garment's radii
+/// slot (`radii[joint * SECTORS + sector]`): per joint both garments
+/// share, the outer's median radius in each sector (`sectors`),
+/// keeping the outermost where several garments cover the inner one.
+/// The vertex shader pushes a vertex back only while its posed
+/// radial distance exceeds its slot's radius at its dominant joint
+/// and sector (object.wgsl `garment_region`).
+pub fn outer_radii(inner: &GarmentStats, outer: &GarmentStats, radii: &mut [f32; 256 * SECTORS]) {
+    for &(joint, secs) in &outer.sectors {
+        if !inner.joints.iter().any(|&(j, _, _)| j == joint) {
+            continue;
+        }
+        for (s, &(median, count)) in secs.iter().enumerate() {
+            if count > 0 {
+                let idx = joint as usize * SECTORS + s;
+                radii[idx] = radii[idx].max(median);
+            }
+        }
+    }
 }
 
 /// The user's choice (Preferences › Graphics, set from the app each
@@ -375,7 +470,10 @@ mod tests {
     use super::*;
 
     fn stats(joints: &[(u8, f32, u32)]) -> GarmentStats {
-        GarmentStats { joints: joints.to_vec() }
+        GarmentStats {
+            joints: joints.to_vec(),
+            sectors: Vec::new(),
+        }
     }
 
     fn compare(a: &GarmentStats, b: &GarmentStats) -> PairOrder {
@@ -448,9 +546,11 @@ mod tests {
         }
         let inner = GarmentStats {
             joints: joints.iter().map(|&j| (j, 0.030, 500)).collect(),
+            sectors: Vec::new(),
         };
         let outer = GarmentStats {
             joints: joints.iter().map(|&j| (j, 0.050, 500)).collect(),
+            sectors: Vec::new(),
         };
         assert_eq!(compare_detail(&inner, &outer, &hand).0, PairOrder::None);
         // without the hand mask the same figures decide normally
@@ -478,15 +578,6 @@ mod tests {
         // no garment pair, however well its regions agree
         let far = stats(&[(1, 17.0, 500), (2, 17.0, 500)]);
         assert_eq!(compare(&small, &far), PairOrder::None);
-    }
-
-    #[test]
-    fn mask_words_pack_the_joint_bits() {
-        let words = mask_words([0u8, 1, 31, 32, 255]);
-        assert_eq!(words[0], 0b11 | (1 << 31));
-        assert_eq!(words[1], 1);
-        assert_eq!(words[7], 1 << 31);
-        assert_eq!(mask_words([] as [u8; 0]), [0; 8]);
     }
 
     #[test]

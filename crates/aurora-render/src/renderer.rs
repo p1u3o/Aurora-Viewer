@@ -6376,6 +6376,17 @@ impl Backend {
                 },
                 count: None,
             },
+            // per garment slot, the outer radii of the radial test
+            wgpu::BindGroupLayoutEntry {
+                binding: 8,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
         ];
         let records_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("records"),
@@ -7120,6 +7131,10 @@ impl Backend {
                 wgpu::BindGroupEntry {
                     binding: 7,
                     resource: scene.garment_masks.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: scene.garment_radii.as_entire_binding(),
                 },
             ],
         })

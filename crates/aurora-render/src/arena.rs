@@ -615,6 +615,17 @@ pub struct RecordStore {
     pub garment_masks: wgpu::Buffer,
     mask_mirror: Vec<[u32; 8]>,
     mask_dirty: DirtyChunks,
+    /// Per garment slot (a record's `garment_slot`, types.rs), the
+    /// outermost detected outer garment's bind-pose radius from each
+    /// skeleton joint's axis in each of its 8 angle sectors (256
+    /// slots × 256 joints × 8 × f32, fixed size; slot 255 stays zero
+    /// — the uniform fallback). The vertex shader compares a shelled
+    /// vertex's posed radial distance against its dominant joint's
+    /// radius in its sector here before pushing it back
+    /// (object.wgsl garment_region).
+    pub garment_radii: wgpu::Buffer,
+    radii_mirror: Vec<[f32; 2048]>,
+    radii_dirty: DirtyChunks,
     /// Records handed out since the last `flush` (their `prev_models` seed).
     fresh: Vec<u32>,
     /// GPU culling entry of each record (its face, when it is an object's).
@@ -642,6 +653,9 @@ impl RecordStore {
             garment_masks: device.create_buffer(&Self::mask_desc(cap)),
             mask_mirror: Vec::new(),
             mask_dirty: DirtyChunks::default(),
+            garment_radii: device.create_buffer(&Self::radii_desc()),
+            radii_mirror: vec![[0.0; 2048]; 256],
+            radii_dirty: DirtyChunks::default(),
             fresh: Vec::new(),
             faces: GpuTable::new(device, "cull faces", cap, CullFace::NONE),
             mirror: Blocks::new(),
@@ -675,6 +689,15 @@ impl RecordStore {
             size: (cap * 64) as u64,
             // COPY_SRC: a grown buffer takes over this one's matrices
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        }
+    }
+
+    fn radii_desc() -> wgpu::BufferDescriptor<'static> {
+        wgpu::BufferDescriptor {
+            label: Some("garment radii"),
+            size: 256 * 256 * 8 * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         }
     }
@@ -750,9 +773,21 @@ impl RecordStore {
         id
     }
 
-    /// A record's garment-shell region mask (the joints it is pushed
-    /// back over, `garment_layers::mask_words`), uploaded only when it
-    /// changes. A handed-out or freed record starts from zero.
+    /// A garment slot's per-joint outer radii (see `garment_radii`),
+    /// uploaded only when they change.
+    pub fn set_garment_radii(&mut self, slot: u32, radii: [f32; 2048]) {
+        if let Some(slot_mirror) = self.radii_mirror.get_mut(slot as usize)
+            && *slot_mirror != radii
+        {
+            *slot_mirror = radii;
+            self.radii_dirty.mark(slot as usize);
+        }
+    }
+
+    /// A record's garment-shell region mask (word `j >> 5`, bit
+    /// `j & 31` per skeleton joint; currently all ones for shelled
+    /// garments — see `garment_region` in object.wgsl), uploaded only
+    /// when it changes. A handed-out or freed record starts at zero.
     pub fn set_garment_mask(&mut self, id: u32, mask: [u32; 8]) {
         if let Some(slot) = self.mask_mirror.get_mut(id as usize)
             && *slot != mask
@@ -933,7 +968,7 @@ impl RecordStore {
             }
         }
         self.seed_fresh(writes);
-        if !self.dirty.any() && !self.mask_dirty.any() {
+        if !self.dirty.any() && !self.mask_dirty.any() && !self.radii_dirty.any() {
             return;
         }
         // (records past the buffer wait for its growth, which copies the
@@ -976,6 +1011,19 @@ impl RecordStore {
             for r in waiting {
                 for k in r {
                     self.mask_dirty.mark(k);
+                }
+            }
+        }
+        // the garment radii changed (fixed-size buffer: every marked
+        // slot fits, ranges of the mirror in slot units)
+        if self.radii_dirty.any() {
+            for range in self.radii_dirty.take_ranges(self.radii_mirror.len()) {
+                if !range.is_empty() {
+                    writes.write_buffer(
+                        &self.garment_radii,
+                        (range.start * 8192) as u64,
+                        bytemuck::cast_slice(&self.radii_mirror[range.start..range.end]),
+                    );
                 }
             }
         }

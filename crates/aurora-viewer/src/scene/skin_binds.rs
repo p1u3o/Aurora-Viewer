@@ -94,9 +94,13 @@ impl SkinBinds {
             let n = rig.len();
             let base = self.alloc(n as u32 + 1) as usize;
             for j in 0..n {
+                // joint.yzw: the joint's bind bone-axis direction as
+                // float bits (garment_layers::axis_dir; the vertex
+                // shader's radial garment test reads it)
+                let dir = crate::scene::garment_layers::axis_dir(rig, j);
                 self.list[base + j] = SkinBind {
                     inverse_bind: rig.default_world_inv[j].to_cols_array_2d(),
-                    joint: [j as u32, 0, 0, 0],
+                    joint: [j as u32, dir[0].to_bits(), dir[1].to_bits(), dir[2].to_bits()],
                 };
             }
             self.list[base + n] = SkinBind {
@@ -120,9 +124,10 @@ impl SkinBinds {
         let base = self.alloc(len as u32);
         for (i, (name, ib)) in skin.joint_names.iter().zip(&skin.inverse_bind).enumerate() {
             let (joint, ib) = rig.skin_bind(name, *ib);
+            let dir = crate::scene::garment_layers::axis_dir(rig, joint);
             self.list[base as usize + i] = SkinBind {
                 inverse_bind: ib.to_cols_array_2d(),
-                joint: [joint as u32, 0, 0, 0],
+                joint: [joint as u32, dir[0].to_bits(), dir[1].to_bits(), dir[2].to_bits()],
             };
         }
         self.ranges.insert(mesh, (base, len as u32));

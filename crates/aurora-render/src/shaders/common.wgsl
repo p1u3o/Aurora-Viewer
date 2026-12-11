@@ -556,6 +556,9 @@ const FOLIAGE_MARK: u32 = 1u; // identity.z bit 0, Aurora Weather's foliage (fs_
 // identity.z bits 8..24: garment shell thickness in 1/64 mm (types.rs DrawRecord::set_garment_shell, object.wgsl eye_clip)
 const GARMENT_SHELL_SHIFT: u32 = 8u;
 const GARMENT_SHELL_MAX: u32 = 65535u;
+// identity.z bits 24..32: garment slot in the radii buffer (types.rs DrawRecord::set_garment_slot, object.wgsl garment_region)
+const GARMENT_SLOT_SHIFT: u32 = 24u;
+const GARMENT_SLOT_MAX: u32 = 255u;
 const PORTAL_HALF_WIDTH: f32 = 1.0;
 const PORTAL_HALF_HEIGHT: f32 = 1.5;
 const PORTAL_SURFACE_SCALE: f32 = 1.16;
@@ -701,10 +704,14 @@ const AVATAR_WET_JOINTS: u32 = 256u;
 // by record, from this frame's culling (cull.wgsl masks): y the face's fade
 // at the draw distance (object.wgsl edge_gone)
 @group(1) @binding(6) var<storage, read> edge_fades: array<vec2<u32>>;
-// per record, the garment shell's joint region (arena.rs garment_masks,
-// scene/garment_layers.rs mask_words): two vectors of the 256 skeleton
-// joints' bits; object.wgsl's garment_region reads them by instance.
+// per record, the garment shell's joint region (arena.rs garment_masks):
+// two vectors of the 256 skeleton joints' bits; object.wgsl's
+// garment_region reads them by instance.
 @group(1) @binding(7) var<storage, read> garment_masks: array<vec4<u32>>;
+// per garment slot (DrawRecord garment_slot, types.rs): the outermost
+// detected outer garment's bind-pose radius from each skeleton joint's
+// axis (arena.rs garment_radii; object.wgsl garment_region's radial test).
+@group(1) @binding(8) var<storage, read> garment_radii: array<f32>;
 
 // Bindless textures pooled in pages (textures.rs): a slot's location packs
 // the page (high 16 bits) and its layer (low 16 bits).

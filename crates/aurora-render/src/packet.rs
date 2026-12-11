@@ -87,6 +87,8 @@ pub(crate) struct SceneGpu {
     pub prev_palettes: wgpu::Buffer,
     /// Per-record garment-shell region masks (arena `RecordStore`).
     pub garment_masks: wgpu::Buffer,
+    /// Per-garment-slot outer radii for the radial garment test.
+    pub garment_radii: wgpu::Buffer,
     /// The avatars' wet memory (types.rs `AVATAR_WET_BLOCKS`): made once,
     /// never reallocated.
     pub avatar_wet: wgpu::Buffer,

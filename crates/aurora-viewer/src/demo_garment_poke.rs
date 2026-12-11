@@ -1,15 +1,32 @@
-//! AURORA_DEMO_GARMENT_POKE: an inner garment poking through an outer one.
+//! AURORA_DEMO_GARMENT_POKE: inner garments poking through outer ones,
+//! and an outside object sinking into the innermost one.
 //!
-//! Two rigged plates hang behind our avatar's back, bound to the spine
-//! and chest: a red shirt at 0.30 m and a blue jacket at 0.36 m from the
-//! torso bones, so the bind-pose detection (`garment_layers`) calls the
-//! jacket outer. One shirt strip (the third) bulges to 0.365 m, 5 mm
-//! past the jacket plate towards the start camera (which sees our
-//! avatar from behind): without garment occlusion that red strip shows
-//! through the jacket; with it (Preferences › Graphics › Hide clothing
-//! poking through, or `AURORA_GARMENT_OCCLUSION=1`) the jacket's shell
-//! (8 mm by default) hides it, while the rest of the shirt stays hidden
-//! behind the jacket as usual and would show past its edges.
+//! Four rigged plates hang behind our avatar's back, bound to the spine
+//! and chest, at bind-pose radii from the torso bones: a red body plate
+//! at 0.30 m (8 strips), a green tank at 0.33 m (6 strips, so the body
+//! plate sticks out below its hem), a blue jacket at 0.36 m (4 strips),
+//! and a narrow orange pendant bar crossing all of them. So the
+//! bind-pose detection (`garment_layers`) calls jacket outer over tank
+//! and body, tank outer over body. Two bulge strips poke 5 mm past the
+//! next plate out: body strip 5 to 0.335 m (past the tank, below the
+//! jacket's hem) and tank strip 1 to 0.365 m (past the jacket). The
+//! pendant bar runs from 0.34 m outside the body plate down through it
+//! to 0.29 m inside it, crossing the body plate below the tank's hem
+//! where no outer garment covers the body.
+//!
+//! The start camera sees our avatar from behind, so nearer the camera
+//! is farther from the bones. With garment occlusion off, both bulges
+//! show through the plate over them. With it on (Preferences ›
+//! Graphics › Hide clothing poking through, or
+//! `AURORA_GARMENT_OCCLUSION=1`), the radial test in the vertex shader
+//! pushes back only the vertices outside their slot's outer surface:
+//! both bulges hide behind the plate they poke through, the stack
+//! (body, tank, jacket) keeps its order at any shell, and the pendant
+//! tip inside the body plate stays clipped by the body's true surface
+//! (its outside part still shows). A uniform shell (the fallback where
+//! no radius is recorded) would additionally show the pendant tip
+//! through the pushed-back body plate in the exposed region — the
+//! outside-in case from the grid reports.
 
 use super::*;
 use crate::scene::avatar::AvatarLibrary;
@@ -18,32 +35,46 @@ use glam::Mat4;
 
 pub const SHIRT: Uuid = Uuid::from_u128(0xD0D0_C0D1_0000_0000_0000_0000_0000_0002);
 pub const JACKET: Uuid = Uuid::from_u128(0xD0D0_C0D1_0000_0000_0000_0000_0000_0003);
+pub const TANK: Uuid = Uuid::from_u128(0xD0D0_C0D1_0000_0000_0000_0000_0000_0004);
+pub const PENDANT: Uuid = Uuid::from_u128(0xD0D0_C0D1_0000_0000_0000_0000_0000_0005);
 /// Local ids of the worn copies.
 pub const SHIRT_LOCAL: u32 = 9800;
 pub const JACKET_LOCAL: u32 = 9801;
-const STRIPS: usize = 8;
+pub const TANK_LOCAL: u32 = 9802;
+pub const PENDANT_LOCAL: u32 = 9803;
 /// Segments across a strip (enough vertices per joint for a verdict).
 const ACROSS: usize = 24;
-/// The shirt strip that bulges past the jacket.
-const BULGE: usize = 2;
+/// Plate width (m) across the back; the pendant bar is narrower.
+const WIDE: f32 = 0.5;
+/// The body strip that bulges past the tank (below the jacket's hem).
+const BODY_BULGE: usize = 5;
+/// The tank strip that bulges past the jacket.
+const TANK_BULGE: usize = 1;
+/// Per-strip radii (m from the torso bones) of each garment.
+const BODY_RADII: [f32; 8] = [0.30, 0.30, 0.30, 0.30, 0.30, 0.335, 0.30, 0.30];
+const TANK_RADII: [f32; 6] = [0.33, 0.365, 0.33, 0.33, 0.33, 0.33];
+const JACKET_RADII: [f32; 4] = [0.36, 0.36, 0.36, 0.36];
+const PENDANT_RADII: [f32; 8] = [0.34, 0.34, 0.34, 0.34, 0.315, 0.29, 0.32, 0.29];
 
 pub fn enabled() -> bool {
     std::env::var_os("AURORA_DEMO_GARMENT_POKE").is_some()
 }
 
-/// One garment's plate: `at` metres behind the chest at the top, every
-/// strip there except the shirt's bulge, which sits `bulge` metres out.
-/// Strips 0..4 are bound to the chest, the rest to the spine, so the
-/// pair shares two joints. Both windings per strip, seen from either
-/// side (as in demo_coplanar_layers).
-fn model(lib: &AvatarLibrary, at: f32, bulge: Option<f32>) -> Option<Model> {
+/// One garment's plate: one strip per entry of `radii` (its metres
+/// behind the chest, top strip first), `wide` metres across. Strips
+/// 0..4 are bound to the chest, the rest to the spine, so garments
+/// here share two joints (the jacket, chest-bound only, shares one).
+/// Both windings per strip, seen from either side (as in
+/// demo_coplanar_layers).
+fn model(lib: &AvatarLibrary, radii: &[f32], wide: f32) -> Option<Model> {
     let spine = *lib.rig.names.get("mSpine2")?;
     let chest = *lib.rig.names.get("mChest")?;
-    let top = lib.rig.default_world_inv.get(chest)?.inverse().w_axis.truncate() + Vec3::new(-at, 0.0, 0.25);
-    let (wide, high) = (0.5, 0.8 / STRIPS as f32);
-    let faces = (0..STRIPS)
-        .map(|strip| {
-            let out = if strip == BULGE { bulge.unwrap_or(at) } else { at };
+    let top = lib.rig.default_world_inv.get(chest)?.inverse().w_axis.truncate() + Vec3::new(0.0, 0.0, 0.25);
+    let high = 0.8 / 8.0;
+    let faces = radii
+        .iter()
+        .enumerate()
+        .map(|(strip, &out)| {
             let joint = if strip < 4 { 1u16 } else { 0u16 };
             let mut vertices = Vec::new();
             for row in 0..2 {
@@ -51,7 +82,7 @@ fn model(lib: &AvatarLibrary, at: f32, bulge: Option<f32>) -> Option<Model> {
                     let y = (col as f32 / ACROSS as f32 - 0.5) * wide;
                     let z = -(strip as f32) * high - (row as f32) * high;
                     vertices.push(Vertex {
-                        position: (top + Vec3::new(at - out, y, z)).to_array(),
+                        position: (top + Vec3::new(-out, y, z)).to_array(),
                         normal: Vec3::NEG_X.to_array(),
                         uv: [col as f32 / ACROSS as f32, 1.0 - row as f32],
                         joints: [joint, 0, 0, 0],
@@ -106,10 +137,10 @@ fn install(
     lib: &AvatarLibrary,
     scene: &mut crate::scene::Scene,
     id: Uuid,
-    at: f32,
-    bulge: Option<f32>,
+    radii: &[f32],
+    wide: f32,
 ) -> Result<Vec3, aurora_assets::AssetError> {
-    let mut model = model(lib, at, bulge).ok_or_else(|| aurora_assets::AssetError::invalid("no spine/chest joint"))?;
+    let mut model = model(lib, radii, wide).ok_or_else(|| aurora_assets::AssetError::invalid("no spine/chest joint"))?;
     model.normalize()?;
     let size = model.size;
     let data = encode::asset(
@@ -133,9 +164,9 @@ fn install(
 }
 
 /// One worn garment showing all its strips in `color`.
-fn worn(local: u32, mesh: Uuid, color: [f32; 4], size: Vec3, wearer: u32) -> ObjectUpdate {
+fn worn(local: u32, mesh: Uuid, color: [f32; 4], size: Vec3, wearer: u32, strips: usize) -> ObjectUpdate {
     let mut entry = (*te([0.0, 0.0, 0.0, 0.0], 0, false, 0.0)).clone();
-    for face in entry.faces.iter_mut().take(STRIPS) {
+    for face in entry.faces.iter_mut().take(strips) {
         face.color = color;
     }
     let sculpt = SculptParams {
@@ -163,11 +194,28 @@ fn worn(local: u32, mesh: Uuid, color: [f32; 4], size: Vec3, wearer: u32) -> Obj
     o
 }
 
-/// The two garments: the shirt (with its bulge) worn first, then the jacket.
-fn objects(shirt_size: Vec3, jacket_size: Vec3, wearer: u32) -> Vec<ObjectUpdate> {
+/// The four garments, innermost first: body (with its bulge), tank
+/// (with its bulge), jacket, pendant bar.
+fn objects(body_size: Vec3, tank_size: Vec3, jacket_size: Vec3, pendant_size: Vec3, wearer: u32) -> Vec<ObjectUpdate> {
     vec![
-        worn(SHIRT_LOCAL, SHIRT, [0.7, 0.12, 0.12, 1.0], shirt_size, wearer),
-        worn(JACKET_LOCAL, JACKET, [0.12, 0.2, 0.75, 1.0], jacket_size, wearer),
+        worn(SHIRT_LOCAL, SHIRT, [0.7, 0.12, 0.12, 1.0], body_size, wearer, BODY_RADII.len()),
+        worn(TANK_LOCAL, TANK, [0.15, 0.6, 0.25, 1.0], tank_size, wearer, TANK_RADII.len()),
+        worn(
+            JACKET_LOCAL,
+            JACKET,
+            [0.12, 0.2, 0.75, 1.0],
+            jacket_size,
+            wearer,
+            JACKET_RADII.len(),
+        ),
+        worn(
+            PENDANT_LOCAL,
+            PENDANT,
+            [0.95, 0.55, 0.1, 1.0],
+            pendant_size,
+            wearer,
+            PENDANT_RADII.len(),
+        ),
     ]
 }
 
@@ -177,17 +225,31 @@ pub fn tick(world: &mut crate::world::World, scene: &mut crate::scene::Scene, fr
         return;
     }
     let lib = &world.avatar_lib;
-    let shirt = match install(lib, scene, SHIRT, 0.30, Some(0.365)) {
+    let body = match install(lib, scene, SHIRT, &BODY_RADII, WIDE) {
         Ok(size) => size,
         Err(e) => {
-            log::warn!("demo garment poke: shirt: {e}");
+            log::warn!("demo garment poke: body: {e}");
             return;
         }
     };
-    let jacket = match install(lib, scene, JACKET, 0.36, None) {
+    let tank = match install(lib, scene, TANK, &TANK_RADII, WIDE) {
+        Ok(size) => size,
+        Err(e) => {
+            log::warn!("demo garment poke: tank: {e}");
+            return;
+        }
+    };
+    let jacket = match install(lib, scene, JACKET, &JACKET_RADII, WIDE) {
         Ok(size) => size,
         Err(e) => {
             log::warn!("demo garment poke: jacket: {e}");
+            return;
+        }
+    };
+    let pendant = match install(lib, scene, PENDANT, &PENDANT_RADII, 0.08) {
+        Ok(size) => size,
+        Err(e) => {
+            log::warn!("demo garment poke: pendant: {e}");
             return;
         }
     };
@@ -200,10 +262,10 @@ pub fn tick(world: &mut crate::world::World, scene: &mut crate::scene::Scene, fr
         log::warn!("demo garment poke: no avatar to wear them");
         return;
     };
-    log::info!("demo garment poke: shirt and jacket worn by {wearer}, bulge strip {BULGE}");
+    log::info!("demo garment poke: body, tank, jacket and pendant worn by {wearer}, bulges {BODY_BULGE} and {TANK_BULGE}");
     world.apply(NetEvent::ObjectUpdates {
         handle: HANDLE,
-        objects: objects(shirt, jacket, wearer),
+        objects: objects(body, tank, jacket, pendant, wearer),
     });
 }
 
@@ -212,32 +274,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_bulge_strip_sits_past_the_jacket_and_the_rest_behind_it() {
+    fn the_bulge_strips_sit_past_the_next_plate_and_the_pendant_crosses_the_body() {
         let lib = AvatarLibrary::load();
-        let shirt = model(&lib, 0.30, Some(0.365)).expect("shirt model");
-        let jacket = model(&lib, 0.36, None).expect("jacket model");
+        let body = model(&lib, &BODY_RADII, WIDE).expect("body model");
+        let tank = model(&lib, &TANK_RADII, WIDE).expect("tank model");
+        let jacket = model(&lib, &JACKET_RADII, WIDE).expect("jacket model");
+        let pendant = model(&lib, &PENDANT_RADII, 0.08).expect("pendant model");
         let chest = lib.rig.names["mChest"];
         let top_x = lib.rig.default_world_inv[chest].inverse().w_axis.truncate().x;
-        let shirt_x = |strip: usize| shirt.faces[strip].vertices[0].position[0];
-        let jacket_x = jacket.faces[0].vertices[0].position[0];
+        let x = |m: &Model, strip: usize| m.faces[strip].vertices[0].position[0];
         // behind the avatar is -X: farther from the chest is more negative
-        assert!((shirt_x(0) - (top_x - 0.30)).abs() < 1e-5, "shirt plate");
-        assert!((jacket_x - (top_x - 0.36)).abs() < 1e-5, "jacket plate");
-        assert!((shirt_x(BULGE) - (top_x - 0.365)).abs() < 1e-5, "bulge past the jacket by 5 mm");
-        assert!(shirt_x(BULGE) < jacket_x, "the bulge is nearer the camera behind the back");
+        assert!((x(&body, 0) - (top_x - 0.30)).abs() < 1e-5, "body plate");
+        assert!((x(&tank, 0) - (top_x - 0.33)).abs() < 1e-5, "tank plate");
+        assert!((x(&jacket, 0) - (top_x - 0.36)).abs() < 1e-5, "jacket plate");
+        assert!(
+            (x(&body, BODY_BULGE) - (top_x - 0.335)).abs() < 1e-5,
+            "body bulge past the tank by 5 mm"
+        );
+        assert!(
+            (x(&tank, TANK_BULGE) - (top_x - 0.365)).abs() < 1e-5,
+            "tank bulge past the jacket by 5 mm"
+        );
+        assert!(x(&body, BODY_BULGE) < x(&tank, 0), "body bulge past the tank plane");
+        assert!(x(&tank, TANK_BULGE) < x(&jacket, 0), "tank bulge past the jacket plane");
+        // the pendant runs from outside the body plate to inside it,
+        // crossing it below the tank's hem (strips 6 and 7)
+        assert!(x(&pendant, 0) < x(&body, 0), "pendant head outside the body plate");
+        assert!(x(&pendant, 6) < x(&body, 6), "pendant strip 6 outside the exposed body plate");
+        assert!(x(&pendant, 7) > x(&body, 7), "pendant tip inside the body plate");
+        assert_eq!(body.faces.len(), BODY_RADII.len());
+        assert_eq!(tank.faces.len(), TANK_RADII.len());
+        assert_eq!(jacket.faces.len(), JACKET_RADII.len());
     }
 
     #[test]
     fn each_garment_shows_all_its_strips_in_its_color() {
-        let objects = objects(Vec3::ONE, Vec3::ONE, 1);
-        assert_eq!(objects.len(), 2);
-        let shirt = objects[0].texture_entry.as_ref().expect("shirt entry");
-        let jacket = objects[1].texture_entry.as_ref().expect("jacket entry");
-        for face in shirt.faces.iter().take(STRIPS) {
-            assert_eq!(face.color, [0.7, 0.12, 0.12, 1.0]);
-        }
-        for face in jacket.faces.iter().take(STRIPS) {
-            assert_eq!(face.color, [0.12, 0.2, 0.75, 1.0]);
+        let objects = objects(Vec3::ONE, Vec3::ONE, Vec3::ONE, Vec3::ONE, 1);
+        assert_eq!(objects.len(), 4);
+        let colors = [
+            [0.7, 0.12, 0.12, 1.0],
+            [0.15, 0.6, 0.25, 1.0],
+            [0.12, 0.2, 0.75, 1.0],
+            [0.95, 0.55, 0.1, 1.0],
+        ];
+        let strips = [BODY_RADII.len(), TANK_RADII.len(), JACKET_RADII.len(), PENDANT_RADII.len()];
+        for (object, (color, strips)) in objects.iter().zip(colors.iter().zip(strips.iter())) {
+            let entry = object.texture_entry.as_ref().expect("entry");
+            for face in entry.faces.iter().take(*strips) {
+                assert_eq!(face.color, *color);
+            }
         }
     }
 }
