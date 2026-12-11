@@ -445,48 +445,23 @@ fn garment_shell(rec: DrawRecord) -> f32 {
     return f32((rec.identity.z >> GARMENT_SHELL_SHIFT) & GARMENT_SHELL_MAX) / 64000.0;
 }
 
-// Whether this vertex takes the shell's push-back (eye_clip): the
-// uniform mechanism validated on the grid — every vertex of a
+// The garment shell (eye_clip below) is uniform: every vertex of a
 // shelled garment is pushed back by the setting's millimetres, so
 // every garment in a stack moves by the same amount and their
 // order is kept by construction; the inner garment is hidden where
 // it pokes through the outer and remains visible through openings
-// and past edges, at its true screen position. The region mask bit
-// (currently all ones) is the per-joint hook the phase-2
-// outside-in work will use: cancelling the push where a vertex
-// sits inside the outer surface (a chain sinking into a neck, a
-// phone into trouser legs — within the shell depth of the pushed
-// surface they currently show through) and on BOM skin over the
-// hand chain. A radial variant of that cancellation was tried
-// 2026-12-11 and reverted the same day: on the grid it stopped
-// hiding pokes the uniform push hides (body through tank and
-// trousers at 12 mm) while the demo passed throughout. A face
-// without a shell costs one branch on its (constant) shell.
-fn garment_region(rec: DrawRecord, in: VsIn) -> f32 {
-    if (garment_shell(rec) <= 0.0 || (rec.flags.x & FLAG_SKINNED) == 0u) {
-        return 0.0;
-    }
-    var best_w = 0.0;
-    var best_k = 0u;
-    var best_j = 0u;
-    for (var k = 0u; k < 4u; k++) {
-        let w = in.weights[k];
-        if (w > best_w) {
-            best_w = w;
-            best_k = k;
-            best_j = skin_binds[rec.flags.z + in.joints[k]].joint.x;
-        }
-    }
-    if (best_w <= 0.0 || best_j >= 256u || (rec.flags.x & FLAG_ANCHORED) != 0u) {
-        return 1.0;
-    }
-    // the region mask (the record's two vectors hold its eight mask
-    // words: word j >> 5 is component (j >> 5) & 3 of vector (j >> 7));
-    // uploaded all-ones, so this is the uniform push
-    let m = best_j >> 5u;
-    let word = garment_masks[in.instance * 2u + (m >> 2u)][m & 3u];
-    return select(0.0, 1.0, (word & (1u << (best_j & 31u))) != 0u);
-}
+// and past edges, at its true screen position. Per-region variants
+// (joint-blend classification, then a radial test against the
+// outer garment's bind radius) were tried 2026-12-11 to also
+// cancel the outside-in reveals (a chain sinking into a neck, a
+// phone into trouser legs show through the pushed surface within
+// the shell depth) and reverted: on the grid they stopped hiding
+// pokes the uniform push hides (body through tank and trousers at
+// 12 mm) while the demo passed throughout, and the mask-gated
+// uniform form itself did not push on the grid at all. The mask buffer and
+// radii stay plumbed (written, currently unread) for the phase-2
+// cancellation. A face without a shell costs one branch on its
+// (constant) shell.
 
 // Clip position of an eye view (`ep` relative to the eye) with the face's
 // layer rank (DrawRecord::set_layer_rank): a higher rank comes a few depth
@@ -508,10 +483,10 @@ fn garment_region(rec: DrawRecord, in: VsIn) -> f32 {
 // and scene pass). The planet's curvature bends it here (curve_eye), and
 // only here: the prepasses and the scene pass keep the same operations,
 // and `ep` stays the flat position the rest of the vertex uses.
-fn eye_clip(rec: DrawRecord, ep: vec4<f32>, region: f32) -> vec4<f32> {
+fn eye_clip(rec: DrawRecord, ep: vec4<f32>) -> vec4<f32> {
     var clip = frame.eye_view_proj * curve_eye(ep);
     let rank = (rec.flags.w >> LAYER_RANK_SHIFT) & LAYER_RANK_MAX;
-    let shell = garment_shell(rec) * region;
+    let shell = garment_shell(rec);
     if (shell > 0.0) {
         let distance = max(length(ep.xyz), 1e-4);
         // the vertex shell metres farther along its ray: its clip
@@ -820,7 +795,7 @@ fn vs_main(in: VsIn) -> VsOut {
     // (lighting, shadows and fog keep region coordinates)
     let wp = vec4<f32>(ep.xyz + frame.eye.xyz, ep.w);
     var out: VsOut;
-    out.clip = eye_clip(rec, ep, garment_region(rec, in));
+    out.clip = eye_clip(rec, ep);
     out.world_pos = wp.xyz;
     out.normal = cofactor(model) * vertex_normal(rec, in);
     // enhanced water on avatars: the water line around it and its wet
@@ -964,7 +939,7 @@ fn vs_depth(in: VsIn) -> DepthOut {
     let model = eye_model(rec, in);
     let ep = model * vec4<f32>(vertex_position(rec, in), 1.0);
     var out: DepthOut;
-    out.clip = eye_clip(rec, ep, garment_region(rec, in));
+    out.clip = eye_clip(rec, ep);
     out.world_pos = ep.xyz + frame.eye.xyz;
     out.record = in.instance;
     return out;
@@ -1032,7 +1007,7 @@ fn vs_depth_normal(in: VsIn) -> DepthNormalOut {
     let model = eye_model(rec, in);
     let ep = model * vec4<f32>(vertex_position(rec, in), 1.0);
     var out: DepthNormalOut;
-    out.clip = eye_clip(rec, ep, garment_region(rec, in));
+    out.clip = eye_clip(rec, ep);
     out.normal = cofactor(model) * vertex_normal(rec, in);
     let motion = motion_clips(rec, in, ep);
     out.motion_cur = motion[0];
@@ -1065,7 +1040,7 @@ fn vs_depth_mask_normal(in: VsIn) -> DepthMaskOut {
     let model = eye_model(rec, in);
     let ep = model * vec4<f32>(vertex_position(rec, in), 1.0);
     var out: DepthMaskOut;
-    out.clip = eye_clip(rec, ep, garment_region(rec, in));
+    out.clip = eye_clip(rec, ep);
     out.world_pos = ep.xyz + frame.eye.xyz;
     out.normal = cofactor(model) * vertex_normal(rec, in);
     out.uv = diffuse_uv(face_st(in, rec), rec, frame.anim_clock.zw);
@@ -4730,7 +4705,7 @@ fn vs_part_mask(in: VsIn) -> PoserPartOut {
     let rec = records[in.instance];
     let ep = eye_model(rec, in) * vec4<f32>(vertex_position(rec, in), 1.0);
     var out: PoserPartOut;
-    out.clip = eye_clip(rec, ep, garment_region(rec, in));
+    out.clip = eye_clip(rec, ep);
     out.world_pos = ep.xyz + frame.eye.xyz;
     out.uv = poser_part_uv(rec, in);
     out.record = in.instance;
@@ -4798,7 +4773,7 @@ fn vs_part_pick(in: VsIn) -> PoserPickOut {
     let rec = records[in.instance];
     let ep = eye_model(rec, in) * vec4<f32>(vertex_position(rec, in), 1.0);
     var out: PoserPickOut;
-    out.clip = eye_clip(rec, ep, garment_region(rec, in));
+    out.clip = eye_clip(rec, ep);
     out.world_pos = ep.xyz + frame.eye.xyz;
     out.uv = poser_part_uv(rec, in);
     out.record = in.instance;
@@ -4874,7 +4849,7 @@ fn vs_pick(in: VsIn) -> PickOut {
     let model = eye_model(rec, in);
     let ep = model * vec4<f32>(vertex_position(rec, in), 1.0);
     var out: PickOut;
-    out.clip = eye_clip(rec, ep, garment_region(rec, in));
+    out.clip = eye_clip(rec, ep);
     let st = face_st(in, rec);
     out.st = st;
     out.uv = diffuse_uv(st, rec, frame.anim_clock.zw);
