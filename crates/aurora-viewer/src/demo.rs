@@ -100,6 +100,9 @@ pub mod avatar_align;
 /// region sends them.
 #[path = "demo_avatar_cache.rs"]
 pub mod avatar_cache;
+/// An exported outfit replayed offline (AURORA_DEMO_AVATAR_REPLAY).
+#[path = "demo_avatar_replay.rs"]
+pub mod avatar_replay;
 /// Blended panes standing in the sun, for their shadows
 /// (AURORA_DEMO_BLEND_SHADOWS).
 #[path = "demo_blend_shadows.rs"]
