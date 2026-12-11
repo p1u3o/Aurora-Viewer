@@ -513,7 +513,14 @@ fn garment_region(rec: DrawRecord, in: VsIn) -> f32 {
             continue;
         }
         let pal = palettes[rec.flags.y + j];
-        let rot = mat3x3<f32>(pal[0].xyz, pal[1].xyz, pal[2].xyz);
+        // the skinning rotation (joint_matrix): palette times the
+        // inverse bind's rotation — the axis and sector frame above
+        // are bind-space quantities, and the palette alone would
+        // leave them rotated by the inverse bind (wrong on every
+        // posed joint whose bind orientation is not the identity;
+        // the demo's near-bind pose hid it, the grid did not)
+        let rot = mat3x3<f32>(pal[0].xyz, pal[1].xyz, pal[2].xyz)
+            * mat3x3<f32>(bind.inverse_bind[0].xyz, bind.inverse_bind[1].xyz, bind.inverse_bind[2].xyz);
         let axis_dir = normalize(rot * dir_bind);
         let rel = world - pal[3].xyz;
         let radial = length(rel - axis_dir * dot(rel, axis_dir));

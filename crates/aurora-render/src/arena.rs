@@ -616,12 +616,12 @@ pub struct RecordStore {
     mask_mirror: Vec<[u32; 8]>,
     mask_dirty: DirtyChunks,
     /// Per garment slot (a record's `garment_slot`, types.rs), the
-    /// outermost detected outer garment's bind-pose radius from each
+    /// immediately-over garment's bind-pose radius from each
     /// skeleton joint's axis in each of its 8 angle sectors (256
     /// slots × 256 joints × 8 × f32, fixed size; slot 255 stays zero
     /// — the uniform fallback). The vertex shader compares a shelled
-    /// vertex's posed radial distance against its dominant joint's
-    /// radius in its sector here before pushing it back
+    /// vertex's posed radial distance against its weighted joints'
+    /// radii in their sectors here before pushing it back
     /// (object.wgsl garment_region).
     pub garment_radii: wgpu::Buffer,
     radii_mirror: Vec<[f32; 2048]>,
