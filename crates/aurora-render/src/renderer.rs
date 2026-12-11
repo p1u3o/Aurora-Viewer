@@ -6365,6 +6365,17 @@ impl Backend {
                 },
                 count: None,
             },
+            // per record, the garment shell's joint region mask
+            wgpu::BindGroupLayoutEntry {
+                binding: 7,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
         ];
         let records_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("records"),
@@ -7105,6 +7116,10 @@ impl Backend {
                 wgpu::BindGroupEntry {
                     binding: 6,
                     resource: masks.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: scene.garment_masks.as_entire_binding(),
                 },
             ],
         })

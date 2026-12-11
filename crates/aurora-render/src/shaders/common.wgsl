@@ -701,6 +701,10 @@ const AVATAR_WET_JOINTS: u32 = 256u;
 // by record, from this frame's culling (cull.wgsl masks): y the face's fade
 // at the draw distance (object.wgsl edge_gone)
 @group(1) @binding(6) var<storage, read> edge_fades: array<vec2<u32>>;
+// per record, the garment shell's joint region (arena.rs garment_masks,
+// scene/garment_layers.rs mask_words): two vectors of the 256 skeleton
+// joints' bits; object.wgsl's garment_region reads them by instance.
+@group(1) @binding(7) var<storage, read> garment_masks: array<vec4<u32>>;
 
 // Bindless textures pooled in pages (textures.rs): a slot's location packs
 // the page (high 16 bits) and its layer (low 16 bits).

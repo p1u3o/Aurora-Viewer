@@ -2061,10 +2061,11 @@ pub struct Settings {
     pub blend_order: u8,
     /// Hide an inner worn rigged garment where it pokes through the outer
     /// one (`scene/garment_layers.rs`): the outer garment is detected
-    /// from the bind poses and grows a shell by `garment_shell_mm` per
-    /// layer in depth. Off by default until human validation.
+    /// from the bind poses and the inner one's depth is pushed back by
+    /// `garment_shell_mm` over the detected overlap only. Off by
+    /// default until human validation.
     pub garment_occlusion: bool,
-    /// The garment shell per layer, in millimetres (0..=32).
+    /// The garment shell, in millimetres (0..=32).
     pub garment_shell_mm: u32,
     /// With FSR, its quality mode: 0 native AA, 1 quality (the default),
     /// 2 balanced, 3 performance, 4 ultra performance.
@@ -3345,7 +3346,7 @@ impl Default for Settings {
             antialiasing: 6,
             blend_order: crate::graphics_presets::BLEND_ORDER_FULL,
             garment_occlusion: false,
-            garment_shell_mm: 8,
+            garment_shell_mm: 12,
             fsr_quality: 1,
             fsr_sharpness: 80,
             dlss: false,

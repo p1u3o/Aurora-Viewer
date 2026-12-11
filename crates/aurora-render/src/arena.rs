@@ -608,6 +608,13 @@ pub struct RecordStore {
     /// handed out (a new slot or a freed one) starts with its own model, so
     /// it does not seem to come from where the slot's last record was.
     pub prev_models: wgpu::Buffer,
+    /// Per record, the 256-joint region mask of its garment shell
+    /// (`set_garment_mask`, scene/garment_layers.rs): two `vec4<u32>`
+    /// per record slot, the same capacity as `buffer`. Zero for every
+    /// record that carries no shell.
+    pub garment_masks: wgpu::Buffer,
+    mask_mirror: Vec<[u32; 8]>,
+    mask_dirty: DirtyChunks,
     /// Records handed out since the last `flush` (their `prev_models` seed).
     fresh: Vec<u32>,
     /// GPU culling entry of each record (its face, when it is an object's).
@@ -632,6 +639,9 @@ impl RecordStore {
         Self {
             buffer: Self::make(device, cap),
             prev_models: device.create_buffer(&Self::prev_desc(cap)),
+            garment_masks: device.create_buffer(&Self::mask_desc(cap)),
+            mask_mirror: Vec::new(),
+            mask_dirty: DirtyChunks::default(),
             fresh: Vec::new(),
             faces: GpuTable::new(device, "cull faces", cap, CullFace::NONE),
             mirror: Blocks::new(),
@@ -669,10 +679,20 @@ impl RecordStore {
         }
     }
 
+    fn mask_desc(cap: usize) -> wgpu::BufferDescriptor<'static> {
+        wgpu::BufferDescriptor {
+            label: Some("garment masks"),
+            size: (cap * 32) as u64,
+            // COPY_SRC: a grown buffer takes over this one's masks
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        }
+    }
+
     /// Both tables are bound in full. A successful allocation alone does
     /// not establish that its storage binding is within the device limit.
     /// Probe the pair before replacing either working buffer.
-    fn grown_buffers(&self, device: &wgpu::Device) -> Result<(wgpu::Buffer, wgpu::Buffer), String> {
+    fn grown_buffers(&self, device: &wgpu::Device) -> Result<(wgpu::Buffer, wgpu::Buffer, wgpu::Buffer), String> {
         let limits = device.limits();
         let limit = limits.max_buffer_size.min(limits.max_storage_buffer_binding_size);
         let size = std::mem::size_of::<DrawRecord>();
@@ -688,7 +708,15 @@ impl RecordStore {
             match try_buffer(device, &Self::desc(cap as usize))
                 .and_then(|grown| try_buffer(device, &Self::prev_desc(cap as usize)).map(|prev| (grown, prev)))
             {
-                Ok(pair) => return Ok(pair),
+                Ok((grown, prev)) => {
+                    return match try_buffer(device, &Self::mask_desc(cap as usize)) {
+                        Ok(masks) => Ok((grown, prev, masks)),
+                        Err(e) => {
+                            failure = e;
+                            continue;
+                        }
+                    };
+                }
                 Err(e) => failure = e,
             }
         }
@@ -709,14 +737,29 @@ impl RecordStore {
         if let Some(id) = self.free.pop() {
             self.set(id, rec);
             self.faces.set(id as usize, CullFace::NONE);
+            self.set_garment_mask(id, [0; 8]);
             self.fresh.push(id);
             return id;
         }
         let id = self.mirror.len() as u32;
         self.mirror.push(rec);
+        self.mask_mirror.push([0; 8]);
         self.mark(id as usize);
+        self.mask_dirty.mark(id as usize);
         self.fresh.push(id);
         id
+    }
+
+    /// A record's garment-shell region mask (the joints it is pushed
+    /// back over, `garment_layers::mask_words`), uploaded only when it
+    /// changes. A handed-out or freed record starts from zero.
+    pub fn set_garment_mask(&mut self, id: u32, mask: [u32; 8]) {
+        if let Some(slot) = self.mask_mirror.get_mut(id as usize)
+            && *slot != mask
+        {
+            *slot = mask;
+            self.mask_dirty.mark(id as usize);
+        }
     }
 
     fn mark(&mut self, idx: usize) {
@@ -840,6 +883,7 @@ impl RecordStore {
             self.live = self.live.saturating_sub(1);
             self.free.push(id);
             self.faces.set(id as usize, CullFace::NONE);
+            self.set_garment_mask(id, [0; 8]);
         }
     }
 
@@ -862,16 +906,18 @@ impl RecordStore {
             // the main thread each time a region outgrew the buffer.
             // (the previous models grow with them, or neither does)
             match self.grown_buffers(device) {
-                Ok((grown, prev)) => {
+                Ok((grown, prev, masks)) => {
                     self.backoff.succeeded();
                     let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                         label: Some("grow draw records"),
                     });
                     enc.copy_buffer_to_buffer(&self.buffer, 0, &grown, 0, old_size);
                     enc.copy_buffer_to_buffer(&self.prev_models, 0, &prev, 0, self.prev_models.size());
+                    enc.copy_buffer_to_buffer(&self.garment_masks, 0, &masks, 0, self.garment_masks.size());
                     writes.submit(vec![enc]);
                     self.buffer = grown;
                     self.prev_models = prev;
+                    self.garment_masks = masks;
                     self.generation += 1;
                 }
                 Err(e) => {
@@ -887,7 +933,7 @@ impl RecordStore {
             }
         }
         self.seed_fresh(writes);
-        if !self.dirty.any() {
+        if !self.dirty.any() && !self.mask_dirty.any() {
             return;
         }
         // (records past the buffer wait for its growth, which copies the
@@ -907,6 +953,30 @@ impl RecordStore {
         for r in waiting {
             for k in r {
                 self.dirty.mark(k);
+            }
+        }
+        // the garment masks changed (only when they did: ranges of the
+        // mirror, past the buffer waiting for its growth, as above)
+        if self.mask_dirty.any() {
+            let fits = self.garment_masks.size() as usize / 32;
+            let mut waiting = Vec::new();
+            for range in self.mask_dirty.take_ranges(self.mask_mirror.len()) {
+                if range.end > fits {
+                    waiting.push(range.start.max(fits)..range.end);
+                }
+                let range = range.start.min(fits)..range.end.min(fits);
+                if !range.is_empty() {
+                    writes.write_buffer(
+                        &self.garment_masks,
+                        (range.start * 32) as u64,
+                        bytemuck::cast_slice(&self.mask_mirror[range.start..range.end]),
+                    );
+                }
+            }
+            for r in waiting {
+                for k in r {
+                    self.mask_dirty.mark(k);
+                }
             }
         }
     }

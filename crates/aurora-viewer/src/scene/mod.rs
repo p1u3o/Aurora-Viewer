@@ -536,6 +536,13 @@ pub struct ObjGpu {
     /// reclassified. 0: none. The whole linkset shares one value, so
     /// its prims keep their order among themselves.
     pub garment_bias: f32,
+    /// The joints over which that push-back applies (the regions an
+    /// outer garment was detected over this one,
+    /// `garment_layers::mask_words`): the vertex shader scales the
+    /// shell by each vertex's skin-weight share on these joints, so
+    /// the garment keeps its true depth outside them. Zeroed with the
+    /// bias.
+    pub garment_mask: [u32; 8],
     pub mat_generation: u64,
     /// Geometry faces the records were built for (fully transparent faces
     /// get no record, so `faces` can be shorter).
@@ -4467,6 +4474,8 @@ impl Scene {
                 }
                 r.set_garment_shell(shell);
                 renderer.records.set(f.record, r);
+                // a fresh record's mask starts at zero (arena alloc)
+                renderer.records.set_garment_mask(f.record, g.garment_mask);
             }
             let face = cull_face(f, idx, fi == 0);
             if let Some(value) = fade_in {
@@ -5652,6 +5661,7 @@ impl Scene {
         self.garment_applied = Some(choice);
         let (enabled, step) = choice;
         let mut desired: HashMap<usize, f32> = HashMap::new();
+        let mut desired_masks: HashMap<usize, [u32; 8]> = HashMap::new();
         if enabled && step > 0.0 {
             // Worn rigged prims grouped by garment: a garment is a
             // linkset, judged as a whole against other linksets on the
@@ -5683,13 +5693,20 @@ impl Scene {
                     summaries.insert(*key, summary);
                 }
             }
-            let hand = garment_layers::hand_joints(&self.avatar_lib.rig);
+            let hand = garment_layers::hand_chain_joints(&self.avatar_lib.rig);
             // per skeleton: judge each pair of garments once (cached by
             // the pair's roots for this owner); the inner one of a
             // confident pair gains a step of depth push-back. Detected
             // once per worn set, then applied unchanged whatever the
             // camera does.
             let mut steps: HashMap<(Uuid, u32), u32> = HashMap::new();
+            // per inner garment, the joints an outer garment was
+            // detected over it on (the union over its pairs): the
+            // shell pushes back only there (the shader scales it by
+            // each vertex's skin-weight share on these joints), so
+            // the garment keeps its true depth elsewhere — no
+            // outside-in reveals beyond the detected overlap
+            let mut overlap: HashMap<(Uuid, u32), Vec<u8>> = HashMap::new();
             let mut owners: Vec<Uuid> = garments.keys().map(|k| k.0).collect();
             owners.sort();
             owners.dedup();
@@ -5716,10 +5733,21 @@ impl Scene {
                             );
                             order
                         });
-                        match order {
-                            garment_layers::PairOrder::FirstOuter => *steps.entry(hi).or_default() += 1,
-                            garment_layers::PairOrder::SecondOuter => *steps.entry(lo).or_default() += 1,
-                            garment_layers::PairOrder::None => {}
+                        let inner = match order {
+                            garment_layers::PairOrder::FirstOuter => Some(hi),
+                            garment_layers::PairOrder::SecondOuter => Some(lo),
+                            garment_layers::PairOrder::None => None,
+                        };
+                        if let Some(inner) = inner {
+                            *steps.entry(inner).or_default() += 1;
+                            let (a, b) = (&summaries[&lo], &summaries[&hi]);
+                            let shared: Vec<u8> = a
+                                .joints
+                                .iter()
+                                .map(|&(j, _, _)| j)
+                                .filter(|j| b.joints.iter().any(|&(k, _, _)| k == *j))
+                                .collect();
+                            overlap.entry(inner).or_default().extend(shared);
                         }
                     }
                 }
@@ -5730,18 +5758,22 @@ impl Scene {
                     // the slider is the deepest poke hidden, and
                     // multiplying by the stack depth over-hides (the body
                     // ends up pushed back by every layer above it)
+                    let mask = garment_layers::mask_words(overlap.get(key).map_or(&[][..], Vec::as_slice).iter().copied());
                     for &idx in indices {
                         desired.insert(idx, step);
+                        desired_masks.insert(idx, mask);
                     }
                 }
             }
         }
         for (idx, g) in self.gpu.iter_mut().enumerate() {
             let want = desired.get(&idx).copied().unwrap_or(0.0);
-            if g.garment_bias == want {
+            let want_mask = desired_masks.get(&idx).copied().unwrap_or([0; 8]);
+            if g.garment_bias == want && g.garment_mask == want_mask {
                 continue;
             }
             g.garment_bias = want;
+            g.garment_mask = want_mask;
             if want > 0.0 {
                 log::debug!(
                     "garment bias: object {} mesh {:?} pushed back {:.1} mm",
@@ -5761,6 +5793,7 @@ impl Scene {
                     r.set_garment_shell(shell);
                     renderer.records.set(f.record, r);
                 }
+                renderer.records.set_garment_mask(f.record, want_mask);
             }
         }
     }

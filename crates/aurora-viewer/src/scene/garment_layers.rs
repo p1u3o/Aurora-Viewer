@@ -37,10 +37,14 @@
 //! session and nothing is sent to the grid. The scene pushes the
 //! *inner* garment's depth back by a shell
 //! (`DrawRecord::set_garment_shell`, scene/mod.rs) — the setting's
-//! millimetres, once however many garments are over it — so its
-//! fragments fail the depth test
-//! where they poke through the outer one. The outer garment, and every
-//! non-rigged object, keep their true depth: nothing of theirs is cut.
+//! millimetres, once however many garments are over it, scaled per
+//! vertex by the skin-weight share on the joints an outer garment was
+//! detected over it on (`mask_words`, read in the vertex shader) —
+//! so its fragments fail the depth test where they poke through the
+//! outer one, and keep their true depth everywhere else: what sinks
+//! into the garment from outside is still clipped by it. The outer
+//! garment, and every non-rigged object, keep their true depth:
+//! nothing of theirs is cut.
 
 use super::anim::Rig;
 use aurora_assets::{MeshFace, SkinInfo};
@@ -72,6 +76,10 @@ const MIN_DIFF_M: f32 = 0.002;
 /// And the shared joints must mostly agree: this share of the weight
 /// (the smaller count per joint) on the winning side.
 const MIN_AGREE: f32 = 0.70;
+/// The shared vertices must also be at least this share of the inner
+/// garment's counted vertices: a trinket over a few percent of a body
+/// never shells the body (see `compare_detail`).
+const MIN_COVERAGE: f32 = 0.05;
 
 /// Radial distance from `p` to the bone axis line through `a` and `b`
 /// (not the clamped segment: a garment longer than another must not
@@ -171,15 +179,18 @@ pub enum PairOrder {
     None,
 }
 
-/// Which rig joints are hands, wrists or fingers (`hand_joints`):
-/// pairs decided mostly over those joints are never called (below),
-/// because fingers and palms lie within millimetres of each other and
-/// of wrist wraps along most view rays, so any depth push-back there
-/// would erase fingers that merely overlap a wrap on screen.
-pub fn hand_joints(rig: &Rig) -> Vec<bool> {
+/// Which rig joints are on the hand chain — elbow, wrist, hand and
+/// fingers (`hand_chain_joints`): pairs decided mostly over those
+/// joints are never called (below), because fingers and palms lie
+/// within millimetres of each other and of wrist wraps along most
+/// view rays, so any depth push-back there would erase fingers that
+/// merely overlap a wrap on screen (the wrap's own skin-weighted
+/// roots reach the elbow joint, so the whole chain is guarded, not
+/// just the fingers).
+pub fn hand_chain_joints(rig: &Rig) -> Vec<bool> {
     let mut hand = vec![false; rig.len()];
     for (name, &joint) in &rig.names {
-        if ["Hand", "Wrist", "Index", "Middle", "Ring", "Pinky", "Thumb"]
+        if ["Elbow", "Forearm", "Hand", "Wrist", "Index", "Middle", "Ring", "Pinky", "Thumb"]
             .iter()
             .any(|part| name.contains(part))
         {
@@ -189,6 +200,21 @@ pub fn hand_joints(rig: &Rig) -> Vec<bool> {
     hand
 }
 
+/// The 256-joint region mask of a garment's overlap with the garments
+/// over it, as uploaded to the GPU (`RecordStore::set_garment_mask`):
+/// word `j >> 5`, bit `j & 31`. The vertex shader pushes a vertex's
+/// depth back only by the share of its skin weights on masked joints,
+/// so a shell covers the region where an outer garment actually lies
+/// and nothing else (a trouser leg is not pushed back for a shirt
+/// over the waistband; the neck is not pushed back for trousers).
+pub fn mask_words(joints: impl IntoIterator<Item = u8>) -> [u32; 8] {
+    let mut words = [0u32; 8];
+    for j in joints {
+        words[(j >> 5) as usize] |= 1 << (j & 31);
+    }
+    words
+}
+
 /// The figures behind a verdict, for the log: the count-weighted mean
 /// distance difference (m, first minus second), the agreeing share of
 /// the shared weight, and the shared joints and vertices behind them.
@@ -196,8 +222,8 @@ pub type VerdictDetail = (PairOrder, f32, f32, usize, u32);
 
 /// Compare two summaries over their shared joints (both sorted by
 /// joint): count-weighted mean distance difference and agreement.
-/// `hand`: `hand_joints` of the rig, or empty to skip the hand guard
-/// (tests over synthetic joints).
+/// `hand`: `hand_chain_joints` of the rig, or empty to skip the hand
+/// guard (tests over synthetic joints).
 pub fn compare_detail(a: &GarmentStats, b: &GarmentStats, hand: &[bool]) -> VerdictDetail {
     let (mut ia, mut ib) = (0, 0);
     let (mut shared, mut shared_verts) = (0usize, 0u32);
@@ -248,6 +274,14 @@ pub fn compare_detail(a: &GarmentStats, b: &GarmentStats, hand: &[bool]) -> Verd
     if mean.abs() < MIN_DIFF_M || agree < MIN_AGREE || mean.signum() != (pos_weight - neg_weight).signum() {
         return none;
     }
+    // The pair must also cover a real share of the inner garment: a
+    // necklace or a wrist wrap over a few percent of the body must
+    // not shell the body's skin there (what sinks into the skin from
+    // outside would show through it instead of being clipped by it).
+    let inner_total: u32 = if mean > 0.0 { b } else { a }.joints.iter().map(|&(_, _, c)| c).sum();
+    if (shared_verts as f32) < MIN_COVERAGE * inner_total as f32 {
+        return none;
+    }
     let order = if mean > 0.0 {
         PairOrder::FirstOuter
     } else {
@@ -286,7 +320,7 @@ pub fn combined(summaries: &[&GarmentStats]) -> Option<GarmentStats> {
 /// `AURORA_GARMENT_SHELL_MM` override it for tests and demos, for that
 /// launch only.
 static ENABLED: AtomicBool = AtomicBool::new(false);
-static SHELL_MM: AtomicU32 = AtomicU32::new(8);
+static SHELL_MM: AtomicU32 = AtomicU32::new(12);
 
 fn env_override() -> Option<(bool, u32)> {
     static ENV: std::sync::OnceLock<Option<(bool, u32)>> = std::sync::OnceLock::new();
@@ -296,7 +330,7 @@ fn env_override() -> Option<(bool, u32)> {
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .map(clamp_mm)
-            .unwrap_or(8);
+            .unwrap_or(12);
         Some((on, mm))
     })
 }
@@ -380,7 +414,14 @@ mod tests {
         // wrist bandages over the hands: fingers lie within millimetres
         // of the wrap along most rays, so no push-back may erase them
         let lib = crate::scene::avatar::AvatarLibrary::load();
-        let hand = hand_joints(&lib.rig);
+        let hand = hand_chain_joints(&lib.rig);
+        // the whole arm chain is guarded, elbow included: a wrap's
+        // skin-weighted roots reach it, and a pair weighted there
+        // still bites into the hand past it
+        for part in ["Elbow", "Wrist", "Hand", "Index"] {
+            let joint = lib.rig.names.iter().find(|(n, _)| n.contains(part)).map(|(_, j)| *j);
+            assert_eq!(joint.map(|j| hand[j]), Some(true), "{part}");
+        }
         let joints: Vec<u8> = hand.iter().enumerate().filter(|&(_, &h)| h).take(2).map(|(j, _)| j as u8).collect();
         if joints.len() < 2 {
             return;
@@ -394,6 +435,29 @@ mod tests {
         assert_eq!(compare_detail(&inner, &outer, &hand).0, PairOrder::None);
         // without the hand mask the same figures decide normally
         assert_eq!(compare_detail(&inner, &outer, &[]).0, PairOrder::SecondOuter);
+    }
+
+    #[test]
+    fn a_pair_covering_too_little_of_the_inner_garment_is_not_called() {
+        // a necklace over a body: the shared region agrees and is far
+        // enough out, but it is a few percent of the body — shelling
+        // the body there would show what sinks into the skin from
+        // outside (the chain itself) through the skin
+        let body = stats(&[(1, 0.05, 20_000), (2, 0.06, 20_000), (3, 0.05, 20_000)]);
+        let trinket = stats(&[(1, 0.07, 500), (2, 0.08, 500)]);
+        assert_eq!(compare(&body, &trinket), PairOrder::None);
+        // the same figures over a garment the pair mostly covers call
+        let small = stats(&[(1, 0.05, 600), (2, 0.06, 600)]);
+        assert_eq!(compare(&small, &trinket), PairOrder::SecondOuter);
+    }
+
+    #[test]
+    fn mask_words_pack_the_joint_bits() {
+        let words = mask_words([0u8, 1, 31, 32, 255]);
+        assert_eq!(words[0], 0b11 | (1 << 31));
+        assert_eq!(words[1], 1);
+        assert_eq!(words[7], 1 << 31);
+        assert_eq!(mask_words([] as [u8; 0]), [0; 8]);
     }
 
     #[test]
