@@ -538,10 +538,10 @@ pub struct ObjGpu {
     pub garment_bias: f32,
     /// The joints over which that push-back applies (the regions an
     /// outer garment was detected over this one,
-    /// `garment_layers::mask_words`): the vertex shader scales the
-    /// shell by each vertex's skin-weight share on these joints, so
-    /// the garment keeps its true depth outside them. Zeroed with the
-    /// bias.
+    /// `garment_layers::mask_words`): the vertex shader applies the
+    /// shell in full where a vertex's dominant skin joint is one of
+    /// these, so the garment keeps its true depth outside them.
+    /// Zeroed with the bias.
     pub garment_mask: [u32; 8],
     pub mat_generation: u64,
     /// Geometry faces the records were built for (fully transparent faces

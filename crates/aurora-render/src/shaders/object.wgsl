@@ -446,48 +446,46 @@ fn garment_shell(rec: DrawRecord) -> f32 {
 }
 
 // Whether this vertex sits inside the face's garment region
-// (garment_masks by instance, scene/garment_layers.rs): the majority
-// of its skin weights on the region's joints. A shell pushes depth
-// back by the same amount over the region for every garment stacked
-// there, so their relative order is kept (a fraction scaled by the
-// weight share would push a garment whose vertices blend in outside
-// joints less than the garment over it, and the stack would flip:
-// the body would poke through the tank under a jacket). Outside the
-// region a garment keeps its true depth — a trouser leg under a
-// shirt over the waistband, and what sinks into the skin from
-// outside (a chain into the neck, a phone into a pocket leg) is
-// still clipped by the true surface there instead of showing
-// through a uniformly pushed-back one. A face without a shell costs
-// one branch on its (constant) shell.
+// (garment_masks by instance, scene/garment_layers.rs): its dominant
+// skin joint is one of the region's joints — the same dominant-joint
+// attribution the summaries are built from (garment_layers.rs
+// summarize), so a garment's vertices land in the region exactly
+// where its summary said it overlaps the garment over it. A shell
+// pushes depth back by the same amount over the region for every
+// garment stacked there, so their relative order is kept (a push
+// scaled by each vertex's masked weight share would push a garment
+// whose vertices blend in outside joints less than the garment over
+// it, and the stack would flip: the body would poke through the
+// tank under a jacket; a majority-weight test would instead miss
+// vertices blending across a region boundary — a thigh weighted
+// hip+pelvis, a shoe weighted foot+ankle — and leave their poke
+// unhidden). Outside the region a garment keeps its true depth — a
+// trouser leg under a shirt over the waistband, and what sinks into
+// the skin from outside (a chain into the neck, a phone into a
+// pocket leg) is still clipped by the true surface there instead of
+// showing through a uniformly pushed-back one. A face without a
+// shell costs one branch on its (constant) shell.
 fn garment_region(rec: DrawRecord, in: VsIn) -> f32 {
     if (garment_shell(rec) <= 0.0 || (rec.flags.x & FLAG_SKINNED) == 0u) {
         return 0.0;
     }
-
-    let ws = in.weights.x + in.weights.y + in.weights.z + in.weights.w;
-    if (ws <= 0.0) {
-        return 1.0;
-    }
-    var share = 0.0;
+    var best_w = 0.0;
+    var best_j = 0u;
     for (var k = 0u; k < 4u; k++) {
         let w = in.weights[k];
-        if (w <= 0.0) {
-            continue;
-        }
-        let j = skin_binds[rec.flags.z + in.joints[k]].joint.x;
-        if (j >= 256u) {
-            share += w;
-            continue;
-        }
-        // the record's two vectors hold its eight mask words: word
-        // j >> 5 is component (j >> 5) & 3 of vector (j >> 7)
-        let m = j >> 5u;
-        let word = garment_masks[in.instance * 2u + (m >> 2u)][m & 3u];
-        if ((word & (1u << (j & 31u))) != 0u) {
-            share += w;
+        if (w > best_w) {
+            best_w = w;
+            best_j = skin_binds[rec.flags.z + in.joints[k]].joint.x;
         }
     }
-    return select(0.0, 1.0, share * 2.0 >= ws);
+    if (best_w <= 0.0 || best_j >= 256u) {
+        return 1.0;
+    }
+    // the record's two vectors hold its eight mask words: word
+    // j >> 5 is component (j >> 5) & 3 of vector (j >> 7)
+    let m = best_j >> 5u;
+    let word = garment_masks[in.instance * 2u + (m >> 2u)][m & 3u];
+    return select(0.0, 1.0, (word & (1u << (best_j & 31u))) != 0u);
 }
 
 // Clip position of an eye view (`ep` relative to the eye) with the face's

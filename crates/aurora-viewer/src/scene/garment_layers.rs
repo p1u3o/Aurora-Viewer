@@ -66,19 +66,25 @@ pub struct GarmentStats {
 
 /// Vertices of one joint before its median is trusted.
 const MIN_PER_JOINT: u32 = 8;
-/// Shared joints (both garments present) before a pair can be called.
-const MIN_SHARED_JOINTS: usize = 2;
+/// Shared joints (both garments present) before a pair can be
+/// called. One is enough with the vertex and distance thresholds
+/// below: trousers and shoes overlap only at the ankle.
+const MIN_SHARED_JOINTS: usize = 1;
 /// Shared vertices (the smaller count per joint, summed) before a call.
 const MIN_SHARED_VERTS: u32 = 200;
 /// The outer garment must sit at least this much farther out (m,
 /// count-weighted mean over the shared joints) to be called outer.
 const MIN_DIFF_M: f32 = 0.002;
+/// And at most this much: a larger mean difference is not two
+/// garments on one body (see `compare_detail`).
+const MAX_DIFF_M: f32 = 0.5;
 /// And the shared joints must mostly agree: this share of the weight
 /// (the smaller count per joint) on the winning side.
 const MIN_AGREE: f32 = 0.70;
-/// The shared vertices must also be at least this share of the inner
-/// garment's counted vertices: a trinket over a few percent of a body
-/// never shells the body (see `compare_detail`).
+/// A pair is refused as a trinket over a big garment when the
+/// shared vertices are under this share of the inner garment's
+/// counted vertices *and* the outer garment is under this share of
+/// the inner one's size (see `compare_detail`).
 const MIN_COVERAGE: f32 = 0.05;
 
 /// Radial distance from `p` to the bone axis line through `a` and `b`
@@ -203,8 +209,8 @@ pub fn hand_chain_joints(rig: &Rig) -> Vec<bool> {
 /// The 256-joint region mask of a garment's overlap with the garments
 /// over it, as uploaded to the GPU (`RecordStore::set_garment_mask`):
 /// word `j >> 5`, bit `j & 31`. The vertex shader pushes a vertex's
-/// depth back in full where the majority of its skin weights are on
-/// masked joints and not at all elsewhere, so a shell covers the
+/// depth back in full where its dominant skin joint is masked and
+/// not at all elsewhere, so a shell covers the
 /// region where an outer garment actually lies and nothing else (a
 /// trouser leg is not pushed back for a shirt over the waistband;
 /// the neck is not pushed back for trousers), and garments stacked
@@ -277,12 +283,23 @@ pub fn compare_detail(a: &GarmentStats, b: &GarmentStats, hand: &[bool]) -> Verd
     if mean.abs() < MIN_DIFF_M || agree < MIN_AGREE || mean.signum() != (pos_weight - neg_weight).signum() {
         return none;
     }
-    // The pair must also cover a real share of the inner garment: a
-    // necklace or a wrist wrap over a few percent of the body must
-    // not shell the body's skin there (what sinks into the skin from
-    // outside would show through it instead of being clipped by it).
-    let inner_total: u32 = if mean > 0.0 { b } else { a }.joints.iter().map(|&(_, _, c)| c).sum();
-    if (shared_verts as f32) < MIN_COVERAGE * inner_total as f32 {
+    // Distances are from a bone axis to skin nearby: a mean
+    // difference of half a metre is not two garments on a body at
+    // all (a rigged prop whose bind pose sits far from the skeleton),
+    // and shelling by it would only bite.
+    if mean.abs() > MAX_DIFF_M {
+        return none;
+    }
+    // A trinket over a few percent of a body must not shell the
+    // body's skin there (what sinks into the skin from outside would
+    // show through it instead of being clipped by it): refuse when
+    // the overlap is a small share of the inner garment *and* the
+    // outer garment itself is small beside the inner one. A small
+    // garment under a big one (shoes under trousers, whose overlap
+    // is just the ankle) keeps its call.
+    let total = |g: &GarmentStats| g.joints.iter().map(|&(_, _, c)| c).sum::<u32>() as f32;
+    let (outer_total, inner_total) = if mean > 0.0 { (total(a), total(b)) } else { (total(b), total(a)) };
+    if inner_total > 0.0 && (shared_verts as f32) < MIN_COVERAGE * inner_total && outer_total < MIN_COVERAGE * inner_total {
         return none;
     }
     let order = if mean > 0.0 {
@@ -452,6 +469,15 @@ mod tests {
         // the same figures over a garment the pair mostly covers call
         let small = stats(&[(1, 0.05, 600), (2, 0.06, 600)]);
         assert_eq!(compare(&small, &trinket), PairOrder::SecondOuter);
+        // a small garment under a big one (shoes under trousers: the
+        // overlap is the ankle alone, a sliver of the shoe) still calls
+        let shoe = stats(&[(1, 0.030, 4000), (2, 0.050, 300)]);
+        let trousers = stats(&[(2, 0.065, 300), (3, 0.060, 9000)]);
+        assert_eq!(compare(&shoe, &trousers), PairOrder::SecondOuter);
+        // a rigged prop whose bind pose sits metres from the axes is
+        // no garment pair, however well its regions agree
+        let far = stats(&[(1, 17.0, 500), (2, 17.0, 500)]);
+        assert_eq!(compare(&small, &far), PairOrder::None);
     }
 
     #[test]
