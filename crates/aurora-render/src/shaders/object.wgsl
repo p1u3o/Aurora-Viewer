@@ -447,27 +447,32 @@ fn garment_shell(rec: DrawRecord) -> f32 {
 
 // Whether this vertex pokes outside the outer garment over it, and
 // so takes the shell's push-back (eye_clip): its posed radial
-// distance from its dominant joint's bone axis exceeds that joint's
-// outer radius (garment_radii by the record's garment slot: the
-// outermost detected outer garment's bind-pose radius there). Inside
-// the outer surface the vertex keeps its true depth — a body under
-// a tank it does not poke through is drawn normally and still loses
-// to the tank by depth where the tank covers it, and what sinks
-// into a garment from outside (a chain into the neck, a phone into
-// a trouser leg, within the shell depth of the pushed surface) is
-// still clipped by the true surface instead of showing through it.
-// Outside, the vertex is poking through the outer garment and hides
-// behind it exactly as in the uniform shell. This replaces the
-// per-region masks tried before (weight share, majority weight,
+// distance from a joint's bone axis exceeds that joint's outer
+// radius (garment_radii by the record's garment slot: the bind-pose
+// radius of the garment immediately over it there). Every joint
+// weighted at least a quarter is tested (the dominant always): a
+// blended vertex at a joint boundary (hip into thigh) can poke
+// through the outer garment at the neighbouring joint while sitting
+// inside the dominant one's surface — grid validation, 2026-12-11,
+// body through trousers at the thigh top. Inside the outer surface
+// the vertex keeps its true depth — a body under a tank it does not
+// poke through is drawn normally and still loses to the tank by
+// depth where the tank covers it, and what sinks into a garment
+// from outside (a chain into the neck, a phone into a trouser leg,
+// within the shell depth of the pushed surface) is still clipped
+// by the true surface instead of showing through it. Outside, the
+// vertex is poking through the outer garment and hides behind it
+// exactly as in the uniform shell. This replaces the per-region
+// masks tried before (weight share, majority weight,
 // dominant-joint membership — all reverted in human validation):
 // those classified vertices by joint blends, which differ between
 // meshes rigged over the same body spot, and flipped stacks; the
 // radial test compares posed geometry against the outer surface
 // itself, so stacked garments agree. Fallbacks to the uniform push
-// (the region mask bit, currently all ones): no dominant joint, no
-// bind axis direction packed in the skin bind, an anchored face, or
-// no outer radius recorded at this joint. A face without a shell
-// costs one branch on its (constant) shell.
+// (the region mask bit, currently all ones): no dominant joint, an
+// anchored face, or no outer radius recorded at any tested joint
+// (or no bind axis direction packed for them). A face without a
+// shell costs one branch on its (constant) shell.
 fn garment_region(rec: DrawRecord, in: VsIn) -> f32 {
     if (garment_shell(rec) <= 0.0 || (rec.flags.x & FLAG_SKINNED) == 0u) {
         return 0.0;
@@ -491,31 +496,48 @@ fn garment_region(rec: DrawRecord, in: VsIn) -> f32 {
     let m = best_j >> 5u;
     let word = garment_masks[in.instance * 2u + (m >> 2u)][m & 3u];
     let masked = select(0.0, 1.0, (word & (1u << (best_j & 31u))) != 0u);
-    let bind = skin_binds[rec.flags.z + in.joints[best_k]];
-    let dir_bind = vec3<f32>(bitcast<f32>(bind.joint.y), bitcast<f32>(bind.joint.z), bitcast<f32>(bind.joint.w));
-    if (dot(dir_bind, dir_bind) < 1e-6) {
-        return masked;
-    }
-    let pal = palettes[rec.flags.y + best_j];
-    let rot = mat3x3<f32>(pal[0].xyz, pal[1].xyz, pal[2].xyz);
-    let axis_dir = normalize(rot * dir_bind);
     let world = (rec.model * skin_matrix(rec, in.joints, in.weights) * vec4<f32>(in.pos, 1.0)).xyz;
-    let rel = world - pal[3].xyz;
-    let radial = length(rel - axis_dir * dot(rel, axis_dir));
-    // the vertex's angle sector around the posed axis, in the frame
-    // the summaries used (axis_frame: e1 from the bind axis and its
-    // reference, rotated by the same palette rotation)
-    let reference = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(dir_bind.y) < 0.9);
-    let e1_bind = normalize(cross(reference, dir_bind));
-    let e2_bind = cross(dir_bind, e1_bind);
-    let ang = atan2(dot(rel, rot * e2_bind), dot(rel, rot * e1_bind));
-    let sector = u32(floor((ang + 3.14159265) * (8.0 / 6.2831853))) % 8u;
     let slot = (rec.identity.z >> GARMENT_SLOT_SHIFT) & GARMENT_SLOT_MAX;
-    let radius = garment_radii[(slot * 256u + best_j) * 8u + sector];
-    if (radius <= 0.0) {
-        return masked;
+    var any_radius = false;
+    for (var k = 0u; k < 4u; k++) {
+        if (in.weights[k] < 0.25 && k != best_k) {
+            continue;
+        }
+        let bind = skin_binds[rec.flags.z + in.joints[k]];
+        let j = bind.joint.x;
+        if (j >= 256u) {
+            continue;
+        }
+        let dir_bind = vec3<f32>(bitcast<f32>(bind.joint.y), bitcast<f32>(bind.joint.z), bitcast<f32>(bind.joint.w));
+        if (dot(dir_bind, dir_bind) < 1e-6) {
+            continue;
+        }
+        let pal = palettes[rec.flags.y + j];
+        let rot = mat3x3<f32>(pal[0].xyz, pal[1].xyz, pal[2].xyz);
+        let axis_dir = normalize(rot * dir_bind);
+        let rel = world - pal[3].xyz;
+        let radial = length(rel - axis_dir * dot(rel, axis_dir));
+        // the vertex's angle sector around the posed axis, in the frame
+        // the summaries used (axis_frame: e1 from the bind axis and its
+        // reference, rotated by the same palette rotation)
+        let reference = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(dir_bind.y) < 0.9);
+        let e1_bind = normalize(cross(reference, dir_bind));
+        let e2_bind = cross(dir_bind, e1_bind);
+        let ang = atan2(dot(rel, rot * e2_bind), dot(rel, rot * e1_bind));
+        let sector = u32(floor((ang + 3.14159265) * (8.0 / 6.2831853))) % 8u;
+        let radius = garment_radii[(slot * 256u + j) * 8u + sector];
+        if (radius <= 0.0) {
+            continue;
+        }
+        any_radius = true;
+        if (radial > radius) {
+            return 1.0;
+        }
     }
-    return select(0.0, 1.0, radial > radius);
+    if (any_radius) {
+        return 0.0;
+    }
+    return masked;
 }
 
 // Clip position of an eye view (`ep` relative to the eye) with the face's

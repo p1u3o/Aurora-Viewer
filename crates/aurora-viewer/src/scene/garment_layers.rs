@@ -283,8 +283,14 @@ pub type VerdictDetail = (PairOrder, f32, f32, usize, u32);
 /// Compare two summaries over their shared joints (both sorted by
 /// joint): count-weighted mean distance difference and agreement.
 /// `hand`: `hand_chain_joints` of the rig, or empty to skip the hand
-/// guard (tests over synthetic joints).
-pub fn compare_detail(a: &GarmentStats, b: &GarmentStats, hand: &[bool]) -> VerdictDetail {
+/// guard (tests over synthetic joints). `a_bom`/`b_bom`: the garment
+/// is the wearer's own skin — a linkset whose faces mostly show a
+/// bake (their mesh body). BOM is the bottom of every stack: two BOM
+/// bodies are one skin and never shelled against each other, and
+/// against a garment the BOM side is inner wherever the measurement
+/// cannot call the pair confidently (a confident measurement stands:
+/// a garment modelled inside the skin surface stays hidden under it).
+pub fn compare_detail(a: &GarmentStats, b: &GarmentStats, hand: &[bool], a_bom: bool, b_bom: bool) -> VerdictDetail {
     let (mut ia, mut ib) = (0, 0);
     let (mut shared, mut shared_verts) = (0usize, 0u32);
     let (mut diff_sum, mut weight_sum) = (0f32, 0f32);
@@ -331,9 +337,22 @@ pub fn compare_detail(a: &GarmentStats, b: &GarmentStats, hand: &[bool]) -> Verd
     if !hand.is_empty() && hand_weight / weight_sum > 0.5 {
         return none;
     }
-    if mean.abs() < MIN_DIFF_M || agree < MIN_AGREE || mean.signum() != (pos_weight - neg_weight).signum() {
+    if a_bom && b_bom {
+        // two bodies of one skin (torso against legs at the hip):
+        // never shell one against the other
         return none;
     }
+    // the direction the pair takes: the measurement where it calls
+    // confidently, else the BOM pin (the skin is inner), else none
+    let undecided = mean.abs() < MIN_DIFF_M || agree < MIN_AGREE || mean.signum() != (pos_weight - neg_weight).signum();
+    let outer_is_a = if undecided {
+        if a_bom == b_bom {
+            return none;
+        }
+        !a_bom
+    } else {
+        mean > 0.0
+    };
     // Distances are from a bone axis to skin nearby: a mean
     // difference of half a metre is not two garments on a body at
     // all (a rigged prop whose bind pose sits far from the skeleton),
@@ -349,11 +368,11 @@ pub fn compare_detail(a: &GarmentStats, b: &GarmentStats, hand: &[bool]) -> Verd
     // garment under a big one (shoes under trousers, whose overlap
     // is just the ankle) keeps its call.
     let total = |g: &GarmentStats| g.joints.iter().map(|&(_, _, c)| c).sum::<u32>() as f32;
-    let (outer_total, inner_total) = if mean > 0.0 { (total(a), total(b)) } else { (total(b), total(a)) };
+    let (outer_total, inner_total) = if outer_is_a { (total(a), total(b)) } else { (total(b), total(a)) };
     if inner_total > 0.0 && (shared_verts as f32) < MIN_COVERAGE * inner_total && outer_total < MIN_COVERAGE * inner_total {
         return none;
     }
-    let order = if mean > 0.0 {
+    let order = if outer_is_a {
         PairOrder::FirstOuter
     } else {
         PairOrder::SecondOuter
@@ -411,10 +430,15 @@ pub fn combined(summaries: &[&GarmentStats]) -> Option<GarmentStats> {
 /// Fold one outer garment's surface into an inner garment's radii
 /// slot (`radii[joint * SECTORS + sector]`): per joint both garments
 /// share, the outer's median radius in each sector (`sectors`),
-/// keeping the outermost where several garments cover the inner one.
-/// The vertex shader pushes a vertex back only while its posed
-/// radial distance exceeds its slot's radius at its dominant joint
-/// and sector (object.wgsl `garment_region`).
+/// keeping the nearest surface where several garments sit directly
+/// over the inner one (the caller folds only immediate outers: an
+/// outer with another outer between it and the inner garment must
+/// not lend its larger surface, or vertices below its hem would
+/// test inside it and show through the nearer garment — grid
+/// validation, 2026-12-11). The vertex shader pushes a vertex back
+/// only while its posed radial distance exceeds its slot's radius
+/// at a joint it is weighted to and that joint's sector
+/// (object.wgsl `garment_region`).
 pub fn outer_radii(inner: &GarmentStats, outer: &GarmentStats, radii: &mut [f32; 256 * SECTORS]) {
     for &(joint, secs) in &outer.sectors {
         if !inner.joints.iter().any(|&(j, _, _)| j == joint) {
@@ -423,7 +447,7 @@ pub fn outer_radii(inner: &GarmentStats, outer: &GarmentStats, radii: &mut [f32;
         for (s, &(median, count)) in secs.iter().enumerate() {
             if count > 0 {
                 let idx = joint as usize * SECTORS + s;
-                radii[idx] = radii[idx].max(median);
+                radii[idx] = if radii[idx] <= 0.0 { median } else { radii[idx].min(median) };
             }
         }
     }
@@ -477,7 +501,7 @@ mod tests {
     }
 
     fn compare(a: &GarmentStats, b: &GarmentStats) -> PairOrder {
-        compare_detail(a, b, &[]).0
+        compare_detail(a, b, &[], false, false).0
     }
 
     #[test]
@@ -552,9 +576,36 @@ mod tests {
             joints: joints.iter().map(|&j| (j, 0.050, 500)).collect(),
             sectors: Vec::new(),
         };
-        assert_eq!(compare_detail(&inner, &outer, &hand).0, PairOrder::None);
+        assert_eq!(compare_detail(&inner, &outer, &hand, false, false).0, PairOrder::None);
+        // the BOM pin does not override the hand guard either
+        assert_eq!(compare_detail(&inner, &outer, &hand, true, false).0, PairOrder::None);
         // without the hand mask the same figures decide normally
-        assert_eq!(compare_detail(&inner, &outer, &[]).0, PairOrder::SecondOuter);
+        assert_eq!(compare_detail(&inner, &outer, &[], false, false).0, PairOrder::SecondOuter);
+    }
+
+    #[test]
+    fn bom_is_the_bottom_when_the_measurement_cannot_call_the_pair() {
+        // the tied pair of `tied_or_thin_pairs_are_not_called`: with
+        // one side the wearer's skin, the skin is inner either way round
+        let skin = stats(&[(1, 0.050, 500), (2, 0.060, 500)]);
+        let garment = stats(&[(1, 0.051, 500), (2, 0.061, 500)]);
+        assert_eq!(compare_detail(&skin, &garment, &[], true, false).0, PairOrder::SecondOuter);
+        assert_eq!(compare_detail(&garment, &skin, &[], false, true).0, PairOrder::FirstOuter);
+        // a split pair (regions disagree) is undecided too: skin inner
+        let split = stats(&[(1, 0.090, 400), (2, 0.020, 400)]);
+        assert_eq!(compare_detail(&skin, &split, &[], true, false).0, PairOrder::SecondOuter);
+        // a confident measurement stands, whichever side the skin is on
+        let inner = stats(&[(1, 0.05, 500), (2, 0.06, 500)]);
+        let outer = stats(&[(1, 0.065, 500), (2, 0.075, 500)]);
+        assert_eq!(compare_detail(&outer, &inner, &[], true, false).0, PairOrder::FirstOuter);
+        assert_eq!(compare_detail(&inner, &outer, &[], true, false).0, PairOrder::SecondOuter);
+        // two bodies are one skin: never called against each other
+        assert_eq!(compare_detail(&inner, &outer, &[], true, true).0, PairOrder::None);
+        // the trinket guard still refuses a pinned pair: a bauble a
+        // millimetre out must not shell the body's skin
+        let body = stats(&[(1, 0.05, 20_000), (2, 0.06, 20_000), (3, 0.05, 20_000)]);
+        let bauble = stats(&[(1, 0.051, 500), (2, 0.061, 500)]);
+        assert_eq!(compare_detail(&body, &bauble, &[], true, false).0, PairOrder::None);
     }
 
     #[test]

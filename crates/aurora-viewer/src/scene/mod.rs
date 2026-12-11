@@ -5676,6 +5676,9 @@ impl Scene {
             // garment's own construction). Non-rigged prims never enter:
             // they keep their true depth and are never cut by this.
             let mut garments: HashMap<(Uuid, u32), (Vec<usize>, Vec<Uuid>)> = HashMap::new();
+            // skin faces (showing a bake) per garment, for the BOM
+            // pin below: (skin, total)
+            let mut skin_faces: HashMap<(Uuid, u32), (u32, u32)> = HashMap::new();
             for (idx, g) in self.gpu.iter().enumerate() {
                 let Some(rig) = g.rig_order else { continue };
                 if rig.face_detail || g.hud {
@@ -5689,7 +5692,26 @@ impl Scene {
                 if !entry.1.contains(&id) {
                     entry.1.push(id);
                 }
+                let counts = skin_faces.entry((owner, rig.root)).or_default();
+                for f in &g.faces {
+                    counts.1 += 1;
+                    if f.layer.is_some_and(|l| l.skin) {
+                        counts.0 += 1;
+                    }
+                }
             }
+            // the wearer's own skin: a linkset whose faces mostly
+            // (strictly) show a bake — their mesh body. Strict, so
+            // an add-on whose aux layer is a bake face beside its own
+            // face is not mistaken for the body. BOM is the bottom of
+            // every stack (`compare_detail`): forced inner where the
+            // measurement cannot call the pair, and never shelled
+            // against another body linkset.
+            let bom: Vec<(Uuid, u32)> = skin_faces
+                .iter()
+                .filter(|(_, counts)| counts.0 * 2 > counts.1)
+                .map(|(k, _)| *k)
+                .collect();
             // one bind-pose summary per garment, from its prims' summaries
             let mut summaries: HashMap<(Uuid, u32), garment_layers::GarmentStats> = HashMap::new();
             for (key, (_, assets)) in &garments {
@@ -5706,10 +5728,9 @@ impl Scene {
             // once per worn set, then applied unchanged whatever the
             // camera does.
             let mut steps: HashMap<(Uuid, u32), u32> = HashMap::new();
-            // per inner garment, its radii slot from the pairs that
-            // called it inner: each outer garment's surface folded in
-            // (`garment_layers::outer_radii`)
-            let mut radii: HashMap<(Uuid, u32), [f32; 2048]> = HashMap::new();
+            // the confident pairs as (inner, outer) edges; the radii
+            // slots are folded from them below
+            let mut edges: Vec<((Uuid, u32), (Uuid, u32))> = Vec::new();
             let mut owners: Vec<Uuid> = garments.keys().map(|k| k.0).collect();
             owners.sort();
             owners.dedup();
@@ -5723,8 +5744,13 @@ impl Scene {
                     for &kb in &keys[i + 1..] {
                         let (lo, hi) = if ka.1 <= kb.1 { (ka, kb) } else { (kb, ka) };
                         let order = *self.garment_verdicts.entry((owner, lo.1, hi.1)).or_insert_with(|| {
-                            let (order, mean, agree, shared, verts) =
-                                garment_layers::compare_detail(&summaries[&lo], &summaries[&hi], &hand);
+                            let (order, mean, agree, shared, verts) = garment_layers::compare_detail(
+                                &summaries[&lo],
+                                &summaries[&hi],
+                                &hand,
+                                bom.contains(&lo),
+                                bom.contains(&hi),
+                            );
                             log::info!(
                                 "garment verdict: avatar {owner} linksets {} vs {}: {order:?} (mean {:.1}mm agree {:.0}% shared {} joints {} verts)",
                                 lo.1,
@@ -5739,14 +5765,47 @@ impl Scene {
                         match order {
                             garment_layers::PairOrder::FirstOuter => {
                                 *steps.entry(hi).or_default() += 1;
-                                garment_layers::outer_radii(&summaries[&hi], &summaries[&lo], radii.entry(hi).or_insert([0.0; 2048]));
+                                edges.push((hi, lo));
                             }
                             garment_layers::PairOrder::SecondOuter => {
                                 *steps.entry(lo).or_default() += 1;
-                                garment_layers::outer_radii(&summaries[&lo], &summaries[&hi], radii.entry(lo).or_insert([0.0; 2048]));
+                                edges.push((lo, hi));
                             }
                             garment_layers::PairOrder::None => {}
                         }
+                    }
+                }
+            }
+            // radii per inner garment, from its immediate outers
+            // only: an outer with another outer between it and the
+            // garment (the jacket over the tank over the body) must
+            // not lend its larger surface, or body vertices below
+            // its hem would test inside that surface and show
+            // through the tank (grid validation, 2026-12-11).
+            // Immediate = no other outer of the garment sits below
+            // it; inconsistent pairs can cycle, and then every outer
+            // counts. Folded with the nearest radius per joint and
+            // sector (`garment_layers::outer_radii`).
+            let mut radii: HashMap<(Uuid, u32), [f32; 2048]> = HashMap::new();
+            let mut outers_of: HashMap<(Uuid, u32), Vec<(Uuid, u32)>> = HashMap::new();
+            for &(inner, outer) in &edges {
+                outers_of.entry(inner).or_default().push(outer);
+            }
+            for (&inner, outers) in &outers_of {
+                let immediate: Vec<(Uuid, u32)> = outers
+                    .iter()
+                    .copied()
+                    .filter(|o| {
+                        !outers
+                            .iter()
+                            .any(|other| other != o && edges.contains(&(inner, *other)) && edges.contains(&(*other, *o)))
+                    })
+                    .collect();
+                let use_outers: &[(Uuid, u32)] = if immediate.is_empty() { outers } else { &immediate };
+                let slot_radii = radii.entry(inner).or_insert([0.0; 2048]);
+                for outer in use_outers {
+                    if let (Some(i), Some(o)) = (summaries.get(&inner), summaries.get(outer)) {
+                        garment_layers::outer_radii(i, o, slot_radii);
                     }
                 }
             }
