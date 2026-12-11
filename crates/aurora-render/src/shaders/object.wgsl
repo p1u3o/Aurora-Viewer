@@ -496,7 +496,11 @@ fn garment_region(rec: DrawRecord, in: VsIn) -> f32 {
     let m = best_j >> 5u;
     let word = garment_masks[in.instance * 2u + (m >> 2u)][m & 3u];
     let masked = select(0.0, 1.0, (word & (1u << (best_j & 31u))) != 0u);
-    let world = (rec.model * skin_matrix(rec, in.joints, in.weights) * vec4<f32>(in.pos, 1.0)).xyz;
+    // the skinned vertex in palette space (avatar-local): the joint
+    // origins and bind axes compared against below live there too —
+    // rec.model (the avatar's world placement) must not enter the
+    // radial test (placed_model applies it over this same skinning)
+    let skinned = (skin_matrix(rec, in.joints, in.weights) * vec4<f32>(in.pos, 1.0)).xyz;
     let slot = (rec.identity.z >> GARMENT_SLOT_SHIFT) & GARMENT_SLOT_MAX;
     var any_radius = false;
     for (var k = 0u; k < 4u; k++) {
@@ -522,7 +526,7 @@ fn garment_region(rec: DrawRecord, in: VsIn) -> f32 {
         let rot = mat3x3<f32>(pal[0].xyz, pal[1].xyz, pal[2].xyz)
             * mat3x3<f32>(bind.inverse_bind[0].xyz, bind.inverse_bind[1].xyz, bind.inverse_bind[2].xyz);
         let axis_dir = normalize(rot * dir_bind);
-        let rel = world - pal[3].xyz;
+        let rel = skinned - pal[3].xyz;
         let radial = length(rel - axis_dir * dot(rel, axis_dir));
         // the vertex's angle sector around the posed axis, in the frame
         // the summaries used (axis_frame: e1 from the bind axis and its
