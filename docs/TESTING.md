@@ -191,6 +191,7 @@ Actual grid login and teleporting are performed by the human.
 | `AURORA_SHADOWS=0..4` | Override the shadow quality, the Shadows switch with it (details below) |
 | `AURORA_BLEND_ORDER=<0..5>` | Override the order of transparent surfaces: 0 sorted (Standard), 1 to 4 exact, from fast to full, 5 stochastic |
 | `AURORA_GARMENT_OCCLUSION=0\|1`, `AURORA_GARMENT_SHELL_MM=<0..32>` | Override "Hide clothing poking through an outer garment" and its shell thickness (Graphics › Image), for that launch only |
+| `AURORA_GARMENT_DEBUG=1` | Garment occlusion diagnostics: logs attachment point, BOM detection, slot and radii ranges per garment (`garment debug:` lines; details in the garment demo below) |
 | `AURORA_LOCAL_LIGHTS=0..64` | Overrides "Maximum nearby lights" (Graphics › Light) |
 | `AURORA_PROJECTOR_SHADOW_LIMIT=1..16` | Override the projector shadow budget (default 2) |
 | `AURORA_HDR=0\|1` | Overrides "HDR and Emissive" (Graphics › Image) |
@@ -6512,18 +6513,27 @@ both open states and the selection count. Capture at frame 620.
   through it: a blended face, bake or not, lies over the opaque and masked
   faces under it (`rigged_layer_rank`). A dark strip means the blended
   bake ranks under the face it lies on again.
-- **`AURORA_DEMO_GARMENT_POKE=1`**: two rigged plates behind our avatar
-  (`demo_garment_poke.rs`), at frame 120: a red shirt at 0.30 m from the
-  torso bones and a blue jacket at 0.36 m, both bound to the spine and
-  the chest, the shirt's third strip bulging to 0.365 m, 5 mm past the
-  jacket towards the start camera. Without garment occlusion the red
-  strip shows through the blue plate; with
-  `AURORA_GARMENT_OCCLUSION=1` (or the Preferences switch) the jacket is
-  detected as outer from the bind poses and the shirt's depth is pushed
-  back by its 8 mm shell, hiding the bulge (the shirt still shows past
-  the jacket's edges, where the jacket has no fragment). A red strip with the switch on
-  means the pair was not called (check the log for the demo's worn
-  ids) or the shell no longer reaches the depth test.
+- **`AURORA_DEMO_GARMENT_POKE=1`**: four rigged plates behind our avatar
+  (`demo_garment_poke.rs`): a red body plate at 0.30 m from the torso
+  bones, a green tank at 0.33 m over its top strips, a blue jacket at
+  0.36 m over the tank's top, and a narrow orange pendant bar crossing
+  all of them. A body strip bulges 5 mm past the tank below the
+  jacket's hem and a tank strip 5 mm past the jacket; the pendant runs
+  from outside the body plate down through it below the tank's hem.
+  Without garment occlusion both bulges show through the plate over
+  them; with `AURORA_GARMENT_OCCLUSION=1` (or the Preferences switch)
+  the stack order is detected from the bind poses and every shelled
+  garment's depth is pushed back by the shell (12 mm by default),
+  hiding both bulges and keeping the stack's order. Known limitation,
+  visible here on purpose: under the uniform shell the pendant's tip
+  inside the body plate shows through the pushed-back body plate
+  below the tank's hem (its outside part shows either way) — the
+  outside-in case the phase-2 work will cancel. A bulge showing
+  with the switch on means the pair was not called (check the log for
+  `garment verdict:` lines) or the shell no longer reaches the depth
+  test. `AURORA_GARMENT_DEBUG=1` logs, per worn garment, its
+  attachment point, BOM (skin-face majority) detection, radii slot
+  and radii ranges (`garment debug:` lines).
 - **`AURORA_DEMO_LOD_REPAIR=1`**: one shape, a knot of 51,200 triangles on
   a round base (`demo_lod_repair.rs`), as three mesh assets with the faults
   that "Repair poor levels of detail" (Preferences › Graphics,

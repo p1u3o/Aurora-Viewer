@@ -478,6 +478,22 @@ pub fn clamp_mm(mm: u32) -> u32 {
     mm.min(32)
 }
 
+/// Diagnostic logs (`AURORA_GARMENT_DEBUG`, for that launch only):
+/// logs the BOM detection, slot assignment and radii ranges per
+/// garment in `sync_garments` (`garment debug:` lines).
+fn debug_value() -> Option<&'static str> {
+    static VALUE: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| match std::env::var("AURORA_GARMENT_DEBUG") {
+        Ok(v) if v == "uniform" => Some("uniform"),
+        Ok(v) if !v.is_empty() && v != "0" => Some("1"),
+        _ => None,
+    })
+}
+
+pub fn debug_log() -> bool {
+    debug_value().is_some()
+}
+
 pub fn set_user(enabled: bool, shell_mm: u32) {
     let (enabled, shell_mm) = env_override().unwrap_or((enabled, clamp_mm(shell_mm)));
     ENABLED.store(enabled, Ordering::Relaxed);

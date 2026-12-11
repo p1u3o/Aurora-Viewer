@@ -18,15 +18,15 @@
 //! is farther from the bones. With garment occlusion off, both bulges
 //! show through the plate over them. With it on (Preferences ›
 //! Graphics › Hide clothing poking through, or
-//! `AURORA_GARMENT_OCCLUSION=1`), the radial test in the vertex shader
-//! pushes back only the vertices outside their slot's outer surface:
-//! both bulges hide behind the plate they poke through, the stack
-//! (body, tank, jacket) keeps its order at any shell, and the pendant
-//! tip inside the body plate stays clipped by the body's true surface
-//! (its outside part still shows). A uniform shell (the fallback where
-//! no radius is recorded) would additionally show the pendant tip
-//! through the pushed-back body plate in the exposed region — the
-//! outside-in case from the grid reports.
+//! `AURORA_GARMENT_OCCLUSION=1`), the uniform shell pushes every
+//! shelled garment's depth back by the same millimetres: both bulges
+//! hide behind the plate they poke through and the stack (body, tank,
+//! jacket) keeps its order at any shell. Known limitation, visible
+//! here on purpose: the pendant tip inside the body plate shows
+//! through the pushed-back body plate in the exposed region below the
+//! tank's hem (the outside-in case from the grid reports; the pendant's
+//! outside part shows above it either way). Cancelling the outward
+//! reveal is the phase-2 work noted in TASKS.md.
 
 use super::*;
 use crate::scene::avatar::AvatarLibrary;

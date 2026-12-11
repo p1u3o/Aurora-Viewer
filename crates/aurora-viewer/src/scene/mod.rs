@@ -4281,7 +4281,7 @@ impl Scene {
         self.stats.geom_pending = self.geom_pending;
         self.stats.jobs = self.jobs.pending();
         self.stats.sync_ms = t0.elapsed().as_secs_f32() * 1000.0;
-        self.sync_garments(renderer);
+        self.sync_garments(renderer, world);
         step(&mut slow, "garments");
         // Textures changed alpha class (first texels, a finer level): the
         // faces using their slots are classified again (new faces are
@@ -5489,6 +5489,12 @@ impl Scene {
         g.built_faces = geom.faces.iter().filter(|f| f.is_some()).count();
         let neither_rigged_nor_hud = rigged_owner.is_none() && !g.hud;
         self.finish_faces(renderer, idx, &mut g, neither_rigged_nor_hud);
+        // a worn rigged prim (re)built: its garment may have been
+        // absent from the last garment sync (meshes still loading at
+        // login), so sync again and apply its shell (garment_layers)
+        if rigged_owner.is_some() {
+            self.garments_dirty = true;
+        }
         if ignored && !g.faces.is_empty() {
             self.ignored_draws.insert(idx);
         }
@@ -5657,7 +5663,7 @@ impl Scene {
     /// dirty or when the user's choice changed; the verdicts are cached
     /// per pair of garments for the session, so rotating the avatar
     /// changes nothing here.
-    fn sync_garments(&mut self, renderer: &mut Renderer) {
+    fn sync_garments(&mut self, renderer: &mut Renderer, world: &World) {
         let choice = garment_layers::user();
         if !self.garments_dirty && self.garment_applied == Some(choice) {
             return;
@@ -5692,11 +5698,21 @@ impl Scene {
                 if !entry.1.contains(&id) {
                     entry.1.push(id);
                 }
+                // skin faces counted from the raw texture entry: a
+                // face shows a bake when its TE texture is a bake
+                // placeholder. The built face's `layer.skin` cannot
+                // be used: it is computed from the visual texture,
+                // which substitutes the arrived bake, so the count
+                // would depend on sync timing against texture arrival
                 let counts = skin_faces.entry((owner, rig.root)).or_default();
-                for f in &g.faces {
-                    counts.1 += 1;
-                    if f.layer.is_some_and(|l| l.skin) {
-                        counts.0 += 1;
+                if let Some(o) = world.objects.get(idx)
+                    && let Some(te) = &o.te
+                {
+                    for fi in 0..te.faces.len() {
+                        counts.1 += 1;
+                        if avatar::bake_slot_for(&te.face(fi).texture).is_some() {
+                            counts.0 += 1;
+                        }
                     }
                 }
             }
@@ -5823,6 +5839,45 @@ impl Scene {
                     renderer
                         .records
                         .set_garment_radii(slot, radii.get(key).copied().unwrap_or([0.0; 2048]));
+                }
+            }
+            if garment_layers::debug_log() {
+                let mut keys: Vec<(Uuid, u32)> = garments.keys().copied().collect();
+                keys.sort();
+                for key in keys {
+                    let (skin, total) = skin_faces.get(&key).copied().unwrap_or((0, 0));
+                    let (mut lo, mut hi, mut joints) = (f32::INFINITY, 0.0f32, 0usize);
+                    if let Some(r) = radii.get(&key) {
+                        for chunk in r.as_chunks::<{ garment_layers::SECTORS }>().0 {
+                            if chunk.iter().any(|&v| v > 0.0) {
+                                joints += 1;
+                                for &v in chunk {
+                                    if v > 0.0 {
+                                        lo = lo.min(v);
+                                        hi = hi.max(v);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let at = garments[&key].0.iter().find_map(|&i| {
+                        let point = world.objects.get(i).map(|o| o.attachment_point()).filter(|&p| p != 0)?;
+                        self.avatar_lib.attach_names.get(&point).map(|n| n.as_str())
+                    });
+                    log::info!(
+                        "garment debug: avatar {} linkset {} at={} bom={} skin {}/{} slot={:?} steps={} radii joints={} range_mm={:.0}..{:.0}",
+                        key.0,
+                        key.1,
+                        at.unwrap_or("-"),
+                        bom.contains(&key),
+                        skin,
+                        total,
+                        garment_slots.get(&key),
+                        steps.get(&key).copied().unwrap_or(0),
+                        joints,
+                        lo * 1000.0,
+                        hi * 1000.0
+                    );
                 }
             }
             for (key, (indices, _)) in &garments {
