@@ -1,4 +1,4 @@
-﻿# Test options and profiling
+ Test options and profiling
 
 All the `AURORA_*` environment variables of the viewer: demo mode,
 screenshots, test scenarios, forced settings and profiling. The command-line
