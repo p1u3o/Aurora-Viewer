@@ -203,10 +203,13 @@ pub fn hand_chain_joints(rig: &Rig) -> Vec<bool> {
 /// The 256-joint region mask of a garment's overlap with the garments
 /// over it, as uploaded to the GPU (`RecordStore::set_garment_mask`):
 /// word `j >> 5`, bit `j & 31`. The vertex shader pushes a vertex's
-/// depth back only by the share of its skin weights on masked joints,
-/// so a shell covers the region where an outer garment actually lies
-/// and nothing else (a trouser leg is not pushed back for a shirt
-/// over the waistband; the neck is not pushed back for trousers).
+/// depth back in full where the majority of its skin weights are on
+/// masked joints and not at all elsewhere, so a shell covers the
+/// region where an outer garment actually lies and nothing else (a
+/// trouser leg is not pushed back for a shirt over the waistband;
+/// the neck is not pushed back for trousers), and garments stacked
+/// in one region are all pushed by the same amount, keeping their
+/// order.
 pub fn mask_words(joints: impl IntoIterator<Item = u8>) -> [u32; 8] {
     let mut words = [0u32; 8];
     for j in joints {

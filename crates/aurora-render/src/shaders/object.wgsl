@@ -445,15 +445,20 @@ fn garment_shell(rec: DrawRecord) -> f32 {
     return f32((rec.identity.z >> GARMENT_SHELL_SHIFT) & GARMENT_SHELL_MAX) / 64000.0;
 }
 
-// The share of this vertex's skin weights on joints inside the face's
-// garment region (garment_masks by instance, scene/garment_layers.rs):
-// a shell pushes depth back over the region where an outer garment
-// was detected over this garment, and nowhere else — a trouser leg
-// keeps its true depth under a shirt over the waistband, and what
-// sinks into the skin from outside (a chain into the neck, a phone
-// into a pocket leg) is still clipped by the skin's true depth there
-// instead of showing through a uniformly pushed-back surface. A face
-// without a shell costs one branch on its (constant) shell.
+// Whether this vertex sits inside the face's garment region
+// (garment_masks by instance, scene/garment_layers.rs): the majority
+// of its skin weights on the region's joints. A shell pushes depth
+// back by the same amount over the region for every garment stacked
+// there, so their relative order is kept (a fraction scaled by the
+// weight share would push a garment whose vertices blend in outside
+// joints less than the garment over it, and the stack would flip:
+// the body would poke through the tank under a jacket). Outside the
+// region a garment keeps its true depth — a trouser leg under a
+// shirt over the waistband, and what sinks into the skin from
+// outside (a chain into the neck, a phone into a pocket leg) is
+// still clipped by the true surface there instead of showing
+// through a uniformly pushed-back one. A face without a shell costs
+// one branch on its (constant) shell.
 fn garment_region(rec: DrawRecord, in: VsIn) -> f32 {
     if (garment_shell(rec) <= 0.0 || (rec.flags.x & FLAG_SKINNED) == 0u) {
         return 0.0;
@@ -482,7 +487,7 @@ fn garment_region(rec: DrawRecord, in: VsIn) -> f32 {
             share += w;
         }
     }
-    return clamp(share / ws, 0.0, 1.0);
+    return select(0.0, 1.0, share * 2.0 >= ws);
 }
 
 // Clip position of an eye view (`ep` relative to the eye) with the face's
