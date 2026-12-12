@@ -5685,7 +5685,24 @@ impl Scene {
             // skin faces (showing a bake) per garment, for the BOM
             // pin below: (skin, total)
             let mut skin_faces: HashMap<(Uuid, u32), (u32, u32)> = HashMap::new();
+            // the classic skin's garment keys (the avatar object's own
+            // entry: AvatarPart geometry, never a Mesh garment, so it
+            // was never grouped or shelled below and poked through
+            // clothes at angles — detaching the mesh body showed the
+            // standard avatar coming through the tank plainly, grid
+            // validation 2026-12-12)
+            let mut classic_keys: Vec<(Uuid, u32)> = Vec::new();
             for (idx, g) in self.gpu.iter().enumerate() {
+                if g.is_avatar {
+                    if let Some(o) = world.objects.get(idx) {
+                        let key = (o.full_id, o.key.local_id);
+                        if !classic_keys.contains(&key) {
+                            classic_keys.push(key);
+                        }
+                        garments.entry(key).or_default().0.push(idx);
+                    }
+                    continue;
+                }
                 let Some(rig) = g.rig_order else { continue };
                 if rig.face_detail || g.hud {
                     continue;
@@ -5796,11 +5813,13 @@ impl Scene {
             // every stack (`compare_detail`): forced inner where the
             // measurement cannot call the pair, and never shelled
             // against another body linkset.
-            let bom: Vec<(Uuid, u32)> = skin_faces
+            let mut bom: Vec<(Uuid, u32)> = skin_faces
                 .iter()
                 .filter(|(_, counts)| counts.0 * 2 > counts.1)
                 .map(|(k, _)| *k)
                 .collect();
+            // the classic skin is the wearer's skin by construction
+            bom.extend(classic_keys.iter().copied());
             // one bind-pose summary per garment, from its prims' summaries
             let mut summaries: HashMap<(Uuid, u32), garment_layers::GarmentStats> = HashMap::new();
             for (key, (_, assets)) in &garments {
@@ -5897,6 +5916,24 @@ impl Scene {
                         garment_layers::outer_radii(i, o, slot_radii);
                     }
                 }
+            }
+            // the classic skin's steps: one shell deeper than the
+            // garment over it (the mesh body when worn, else the
+            // deepest garment on the skeleton), capped at three
+            // shells. It is the bottom of the stack by construction
+            // and no measurement judges it: its parts carry no mesh
+            // summary, and every pair with it is skipped above.
+            for key in &classic_keys {
+                let owner = key.0;
+                let others: Vec<(Uuid, u32)> = garments.keys().filter(|&&(o, r)| o == owner && r != key.1).copied().collect();
+                if others.is_empty() {
+                    continue;
+                }
+                let depth = match others.iter().find(|k| bom.contains(k)) {
+                    Some(body) => steps.get(body).copied().unwrap_or(0) + 1,
+                    None => others.iter().filter_map(|k| steps.get(k)).copied().max().unwrap_or(0) + 1,
+                };
+                steps.insert(*key, depth.min(3));
             }
             // radii slots for the inner garments, in key order (the
             // same worn set gets the same assignment every sync):
