@@ -5882,16 +5882,36 @@ impl Scene {
                         });
                         match order {
                             garment_layers::PairOrder::FirstOuter => {
-                                *steps.entry(hi).or_default() += 1;
                                 edges.push((hi, lo));
                             }
                             garment_layers::PairOrder::SecondOuter => {
-                                *steps.entry(lo).or_default() += 1;
                                 edges.push((lo, hi));
                             }
                             garment_layers::PairOrder::None => {}
                         }
                     }
+                }
+            }
+            // steps are stack depths (the longest chain of garments
+            // over each one), not edge counts: a garment under the
+            // wings at its back and under the jacket at its front must
+            // not gain a depth that collapses its separation from the
+            // layer under it (grid validation 2026-12-12: the tank
+            // counted two outers and sat at the body's depth, body
+            // through tank). Relaxation over the edges, bounded by
+            // the garment count so cyclic verdicts cannot run away.
+            for _ in 0..garments.len() {
+                let mut changed = false;
+                for (inner, outer) in &edges {
+                    let d = steps.get(outer).copied().unwrap_or(0) + 1;
+                    let cur = steps.entry(*inner).or_default();
+                    if d > *cur {
+                        *cur = d;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
                 }
             }
             // radii per inner garment, from its immediate outers
@@ -5928,21 +5948,20 @@ impl Scene {
                 }
             }
             // the classic skin's steps: one shell deeper than the
-            // garment over it (the mesh body when worn, else the
-            // deepest garment on the skeleton), capped at three
+            // deepest garment on the skeleton, capped at three
             // shells. It is the bottom of the stack by construction
             // and no measurement judges it: its parts carry no mesh
             // summary, and every pair with it is skipped above.
+            // (Anchoring to the first BOM garment instead picked the
+            // head skin at depth 0 and left the classic skin at the
+            // tank's depth: grid validation 2026-12-12.)
             for key in &classic_keys {
                 let owner = key.0;
                 let others: Vec<(Uuid, u32)> = garments.keys().filter(|&&(o, r)| o == owner && r != key.1).copied().collect();
                 if others.is_empty() {
                     continue;
                 }
-                let depth = match others.iter().find(|k| bom.contains(k)) {
-                    Some(body) => steps.get(body).copied().unwrap_or(0) + 1,
-                    None => others.iter().filter_map(|k| steps.get(k)).copied().max().unwrap_or(0) + 1,
-                };
+                let depth = others.iter().filter_map(|k| steps.get(k)).copied().max().unwrap_or(0) + 1;
                 steps.insert(*key, depth.min(3));
             }
             // radii slots for the inner garments, in key order (the
