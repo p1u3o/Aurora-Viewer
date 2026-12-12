@@ -446,9 +446,10 @@ fn garment_shell(rec: DrawRecord) -> f32 {
 }
 
 // Whether this vertex takes the shell's push-back in eye_clip: the
-// push stands everywhere by default (the uniform shell validated on
-// the grid 2026-12-11, every garment in a stack moving by the same
-// amount so their order is kept) and is cancelled (0.0) only where
+// push stands everywhere by default (the per-layer shell validated
+// on the grid: each garment pushed back one shell per garment over
+// it, so adjacent layers sit one shell apart and their order is
+// kept) and is cancelled (0.0) only where
 // the vertex is confidently inside the garment immediately over it
 // — its posed radial distance from every tested joint's bone axis
 // (every joint weighted at least a quarter, the dominant always) is
@@ -464,8 +465,10 @@ fn garment_shell(rec: DrawRecord) -> f32 {
 // validation showed pokes it had cancelled (posed radials against
 // bind-pose sector medians misjudge bends and notches); cancelling
 // only deep inside keeps every such misjudge on the safe side,
-// where the push stands. AURORA_GARMENT_CANCEL=0 uploads no radii
-// at all, forcing the plain uniform push for A/B comparisons. The
+// where the push stands. Without AURORA_GARMENT_CANCEL=1 no radii
+// are uploaded at all and this never cancels: grid validation on
+// 2026-12-12 showed the cancellation regressing the validated
+// shell, so it stays an opt-in experiment. The
 // record's mask (garment_masks, by dominant joint) clears the hand
 // chain for the wearer's skin (shell_mask in garment_layers): skin
 // there is never pushed, so wraps over fingers cannot bite them,

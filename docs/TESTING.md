@@ -191,7 +191,7 @@ Actual grid login and teleporting are performed by the human.
 | `AURORA_SHADOWS=0..4` | Override the shadow quality, the Shadows switch with it (details below) |
 | `AURORA_BLEND_ORDER=<0..5>` | Override the order of transparent surfaces: 0 sorted (Standard), 1 to 4 exact, from fast to full, 5 stochastic |
 | `AURORA_GARMENT_OCCLUSION=0\|1`, `AURORA_GARMENT_SHELL_MM=<0..32>` | Override "Hide clothing poking through an outer garment" and its shell thickness (Graphics › Image), for that launch only |
-| `AURORA_GARMENT_CANCEL=0` | Force the plain uniform garment shell (no phase-2 outside-in cancellation), for A/B comparisons in demo and on the grid |
+| `AURORA_GARMENT_CANCEL=1` | Opt-in experiment: phase-2 outside-in cancellation of the garment shell where a vertex sits confidently inside its outer garment (off by default: grid validation showed it regressing the validated shell) |
 | `AURORA_GARMENT_DEBUG=1` | Garment occlusion diagnostics: logs attachment point, BOM detection, slot and radii ranges per garment (`garment debug:` lines; details in the garment demo below) |
 | `AURORA_LOCAL_LIGHTS=0..64` | Overrides "Maximum nearby lights" (Graphics › Light) |
 | `AURORA_PROJECTOR_SHADOW_LIMIT=1..16` | Override the projector shadow budget (default 2) |
@@ -6524,20 +6524,21 @@ both open states and the selection count. Capture at frame 620.
   from outside the body plate down through it below the tank's hem.
   Without garment occlusion both bulges show through the plate over
   them; with `AURORA_GARMENT_OCCLUSION=1` (or the Preferences switch)
-  the stack order is detected from the bind poses and every shelled
-  garment's depth is pushed back by the shell (12 mm by default),
-  hiding both bulges and keeping the stack's order. The pendant's
-  tip inside the body plate, below the tank's hem, is the outside-in
-  case: the phase-2 cancellation stands the push-back down only
-  where a vertex sits confidently inside the garment over it (posed
-  radial below that garment's bind radius by more than the shell
-  plus 20 mm at every tested joint): in this scenario it fires in
-  the upper stack (plates between the tank and jacket surfaces are
-  30 mm apart). The pendant tip is only 10 mm inside the body plate,
-  inside the margin, so its push stands and the equal push keeps it
-  occluded behind the plate (its outside part shows either way).
-  `AURORA_GARMENT_CANCEL=0` forces the plain uniform shell for
-  comparison (bulges hidden, the whole stack at pushed depth).
+  the stack order is detected from the bind poses and each garment's
+  depth is pushed back by one shell (12 mm by default) per garment
+  over it — the body plate by two shells, the tank by one — so
+  adjacent layers sit one shell apart, both bulges are hidden and
+  the stack's order is kept. The pendant's tip inside the body
+  plate, below the tank's hem, is the outside-in case from the grid
+  reports: the tip sits only 10 mm inside the plate and the pendant
+  carries the same two shells as the body, so it stays occluded
+  behind the plate by depth (its outside part shows either way).
+  `AURORA_GARMENT_CANCEL=1` opts into the phase-2 cancellation
+  (the push stands down only where a vertex sits confidently inside
+  the garment over it, posed radial below its bind radius by more
+  than the shell plus 20 mm at every tested joint): it is off by
+  default, grid validation having shown it regressing the shell
+  above on real garments.
   A bulge showing
   with the switch on means the pair was not called (check the log for
   `garment verdict:` lines) or the shell no longer reaches the depth

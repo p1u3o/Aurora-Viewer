@@ -35,16 +35,19 @@
 //! linksets on the same skeleton, once, when the worn set changes; the
 //! summaries behind the verdict are cached per mesh asset for the
 //! session and nothing is sent to the grid. The scene pushes the
-//! *inner* garment's depth back by a shell
+//! *inner* garment's depth back by one shell per garment over it
 //! (`DrawRecord::set_garment_shell`, scene/mod.rs) — the setting's
-//! millimetres, once however many garments are over it — so its
-//! fragments fail the depth test where they poke through the outer
-//! one. The push is uniform over the garment: per-region variants
-//! were tried during human validation and reverted (different
-//! meshes rig the same body spot with different joint blends, so
-//! per-vertex classification disagreed between stacked garments and
-//! flipped their order). The outer garment, and every non-rigged
-//! object, keep their true depth: nothing of theirs is cut.
+//! millimetres per layer, so adjacent layers sit one shell apart —
+//! so its fragments fail the depth test where they poke through the
+//! outer one. (A flat push, however many garments are over it, left
+//! every shelled layer at one depth and lower layers poked through
+//! at angles: grid validation, 2026-12-12.) The push is uniform over
+//! the garment: per-region variants were tried during human
+//! validation and reverted (different meshes rig the same body spot
+//! with different joint blends, so per-vertex classification
+//! disagreed between stacked garments and flipped their order). The
+//! outer garment, and every non-rigged object, keep their true
+//! depth: nothing of theirs is cut.
 
 use super::anim::Rig;
 use aurora_assets::{MeshFace, SkinInfo};
@@ -410,6 +413,19 @@ pub fn combined(summaries: &[&GarmentStats]) -> Option<GarmentStats> {
     let mut by_joint: HashMap<u8, (f32, u32)> = HashMap::new();
     let mut by_sector: HashMap<u8, [(f32, u32); SECTORS]> = HashMap::new();
     for summary in summaries {
+        // a stray prim summary (its bind shape sits far from the
+        // skeleton: count-weighted mean median past MAX_RADIUS_M)
+        // must not pull the garment's medians outward — the averaging
+        // below would judge the garment outer over clothes it sits
+        // under (grid validation, 2026-12-12)
+        let (mut wsum, mut wtot) = (0.0f32, 0u32);
+        for &(_, median, count) in &summary.joints {
+            wsum += median * count as f32;
+            wtot += count;
+        }
+        if wtot == 0 || wsum / wtot as f32 > MAX_RADIUS_M {
+            continue;
+        }
         for &(joint, median, count) in &summary.joints {
             let entry = by_joint.entry(joint).or_default();
             entry.0 += median * count as f32;
@@ -651,6 +667,24 @@ mod tests {
         let body = stats(&[(1, 0.05, 20_000), (2, 0.06, 20_000), (3, 0.05, 20_000)]);
         let bauble = stats(&[(1, 0.051, 500), (2, 0.061, 500)]);
         assert_eq!(compare_detail(&body, &bauble, &[], true, false).0, PairOrder::None);
+    }
+
+    #[test]
+    fn combined_skips_stray_prim_summaries() {
+        // one prim whose bind shape sits metres out must not pull the
+        // garment's medians outward (the body judged outer over its
+        // clothes, grid validation 2026-12-12)
+        let normal = GarmentStats {
+            joints: vec![(3, 0.15, 100)],
+            sectors: Vec::new(),
+        };
+        let stray = GarmentStats {
+            joints: vec![(3, 8.0, 900)],
+            sectors: Vec::new(),
+        };
+        let both = combined(&[&normal, &stray]).expect("the sane prim remains");
+        assert_eq!(both.joints, vec![(3, 0.15, 100)]);
+        assert!(combined(&[&stray]).is_none());
     }
 
     #[test]

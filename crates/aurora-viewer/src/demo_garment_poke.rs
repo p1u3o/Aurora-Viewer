@@ -21,15 +21,17 @@
 //! `AURORA_GARMENT_OCCLUSION=1`), the uniform shell pushes every
 //! shelled garment's depth back by the same millimetres: both bulges
 //! hide behind the plate they poke through and the stack (body, tank,
-//! jacket) keeps its order at any shell. The phase-2 cancellation
-//! stands the push down only where a vertex is confidently inside the
-//! garment over it (posed radial under its bind radius minus the
-//! shell plus 20 mm at every tested joint): it fires in the upper
-//! stack here (compare `AURORA_GARMENT_CANCEL=0`, the plain uniform
-//! shell). The pendant tip sits only 10 mm inside the body plate,
-//! inside that margin, so its push stands — and the equal push keeps
-//! it occluded behind the plate in the exposed region below the
-//! tank's hem (its outside part shows either way).
+//! jacket) keeps its order at any shell: each garment is pushed back
+//! one shell per garment over it (body two, tank one). The pendant
+//! tip sits only 10 mm inside the body plate and the pendant carries
+//! the same two shells as the body, so it stays occluded behind the
+//! plate in the exposed region below the tank's hem (its outside
+//! part shows either way). The phase-2 cancellation (opt-in,
+//! `AURORA_GARMENT_CANCEL=1`) stands the push down only where a
+//! vertex is confidently inside the garment over it (posed radial
+//! under its bind radius minus the shell plus 20 mm at every tested
+//! joint); it is off by default after grid validation showed it
+//! regressing this shell on real garments.
 
 use super::*;
 use crate::scene::avatar::AvatarLibrary;

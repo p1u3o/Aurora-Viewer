@@ -5693,6 +5693,22 @@ impl Scene {
                 let (Some(owner), Some(GeomKey::Mesh { id, .. })) = (g.skeleton_owner, g.geom) else {
                     continue;
                 };
+                // an invisible prim (every face blank or the invisible
+                // texture: the alpha/centre prims of a mesh body) never
+                // enters: its bind geometry can sit far from the
+                // skeleton and poison the garment's summary medians
+                // (the body judged outer over its clothes, so they took
+                // the push-back and it pulled through: grid validation,
+                // 2026-12-12), and it dilutes the BOM skin-face majority
+                // below. It is never drawn, so it needs no shell either.
+                let invisible = world.objects.get(idx).and_then(|o| o.te.as_ref()).is_some_and(|te| {
+                    te.faces
+                        .iter()
+                        .all(|f| f.texture == aurora_prim::te::BLANK_TEXTURE || f.texture == avatar::IMG_INVISIBLE)
+                });
+                if invisible {
+                    continue;
+                }
                 let entry = garments.entry((owner, rig.root)).or_default();
                 entry.0.push(idx);
                 if !entry.1.contains(&id) {
@@ -5832,10 +5848,16 @@ impl Scene {
             let mut slot_keys: Vec<(Uuid, u32)> = steps.keys().copied().collect();
             slot_keys.sort();
             let mut garment_slots: HashMap<(Uuid, u32), u32> = HashMap::new();
-            // AURORA_GARMENT_CANCEL=0 forces the plain uniform shell
-            // (zero radii: the shader's radial test then finds nothing
-            // to cancel by), for A/B comparisons in demo and on the grid.
-            let cancel = std::env::var_os("AURORA_GARMENT_CANCEL").is_none_or(|v| v != "0");
+            // The radial cancellation (object.wgsl garment_region) is
+            // opt-in: AURORA_GARMENT_CANCEL=1 uploads the radii it
+            // needs; otherwise every slot stays zero and the push is
+            // the plain per-layer uniform shell. Grid validation on
+            // 2026-12-12 showed the cancellation regressing the
+            // validated shell (posed radials against bind-pose sector
+            // medians misjudge folds: tank through jacket, skin
+            // through the tank), so it stays an experiment, off by
+            // default.
+            let cancel = std::env::var_os("AURORA_GARMENT_CANCEL").is_some_and(|v| v == "1");
             for (i, key) in slot_keys.iter().enumerate() {
                 let slot = (i as u32).min(255);
                 garment_slots.insert(*key, slot);
@@ -5888,22 +5910,22 @@ impl Scene {
                 }
             }
             for (key, (indices, _)) in &garments {
-                if steps.contains_key(key) {
-                    // one step however many garments are over this one:
-                    // the slider is the deepest poke hidden, and
-                    // multiplying by the stack depth over-hides (the body
-                    // ends up pushed back by every layer above it). The
-                    // mask is all ones except over the hand chain for
-                    // the wearer's skin (shell_mask); the shader's
-                    // radial test (object.wgsl garment_region) cancels
-                    // the push only where a vertex sits confidently
-                    // inside its slot's outer surface, which is what
-                    // stops outside-in reveals (a phone in trousers, a
-                    // chain in a neck) through the pushed surface.
+                if let Some(&depth) = steps.get(key) {
+                    // one shell per garment over this one (the slider is
+                    // millimetres per layer): adjacent layers then sit
+                    // one shell apart in depth, so each poke-through is
+                    // hidden by its own layer's separation. A flat push
+                    // left every shelled layer at the same depth, and
+                    // the body poked through the tank (and leggings)
+                    // wherever both were shelled (grid validation,
+                    // 2026-12-12). The mask is all ones except over the
+                    // hand chain for the wearer's skin (shell_mask); the
+                    // shader's radial cancellation is opt-in only (see
+                    // the radii upload below).
                     let mask = garment_layers::shell_mask(bom.contains(key), &hand);
                     let slot = garment_slots.get(key).copied().unwrap_or(255);
                     for &idx in indices {
-                        desired.insert(idx, step);
+                        desired.insert(idx, step * depth as f32);
                         desired_masks.insert(idx, mask);
                         desired_slots.insert(idx, slot);
                     }
