@@ -710,8 +710,8 @@ const AVATAR_WET_JOINTS: u32 = 256u;
 @group(1) @binding(7) var<storage, read> garment_masks: array<vec4<u32>>;
 // per garment slot (DrawRecord garment_slot, types.rs): the
 // immediately-over garment's bind-pose radius from each skeleton joint's
-// axis (arena.rs garment_radii). Written but currently unread: the
-// uniform push is restored (2026-12-11); phase-2 outside-in work.
+// axis (arena.rs garment_radii), read by garment_region (object.wgsl)
+// for the phase-2 shell cancellation.
 @group(1) @binding(8) var<storage, read> garment_radii: array<f32>;
 
 // Bindless textures pooled in pages (textures.rs): a slot's location packs

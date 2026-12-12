@@ -275,6 +275,26 @@ pub fn hand_chain_joints(rig: &Rig) -> Vec<bool> {
     hand
 }
 
+/// The record mask a shelled garment's vertices are pushed by in the
+/// vertex shader (object.wgsl `garment_region`, by dominant joint):
+/// push everywhere, except on the hand chain for the wearer's own
+/// skin (BOM) — a pair can be decided over the forearm while the
+/// skin's fingers merely overlap a wrap (bandages, rings) on screen,
+/// and pushing fingers back by the shell erases them behind the
+/// wrap. The mask is the only gate on that carve-out, so it errs
+/// towards pushing: every non-hand bit stays set for skin too.
+pub fn shell_mask(bom: bool, hand: &[bool]) -> [u32; 8] {
+    let mut mask = [u32::MAX; 8];
+    if bom {
+        for (joint, &is_hand) in hand.iter().enumerate().take(256) {
+            if is_hand {
+                mask[joint >> 5] &= !(1u32 << (joint & 31));
+            }
+        }
+    }
+    mask
+}
+
 /// The figures behind a verdict, for the log: the count-weighted mean
 /// distance difference (m, first minus second), the agreeing share of
 /// the shared weight, and the shared joints and vertices behind them.
@@ -622,6 +642,27 @@ mod tests {
         let body = stats(&[(1, 0.05, 20_000), (2, 0.06, 20_000), (3, 0.05, 20_000)]);
         let bauble = stats(&[(1, 0.051, 500), (2, 0.061, 500)]);
         assert_eq!(compare_detail(&body, &bauble, &[], true, false).0, PairOrder::None);
+    }
+
+    #[test]
+    fn the_skin_mask_clears_only_the_hand_chain() {
+        let mut hand = vec![false; 256];
+        hand[9] = true;
+        hand[40] = true;
+        hand[255] = true;
+        // the wearer's skin: hand-chain bits cleared, the rest pushed
+        let mask = shell_mask(true, &hand);
+        assert_eq!(mask[9 >> 5] & (1u32 << (9 & 31)), 0);
+        assert_eq!(mask[40 >> 5] & (1u32 << (40 & 31)), 0);
+        assert_eq!(mask[255 >> 5] & (1u32 << (255 & 31)), 0);
+        assert_eq!(mask[0] & (1u32 << 10), 1u32 << 10);
+        assert_eq!(mask[7] & (1u32 << 30), 1u32 << 30);
+        // an ordinary garment is pushed over the hands too (rings keep
+        // their depth protection there; the pair guard above is what
+        // keeps finger pairs from being called at all)
+        assert_eq!(shell_mask(false, &hand), [u32::MAX; 8]);
+        // no hand chain known (tests): skin pushes everywhere
+        assert_eq!(shell_mask(true, &[]), [u32::MAX; 8]);
     }
 
     #[test]

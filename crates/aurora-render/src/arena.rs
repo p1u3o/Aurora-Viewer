@@ -619,9 +619,8 @@ pub struct RecordStore {
     /// immediately-over garment's bind-pose radius from each
     /// skeleton joint's axis in each of its 8 angle sectors (256
     /// slots × 256 joints × 8 × f32, fixed size; slot 255 stays zero
-    /// — the uniform fallback). Written but currently unread: the
-    /// uniform push is restored (2026-12-11); the phase-2
-    /// outside-in cancellation will compare posed radials here.
+    /// — the uniform fallback). Read by garment_region (object.wgsl)
+    /// for the phase-2 outside-in cancellation.
     pub garment_radii: wgpu::Buffer,
     radii_mirror: Vec<[f32; 2048]>,
     radii_dirty: DirtyChunks,

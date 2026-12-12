@@ -5832,13 +5832,20 @@ impl Scene {
             let mut slot_keys: Vec<(Uuid, u32)> = steps.keys().copied().collect();
             slot_keys.sort();
             let mut garment_slots: HashMap<(Uuid, u32), u32> = HashMap::new();
+            // AURORA_GARMENT_CANCEL=0 forces the plain uniform shell
+            // (zero radii: the shader's radial test then finds nothing
+            // to cancel by), for A/B comparisons in demo and on the grid.
+            let cancel = std::env::var_os("AURORA_GARMENT_CANCEL").is_none_or(|v| v != "0");
             for (i, key) in slot_keys.iter().enumerate() {
                 let slot = (i as u32).min(255);
                 garment_slots.insert(*key, slot);
                 if slot < 255 {
-                    renderer
-                        .records
-                        .set_garment_radii(slot, radii.get(key).copied().unwrap_or([0.0; 2048]));
+                    let slot_radii = if cancel {
+                        radii.get(key).copied().unwrap_or([0.0; 2048])
+                    } else {
+                        [0.0; 2048]
+                    };
+                    renderer.records.set_garment_radii(slot, slot_radii);
                 }
             }
             if garment_layers::debug_log() {
@@ -5886,12 +5893,14 @@ impl Scene {
                     // the slider is the deepest poke hidden, and
                     // multiplying by the stack depth over-hides (the body
                     // ends up pushed back by every layer above it). The
-                    // region mask is all ones (the uniform fallback
-                    // where no outer radius is recorded); the radial
-                    // test in the vertex shader decides per vertex
-                    // whether it pokes outside its slot's outer surface
-                    // at all (object.wgsl garment_region).
-                    let mask = [u32::MAX; 8];
+                    // mask is all ones except over the hand chain for
+                    // the wearer's skin (shell_mask); the shader's
+                    // radial test (object.wgsl garment_region) cancels
+                    // the push only where a vertex sits confidently
+                    // inside its slot's outer surface, which is what
+                    // stops outside-in reveals (a phone in trousers, a
+                    // chain in a neck) through the pushed surface.
+                    let mask = garment_layers::shell_mask(bom.contains(key), &hand);
                     let slot = garment_slots.get(key).copied().unwrap_or(255);
                     for &idx in indices {
                         desired.insert(idx, step);
