@@ -5785,39 +5785,33 @@ impl Scene {
                 }
             }
             // One physical linkset can appear twice in the worn set —
-            // its object-cache prims (synthetic local ids) beside the
-            // live prims the region sends — and judged as two garments
-            // half its prims would miss the shell (grid validation,
-            // 2026-12-12: duplicate Right Pec / Left Wing entries with
-            // identical verdicts, one copy shelled, the other not, the
-            // body pulling through the tank on the unshelled copy).
-            // Merge entries whose roots are the same prim (same full
-            // id) under the smaller root id, before anything judges
-            // them.
+            // its object-cache prims (synthetic local ids and full
+            // ids, broken parent chains) beside the live prims the
+            // region sends — and judged as two garments half its
+            // prims would miss the shell or take a different depth
+            // (grid validation, 2026-12-12: duplicate Right Pec /
+            // Left Wing entries with identical verdicts, one copy
+            // shelled, the other not, the body pulling through the
+            // tank on the unshelled copy; a full-id parent walk
+            // missed the cache copies entirely and could weld one
+            // garment onto another's root, so drawn copies carried
+            // different shells). Merge entries of one owner whose
+            // mesh asset sets are identical — the same meshes are
+            // copies of one garment — under the smaller root id,
+            // before anything judges them. Two worn copies of one
+            // product merge the same way: one verdict and one
+            // depth, which is all their identical surfaces can be
+            // given anyway.
             {
-                let mut canonical: HashMap<Uuid, (Uuid, u32)> = HashMap::new();
+                let mut canonical: HashMap<(Uuid, Vec<Uuid>), (Uuid, u32)> = HashMap::new();
                 let mut remap: HashMap<(Uuid, u32), (Uuid, u32)> = HashMap::new();
                 let mut keys: Vec<(Uuid, u32)> = garments.keys().copied().collect();
                 keys.sort();
                 for key in &keys {
-                    let root_full = garments[key].0.first().and_then(|&idx| {
-                        let mut root = idx;
-                        for _ in 0..64 {
-                            let o = world.objects.get(root)?;
-                            if o.parent_id == 0 {
-                                break;
-                            }
-                            match world.objects.parent_of(o) {
-                                Some(p) if !world.objects.get(p).is_some_and(|p| p.is_avatar()) => root = p,
-                                _ => break,
-                            }
-                        }
-                        world.objects.get(root).map(|o| o.full_id)
-                    });
-                    let canon = match root_full {
-                        Some(full) => *canonical.entry(full).or_insert(*key),
-                        None => *key,
-                    };
+                    let mut assets = garments[key].1.clone();
+                    assets.sort();
+                    assets.dedup();
+                    let canon = *canonical.entry((key.0, assets)).or_insert(*key);
                     remap.insert(*key, canon);
                 }
                 if remap.iter().any(|(k, c)| k != c) {
