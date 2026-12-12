@@ -1235,10 +1235,13 @@ pub struct Scene {
     /// Avatars whose bake slots shown by their attachments (`bom_mask`)
     /// may have changed: something they wear changed, arrived or left.
     bom_stale: FastSet<usize>,
-    /// Bind-pose garment summaries by mesh asset (`garment_layers`): the
-    /// first level built of a mesh wins for the session, so a verdict
-    /// never flips when a finer level arrives.
+    /// Bind-pose garment summaries by mesh asset (`garment_layers`),
+    /// from the finest level built so far (`garment_lods`): a coarser
+    /// level's decimated medians flip borderline verdicts between
+    /// sessions (grid validation 2026-12-12), so a finer level
+    /// replaces the summary and clears the verdict cache.
     garment_stats: HashMap<Uuid, Arc<garment_layers::GarmentStats>>,
+    garment_lods: HashMap<Uuid, u8>,
     /// Pair verdicts judged between those summaries, by sorted asset pair.
     garment_verdicts: HashMap<(Uuid, u32, u32), garment_layers::PairOrder>,
     /// Garment shells may have changed (a worn object changed, a summary
@@ -2400,6 +2403,7 @@ impl Scene {
             fresh_usage: Default::default(),
             bom_stale: Default::default(),
             garment_stats: HashMap::new(),
+            garment_lods: HashMap::new(),
             garment_verdicts: HashMap::new(),
             garments_dirty: false,
             garment_applied: None,
@@ -2929,13 +2933,19 @@ impl Scene {
                         self.grid_area.insert(key, grid_area);
                     }
                     // a rigged mesh's bind-pose garment summary
-                    // (garment_layers.rs): the first level built wins
-                    if let GeomKey::Mesh { id, .. } = key
+                    // (garment_layers.rs): the finest level built wins
+                    if let GeomKey::Mesh { id, lod, .. } = key
                         && let Some(stats) = garment
-                        && !self.garment_stats.contains_key(&id)
+                        && self.garment_lods.get(&id).is_none_or(|&have| lod < have)
                     {
-                        self.garment_stats.insert(id, Arc::new(stats));
+                        let replaced = self.garment_stats.insert(id, Arc::new(stats)).is_some();
+                        self.garment_lods.insert(id, lod);
                         self.garments_dirty = true;
+                        if replaced {
+                            // verdicts judged on the coarser summary
+                            // are stale; the next sync rejudges them
+                            self.garment_verdicts.clear();
+                        }
                     }
                     self.finish_geometry(renderer, key, geom, area)
                 }
@@ -6057,10 +6067,10 @@ impl Scene {
                     // the body poked through the tank (and leggings)
                     // wherever both were shelled (grid validation,
                     // 2026-12-12). The mask is all ones except over the
-                    // hand chain for the wearer's skin (shell_mask); the
+                    // hand chain, for every garment (shell_mask); the
                     // shader's radial cancellation is opt-in only (see
                     // the radii upload below).
-                    let mask = garment_layers::shell_mask(bom.contains(key), &hand);
+                    let mask = garment_layers::shell_mask(&hand);
                     let slot = garment_slots.get(key).copied().unwrap_or(255);
                     for &idx in indices {
                         desired.insert(idx, step * depth as f32);
