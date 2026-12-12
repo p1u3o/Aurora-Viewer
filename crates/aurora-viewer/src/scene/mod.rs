@@ -1244,6 +1244,15 @@ pub struct Scene {
     garment_lods: HashMap<Uuid, u8>,
     /// Pair verdicts judged between those summaries, by sorted asset pair.
     garment_verdicts: HashMap<(Uuid, u32, u32), garment_layers::PairOrder>,
+    /// The worn set the verdict cache was judged on: (garment key,
+    /// prim count, asset count) per garment. A verdict judged while
+    /// the outfit was still streaming in (cache prims arriving,
+    /// copies judged against their live originals on partial
+    /// summaries) sticks in the cache otherwise and inflates depths
+    /// through cycle edges (grid validation 2026-12-12: steps 76).
+    /// A changed signature clears the cache; once the set settles
+    /// the signature is stable and verdicts are judged once.
+    garment_signature: Vec<((Uuid, u32), usize, usize)>,
     /// Garment shells may have changed (a worn object changed, a summary
     /// arrived): the next sync reassigns them (`sync_garments`).
     garments_dirty: bool,
@@ -2405,6 +2414,7 @@ impl Scene {
             garment_stats: HashMap::new(),
             garment_lods: HashMap::new(),
             garment_verdicts: HashMap::new(),
+            garment_signature: Vec::new(),
             garments_dirty: false,
             garment_applied: None,
             list_index: Default::default(),
@@ -5831,6 +5841,22 @@ impl Scene {
                     skin_faces = merged_skin;
                 }
             }
+            // verdicts judged on a half-streamed worn set (prims
+            // arriving, cache copies beside their live originals)
+            // must not stick: clear the cache whenever the set's
+            // shape changes; it settles once the outfit is complete
+            // and verdicts are then judged once, on final summaries
+            {
+                let mut signature: Vec<((Uuid, u32), usize, usize)> = garments
+                    .iter()
+                    .map(|(key, (indices, assets))| (*key, indices.len(), assets.len()))
+                    .collect();
+                signature.sort();
+                if signature != self.garment_signature {
+                    self.garment_signature = signature;
+                    self.garment_verdicts.clear();
+                }
+            }
             // the wearer's own skin: a linkset whose faces mostly
             // (strictly) show a bake — their mesh body. Strict, so
             // an add-on whose aux layer is a bake face beside its own
@@ -5938,6 +5964,15 @@ impl Scene {
                 if !changed {
                     break;
                 }
+            }
+            // cyclic verdicts (duplicate copies judged against each
+            // other over different joint subsets) inflate the
+            // longest-path relaxation without bound: three shells
+            // is the deepest real stack (classic skin under a body
+            // under two garments), so cap there (grid validation
+            // 2026-12-12: a cache copy at 76 steps, 912 mm pushed)
+            for depth in steps.values_mut() {
+                *depth = (*depth).min(3);
             }
             // radii per inner garment, from its immediate outers
             // only: an outer with another outer between it and the

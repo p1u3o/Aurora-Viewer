@@ -372,6 +372,16 @@ pub fn compare_detail(a: &GarmentStats, b: &GarmentStats, hand: &[bool], a_bom: 
     if shared < MIN_SHARED_JOINTS || shared_verts < MIN_SHARED_VERTS || weight_sum <= 0.0 {
         return none;
     }
+    // one garment beside its own duplicate (object-cache prims
+    // beside the live prims, the same mesh assets): identical
+    // summaries are one garment, never a pair — judging the copies
+    // against each other (a partial prim set on one side while it
+    // streams in) built cycle edges that inflated every depth in
+    // the stack, and the BOM pin must not shell a garment against
+    // itself either (grid validation 2026-12-12: steps 76)
+    if a.joints == b.joints {
+        return none;
+    }
     // mostly hands: fingers and palms sit within millimetres of wraps
     // and each other along most rays; never call such a pair
     if !hand.is_empty() && hand_weight / weight_sum > 0.5 {
@@ -697,6 +707,18 @@ mod tests {
             (6, 0.15, 200),
         ]);
         assert_eq!(compare(&spread, &tucked), PairOrder::None);
+    }
+
+    #[test]
+    fn identical_summaries_are_one_garment_never_a_pair() {
+        // a garment beside its own object-cache copy: the same
+        // summaries (and, while the copy streams in, one side
+        // counting as skin and the other not) must never be called
+        // against each other, by measurement or by the BOM pin
+        let one = stats(&[(1, 0.05, 500), (2, 0.06, 500)]);
+        let its_copy = one.clone();
+        assert_eq!(compare(&one, &its_copy), PairOrder::None);
+        assert_eq!(compare_detail(&one, &its_copy, &[], true, false).0, PairOrder::None);
     }
 
     #[test]
