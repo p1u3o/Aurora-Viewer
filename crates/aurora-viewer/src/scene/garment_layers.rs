@@ -27,9 +27,10 @@
 //! follow, the median distance of their vertices from the joint's bone
 //! axis in the pose the meshes were uploaded in (the pose the
 //! shader's skinning starts from). The garment sitting farther out over
-//! the shared joints is the outer one. Pairs too close to call (both
-//! fitted tight to the same body, so the poke comes only from their
-//! weights) are left alone: a wrong hide is worse than a poke. The
+//! the shared joints is the outer one. Pairs too close to call are
+//! left alone (a wrong hide is worse than a poke), except a close-fit
+//! pair whose mean separation over a large shared region is
+//! unambiguous (`compare_detail`'s close-fit call). The
 //! A "garment" here is a whole linkset: its prims are rigged together
 //! and are never judged against each other, only against other
 //! linksets on the same skeleton, once, when the worn set changes; the
@@ -112,6 +113,21 @@ const MAX_DIFF_M: f32 = 0.5;
 /// And the shared joints must mostly agree: this share of the weight
 /// (the smaller count per joint) on the winning side.
 const MIN_AGREE: f32 = 0.70;
+/// A close-fit pair (tight trousers over a fuller leg) disagrees by
+/// joint — each garment sits outside the other somewhere — so its
+/// agreement share stays under `MIN_AGREE` while the mean separation
+/// over a large shared region is unambiguous. Such a pair is called
+/// by its mean when all of these hold (grid validation 2026-12-12:
+/// the body poked through joggers at every patch while its pair with
+/// them sat at ~59% agreement over 8 joints and 1311 shared verts,
+/// mean +24 mm for the joggers): the mean separation at least this
+/// large, the winning side at least this share of the weight, and at
+/// least this many shared joints and vertices. The trinket guard
+/// below still applies.
+const CLOSE_FIT_MIN_DIFF_M: f32 = 0.015;
+const CLOSE_FIT_MIN_AGREE: f32 = 0.55;
+const CLOSE_FIT_MIN_JOINTS: usize = 4;
+const CLOSE_FIT_MIN_VERTS: u32 = 1000;
 /// A pair is refused as a trinket over a big garment when the
 /// shared vertices are under this share of the inner garment's
 /// counted vertices *and* the outer garment is under this share of
@@ -367,13 +383,28 @@ pub fn compare_detail(a: &GarmentStats, b: &GarmentStats, hand: &[bool], a_bom: 
         return none;
     }
     // the direction the pair takes: the measurement where it calls
-    // confidently, else the BOM pin (the skin is inner), else none
+    // confidently, else the BOM pin (the skin is inner), else a
+    // close-fit pair's mean (above), else none
     let undecided = mean.abs() < MIN_DIFF_M || agree < MIN_AGREE || mean.signum() != (pos_weight - neg_weight).signum();
+    // close-fit evidence: a clear mean separation over a large
+    // shared region whose majority weight agrees with the mean's
+    // direction (the signum half of `undecided` — a mean flipped by
+    // a few far joints against the majority weight never calls)
+    let close_fit = mean.abs() >= CLOSE_FIT_MIN_DIFF_M
+        && agree >= CLOSE_FIT_MIN_AGREE
+        && mean.signum() == (pos_weight - neg_weight).signum()
+        && shared >= CLOSE_FIT_MIN_JOINTS
+        && shared_verts >= CLOSE_FIT_MIN_VERTS;
     let outer_is_a = if undecided {
-        if a_bom == b_bom {
+        if a_bom != b_bom {
+            // the BOM pin stands over the close-fit mean: the skin
+            // is the bottom of every stack it belongs to
+            !a_bom
+        } else if close_fit {
+            mean > 0.0
+        } else {
             return none;
         }
-        !a_bom
     } else {
         mean > 0.0
     };
@@ -598,6 +629,74 @@ mod tests {
         // no shared joint
         let elsewhere = stats(&[(9, 0.090, 900)]);
         assert_eq!(compare(&a, &elsewhere), PairOrder::None);
+    }
+
+    #[test]
+    fn a_close_fit_pair_is_called_by_its_mean() {
+        // tight trousers over a fuller leg (grid validation
+        // 2026-12-12): the trousers sit outside at most joints but
+        // inside at some, so agreement stays under MIN_AGREE while
+        // the mean separation over a large shared region is clear —
+        // called by the mean, either way round
+        let leg = stats(&[
+            (1, 0.09, 300),
+            (2, 0.09, 300),
+            (3, 0.09, 300),
+            (4, 0.10, 300),
+            (5, 0.10, 300),
+            (6, 0.10, 300),
+        ]);
+        let trousers = stats(&[
+            (1, 0.14, 300),
+            (2, 0.14, 300),
+            (3, 0.14, 300),
+            (4, 0.14, 300),
+            (5, 0.07, 300),
+            (6, 0.07, 300),
+        ]);
+        // diffs +50/+50/+50/+40/-30/-30 mm: mean +20 mm, agreement 2/3
+        assert_eq!(compare(&leg, &trousers), PairOrder::SecondOuter);
+        assert_eq!(compare(&trousers, &leg), PairOrder::FirstOuter);
+        // the same disagreement over too little shared region is not
+        // evidence enough
+        let leg_thin = stats(&[
+            (1, 0.09, 100),
+            (2, 0.09, 100),
+            (3, 0.09, 100),
+            (4, 0.10, 100),
+            (5, 0.10, 100),
+            (6, 0.10, 100),
+        ]);
+        let trousers_thin = stats(&[
+            (1, 0.14, 100),
+            (2, 0.14, 100),
+            (3, 0.14, 100),
+            (4, 0.14, 100),
+            (5, 0.07, 100),
+            (6, 0.07, 100),
+        ]);
+        assert_eq!(compare(&leg_thin, &trousers_thin), PairOrder::None);
+        // a mean flipped against the majority weight never calls,
+        // however far the few winning joints sit out: four joints a
+        // hair out (the majority weight) against two far inside
+        // (the mean) sign the pair against its own majority — none
+        let spread = stats(&[
+            (1, 0.06, 150),
+            (2, 0.06, 150),
+            (3, 0.06, 150),
+            (4, 0.06, 150),
+            (5, 0.05, 200),
+            (6, 0.05, 200),
+        ]);
+        let tucked = stats(&[
+            (1, 0.05, 150),
+            (2, 0.05, 150),
+            (3, 0.05, 150),
+            (4, 0.05, 150),
+            (5, 0.15, 200),
+            (6, 0.15, 200),
+        ]);
+        assert_eq!(compare(&spread, &tucked), PairOrder::None);
     }
 
     #[test]
