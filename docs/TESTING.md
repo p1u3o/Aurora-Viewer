@@ -192,6 +192,7 @@ Actual grid login and teleporting are performed by the human.
 | `AURORA_BLEND_ORDER=<0..5>` | Override the order of transparent surfaces: 0 sorted (Standard), 1 to 4 exact, from fast to full, 5 stochastic |
 | `AURORA_GARMENT_OCCLUSION=0\|1`, `AURORA_GARMENT_SHELL_MM=<0..32>` | Override "Hide clothing poking through an outer garment" and its shell thickness (Graphics › Image), for that launch only |
 | `AURORA_GARMENT_CANCEL=1` | Opt-in experiment: phase-2 outside-in cancellation of the garment shell where a vertex sits confidently inside its outer garment (off by default: grid validation showed it regressing the validated shell) |
+| `AURORA_GARMENT_NO_BOM=1` | Experiment: garment shell with no BOM handling at all (no BOM pin, no hand-chain carve-out, classic skin anchored by deepest garment), to isolate BOM causes on the grid |
 | `AURORA_GARMENT_DEBUG=1` | Garment occlusion diagnostics: logs attachment point, BOM detection, slot and radii ranges per garment (`garment debug:` lines; details in the garment demo below) |
 | `AURORA_LOCAL_LIGHTS=0..64` | Overrides "Maximum nearby lights" (Graphics › Light) |
 | `AURORA_PROJECTOR_SHADOW_LIMIT=1..16` | Override the projector shadow budget (default 2) |

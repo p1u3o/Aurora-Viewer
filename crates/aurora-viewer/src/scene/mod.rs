@@ -5813,13 +5813,23 @@ impl Scene {
             // every stack (`compare_detail`): forced inner where the
             // measurement cannot call the pair, and never shelled
             // against another body linkset.
-            let mut bom: Vec<(Uuid, u32)> = skin_faces
-                .iter()
-                .filter(|(_, counts)| counts.0 * 2 > counts.1)
-                .map(|(k, _)| *k)
-                .collect();
+            // AURORA_GARMENT_NO_BOM=1: experiment with no BOM handling
+            // at all (no pin, no hand carve-out, classic skin anchored
+            // by deepest garment) to isolate BOM causes on the grid
+            let no_bom = std::env::var_os("AURORA_GARMENT_NO_BOM").is_some_and(|v| v == "1");
+            let mut bom: Vec<(Uuid, u32)> = if no_bom {
+                Vec::new()
+            } else {
+                skin_faces
+                    .iter()
+                    .filter(|(_, counts)| counts.0 * 2 > counts.1)
+                    .map(|(k, _)| *k)
+                    .collect()
+            };
             // the classic skin is the wearer's skin by construction
-            bom.extend(classic_keys.iter().copied());
+            if !no_bom {
+                bom.extend(classic_keys.iter().copied());
+            }
             // one bind-pose summary per garment, from its prims' summaries
             let mut summaries: HashMap<(Uuid, u32), garment_layers::GarmentStats> = HashMap::new();
             for (key, (_, assets)) in &garments {
