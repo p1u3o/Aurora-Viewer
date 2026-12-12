@@ -1675,6 +1675,35 @@ fn build_mesh_lod(
             // the bind-pose garment summary (scene/garment_layers.rs):
             // once per built level, judged between pairs on the main thread
             let garment = skin.as_deref().and_then(|skin| super::garment_layers::summarize(&faces, skin, rig));
+            if garment.is_none()
+                && super::garment_layers::debug_log()
+                && let Some(skin) = skin.as_deref()
+            {
+                // diagnostic: which leg of `summarize`'s bail fired
+                // for this asset (a worn garment with no summary is
+                // never judged and sits at steps 0 in every stack)
+                let live: Vec<_> = faces.iter().filter(|f| !f.is_empty()).collect();
+                let weighted: Vec<_> = live
+                    .iter()
+                    .filter(|f| f.joints.len() == f.positions.len() && f.weights.len() == f.positions.len())
+                    .collect();
+                let positive: usize = weighted
+                    .iter()
+                    .map(|f| f.weights.iter().filter(|w| w.iter().any(|&x| x > 0.0)).count())
+                    .sum();
+                let named = skin.joint_names.iter().filter(|n| rig.names.contains_key(n.as_str())).count();
+                log::info!(
+                    "garment summary: mesh {} lod {} none (names={} in_rig={} inverse_binds={} weighted_faces={}/{} positive_verts={})",
+                    id,
+                    lod,
+                    skin.joint_names.len(),
+                    named,
+                    skin.inverse_bind.len(),
+                    weighted.len(),
+                    live.len(),
+                    positive
+                );
+            }
             JobResult::geometry(key, mesh_to_faces(&faces, xform, map.as_deref()), (1.0, 0.0), pool, garment)
         }
         Err(e) => {
