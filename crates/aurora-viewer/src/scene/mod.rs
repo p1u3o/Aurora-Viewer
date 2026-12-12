@@ -6116,11 +6116,7 @@ impl Scene {
                         total,
                         garment_slots.get(&key),
                         steps.get(&key).copied().unwrap_or(0),
-                        if steps.get(&key).copied().unwrap_or(0) > 0 {
-                            step * 1000.0
-                        } else {
-                            0.0
-                        },
+                        steps.get(&key).copied().unwrap_or(0) as f32 * step * 1000.0,
                         garments[&key].0.len(),
                         garments[&key].1.len(),
                         first_full.as_deref().and_then(|f| f.get(..8)).unwrap_or("-"),
@@ -6132,21 +6128,23 @@ impl Scene {
                 }
             }
             for (key, (indices, _)) in &garments {
-                if steps.contains_key(key) {
-                    // one flat shell for every shelled garment,
-                    // however deep in the stack (the grid-good state
-                    // of 2026-12-12): per-layer accumulation coincided
-                    // with the body-through-tank/joggers regression and
-                    // the 32 mm inversion, so this A/Bs accumulation
-                    // against flat on the current verdicts, the hand
-                    // mask unchanged. The mask is all ones except over
-                    // the hand chain, for every garment (shell_mask);
-                    // the shader's radial cancellation is opt-in only
-                    // (see the radii upload below).
+                if let Some(&depth) = steps.get(key) {
+                    // one shell per garment over this one (the slider is
+                    // millimetres per layer): adjacent layers then sit
+                    // one shell apart in depth, so each poke-through is
+                    // hidden by its own layer's separation. (Flat push
+                    // collapsed adjacent separations to zero in a
+                    // three-garment stack, and the flat A/B of 2026-12-12
+                    // kept the joggers poke — those meshes were never
+                    // summarized at all, now fixed in `summarize`.) The
+                    // mask is all ones except over the hand chain, for
+                    // every garment (shell_mask); the shader's radial
+                    // cancellation is opt-in only (see the radii upload
+                    // below).
                     let mask = garment_layers::shell_mask(&hand);
                     let slot = garment_slots.get(key).copied().unwrap_or(255);
                     for &idx in indices {
-                        desired.insert(idx, step);
+                        desired.insert(idx, step * depth as f32);
                         desired_masks.insert(idx, mask);
                         desired_slots.insert(idx, slot);
                     }

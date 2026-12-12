@@ -36,14 +36,14 @@
 //! linksets on the same skeleton, once, when the worn set changes; the
 //! summaries behind the verdict are cached per mesh asset for the
 //! session and nothing is sent to the grid. The scene pushes the
-//! *inner* garment's depth back by one flat shell
+//! *inner* garment's depth back by one shell per garment over it
 //! (`DrawRecord::set_garment_shell`, scene/mod.rs) — the setting's
-//! millimetres, however many garments are over it — so its
-//! fragments fail the depth test where they poke through the outer
-//! one. (Per-layer accumulation, one shell per garment over it,
-//! coincided with the body-through-tank/joggers regression and
-//! inverted at 32 mm on the grid (2026-12-12) and is reverted
-//! pending the A/B retest.) The push is uniform over
+//! millimetres per layer, so adjacent layers sit one shell apart —
+//! so its fragments fail the depth test where they poke through the
+//! outer one. (A flat push collapsed adjacent separations to zero
+//! in a three-garment stack; the flat A/B of 2026-12-12 kept the
+//! joggers poke, whose meshes were never summarized at all — see
+//! `summarize`.) The push is uniform over
 //! the garment: per-region variants were tried during human
 //! validation and reverted (different meshes rig the same body spot
 //! with different joint blends, so per-vertex classification
