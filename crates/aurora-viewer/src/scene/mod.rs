@@ -5731,19 +5731,34 @@ impl Scene {
                 if !entry.1.contains(&id) {
                     entry.1.push(id);
                 }
-                // skin faces counted from the raw texture entry: a
-                // face shows a bake when its TE texture is a bake
-                // placeholder. The built face's `layer.skin` cannot
-                // be used: it is computed from the visual texture,
-                // which substitutes the arrived bake, so the count
-                // would depend on sync timing against texture arrival
+                // skin faces: a face shows a bake when its TE texture
+                // is a bake placeholder (raw, timing-independent), when
+                // its built layer is a skin layer, or when its TE
+                // texture is one of the wearer's current bakes (a
+                // materials body whose diffuse is the bake itself:
+                // neither placeholder nor TE carries it, and the mesh
+                // body then never counted as skin — its fingers took
+                // the full push and rings cut them: grid validation
+                // 2026-12-12)
                 let counts = skin_faces.entry((owner, rig.root)).or_default();
                 if let Some(o) = world.objects.get(idx)
                     && let Some(te) = &o.te
                 {
+                    let wearer = world.objects.index_of_uuid(&owner);
                     for fi in 0..te.faces.len() {
                         counts.1 += 1;
-                        if avatar::bake_slot_for(&te.face(fi).texture).is_some() {
+                        let tex = te.face(fi).texture;
+                        let built = g.faces.iter().find(|f| f.te_index as usize == fi);
+                        let built_skin = built.is_some_and(|f| f.layer.is_some_and(|l| l.skin));
+                        let wearer_bake = built.is_some_and(|f| {
+                            let tex = f.tex_id;
+                            !tex.is_nil()
+                                && tex != avatar::IMG_DEFAULT_AVATAR
+                                && tex != avatar::IMG_INVISIBLE
+                                && wearer
+                                    .is_some_and(|wi| avatar::BAKES.iter().any(|&(slot, _, _)| world.bake_texture(wi, slot) == Some(tex)))
+                        });
+                        if avatar::bake_slot_for(&tex).is_some() || built_skin || wearer_bake {
                             counts.0 += 1;
                         }
                     }
