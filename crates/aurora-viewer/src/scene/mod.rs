@@ -5732,6 +5732,63 @@ impl Scene {
                     }
                 }
             }
+            // One physical linkset can appear twice in the worn set —
+            // its object-cache prims (synthetic local ids) beside the
+            // live prims the region sends — and judged as two garments
+            // half its prims would miss the shell (grid validation,
+            // 2026-12-12: duplicate Right Pec / Left Wing entries with
+            // identical verdicts, one copy shelled, the other not, the
+            // body pulling through the tank on the unshelled copy).
+            // Merge entries whose roots are the same prim (same full
+            // id) under the smaller root id, before anything judges
+            // them.
+            {
+                let mut canonical: HashMap<Uuid, (Uuid, u32)> = HashMap::new();
+                let mut remap: HashMap<(Uuid, u32), (Uuid, u32)> = HashMap::new();
+                let mut keys: Vec<(Uuid, u32)> = garments.keys().copied().collect();
+                keys.sort();
+                for key in &keys {
+                    let root_full = garments[key].0.first().and_then(|&idx| {
+                        let mut root = idx;
+                        for _ in 0..64 {
+                            let o = world.objects.get(root)?;
+                            if o.parent_id == 0 {
+                                break;
+                            }
+                            match world.objects.parent_of(o) {
+                                Some(p) if !world.objects.get(p).is_some_and(|p| p.is_avatar()) => root = p,
+                                _ => break,
+                            }
+                        }
+                        world.objects.get(root).map(|o| o.full_id)
+                    });
+                    let canon = match root_full {
+                        Some(full) => *canonical.entry(full).or_insert(*key),
+                        None => *key,
+                    };
+                    remap.insert(*key, canon);
+                }
+                if remap.iter().any(|(k, c)| k != c) {
+                    let mut merged_garments: HashMap<(Uuid, u32), (Vec<usize>, Vec<Uuid>)> = HashMap::new();
+                    for (key, entry) in garments.drain() {
+                        let target = merged_garments.entry(remap[&key]).or_default();
+                        target.0.extend(entry.0);
+                        for a in entry.1 {
+                            if !target.1.contains(&a) {
+                                target.1.push(a);
+                            }
+                        }
+                    }
+                    garments = merged_garments;
+                    let mut merged_skin: HashMap<(Uuid, u32), (u32, u32)> = HashMap::new();
+                    for (key, counts) in skin_faces.drain() {
+                        let e = merged_skin.entry(remap[&key]).or_default();
+                        e.0 += counts.0;
+                        e.1 += counts.1;
+                    }
+                    skin_faces = merged_skin;
+                }
+            }
             // the wearer's own skin: a linkset whose faces mostly
             // (strictly) show a bake — their mesh body. Strict, so
             // an add-on whose aux layer is a bake face beside its own
