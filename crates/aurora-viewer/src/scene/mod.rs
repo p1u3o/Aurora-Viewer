@@ -6097,8 +6097,17 @@ impl Scene {
                         .first()
                         .and_then(|&i| world.objects.get(i))
                         .map(|o| o.full_id.to_string());
+                    let mut points: Vec<&str> = Vec::new();
+                    for &i in &garments[&key].0 {
+                        if let Some(o) = world.objects.get(i)
+                            && let Some(name) = self.avatar_lib.attach_names.get(&o.attachment_point())
+                            && !points.contains(&name.as_str())
+                        {
+                            points.push(name.as_str());
+                        }
+                    }
                     log::info!(
-                        "garment debug: avatar {} linkset {} at={} bom={} skin {}/{} slot={:?} steps={} want_mm={:.0} prims={} assets={} first={} radii joints={} range_mm={:.0}..{:.0}",
+                        "garment debug: avatar {} linkset {} at={} bom={} skin {}/{} slot={:?} steps={} want_mm={:.0} prims={} assets={} first={} radii joints={} range_mm={:.0}..{:.0} points={}",
                         key.0,
                         key.1,
                         at.unwrap_or("-"),
@@ -6113,7 +6122,8 @@ impl Scene {
                         first_full.as_deref().and_then(|f| f.get(..8)).unwrap_or("-"),
                         joints,
                         lo * 1000.0,
-                        hi * 1000.0
+                        hi * 1000.0,
+                        if points.is_empty() { "-".to_string() } else { points.join(",") }
                     );
                 }
             }
