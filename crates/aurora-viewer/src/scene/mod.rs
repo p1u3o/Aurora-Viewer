@@ -5712,6 +5712,10 @@ impl Scene {
             // standard avatar coming through the tank plainly, grid
             // validation 2026-12-12)
             let mut classic_keys: Vec<(Uuid, u32)> = Vec::new();
+            // diagnostic (`AURORA_GARMENT_DEBUG`): prims the grouping
+            // skips, by reason — a worn garment missing from the
+            // debug list below is counted in one of these
+            let (mut skip_no_rig, mut skip_face_hud, mut skip_no_owner, mut skip_invisible) = (0u32, 0u32, 0u32, 0u32);
             for (idx, g) in self.gpu.iter().enumerate() {
                 if g.is_avatar {
                     if let Some(o) = world.objects.get(idx) {
@@ -5723,11 +5727,16 @@ impl Scene {
                     }
                     continue;
                 }
-                let Some(rig) = g.rig_order else { continue };
+                let Some(rig) = g.rig_order else {
+                    skip_no_rig += 1;
+                    continue;
+                };
                 if rig.face_detail || g.hud {
+                    skip_face_hud += 1;
                     continue;
                 }
                 let (Some(owner), Some(GeomKey::Mesh { id, .. })) = (g.skeleton_owner, g.geom) else {
+                    skip_no_owner += 1;
                     continue;
                 };
                 // an invisible prim (every face blank or the invisible
@@ -5744,6 +5753,7 @@ impl Scene {
                         .all(|f| f.texture == aurora_prim::te::BLANK_TEXTURE || f.texture == avatar::IMG_INVISIBLE)
                 });
                 if invisible {
+                    skip_invisible += 1;
                     continue;
                 }
                 let entry = garments.entry((owner, rig.root)).or_default();
@@ -5783,6 +5793,18 @@ impl Scene {
                         }
                     }
                 }
+            }
+            if garment_layers::debug_log() {
+                let grouped: usize = garments.values().map(|(indices, _)| indices.len()).sum();
+                log::info!(
+                    "garment grouped: {} prims in {} garments; skipped no_rig_order={} face_or_hud={} no_owner_or_geom={} invisible={}",
+                    grouped,
+                    garments.len(),
+                    skip_no_rig,
+                    skip_face_hud,
+                    skip_no_owner,
+                    skip_invisible
+                );
             }
             // One physical linkset can appear twice in the worn set —
             // its object-cache prims (synthetic local ids and full
@@ -6070,8 +6092,13 @@ impl Scene {
                         let point = world.objects.get(i).map(|o| o.attachment_point()).filter(|&p| p != 0)?;
                         self.avatar_lib.attach_names.get(&point).map(|n| n.as_str())
                     });
+                    let first_full = garments[&key]
+                        .0
+                        .first()
+                        .and_then(|&i| world.objects.get(i))
+                        .map(|o| o.full_id.to_string());
                     log::info!(
-                        "garment debug: avatar {} linkset {} at={} bom={} skin {}/{} slot={:?} steps={} radii joints={} range_mm={:.0}..{:.0}",
+                        "garment debug: avatar {} linkset {} at={} bom={} skin {}/{} slot={:?} steps={} want_mm={:.0} prims={} assets={} first={} radii joints={} range_mm={:.0}..{:.0}",
                         key.0,
                         key.1,
                         at.unwrap_or("-"),
@@ -6080,6 +6107,10 @@ impl Scene {
                         total,
                         garment_slots.get(&key),
                         steps.get(&key).copied().unwrap_or(0),
+                        steps.get(&key).copied().unwrap_or(0) as f32 * step * 1000.0,
+                        garments[&key].0.len(),
+                        garments[&key].1.len(),
+                        first_full.as_deref().and_then(|f| f.get(..8)).unwrap_or("-"),
                         joints,
                         lo * 1000.0,
                         hi * 1000.0
