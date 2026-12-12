@@ -6528,12 +6528,16 @@ both open states and the selection count. Capture at frame 620.
   garment's depth is pushed back by the shell (12 mm by default),
   hiding both bulges and keeping the stack's order. The pendant's
   tip inside the body plate, below the tank's hem, is the outside-in
-  case: the phase-2 cancellation cancels the body plate's push-back
-  where it sits confidently inside the tank (posed radial below the
-  tank's bind radius by more than the shell plus 10 mm), so the tip
-  is clipped by the plate at its true depth again (its outside part
-  shows either way). `AURORA_GARMENT_CANCEL=0` forces the plain
-  uniform shell, where the tip shows through the pushed-back plate.
+  case: the phase-2 cancellation stands the push-back down only
+  where a vertex sits confidently inside the garment over it (posed
+  radial below that garment's bind radius by more than the shell
+  plus 20 mm at every tested joint): in this scenario it fires in
+  the upper stack (plates between the tank and jacket surfaces are
+  30 mm apart). The pendant tip is only 10 mm inside the body plate,
+  inside the margin, so its push stands and the equal push keeps it
+  occluded behind the plate (its outside part shows either way).
+  `AURORA_GARMENT_CANCEL=0` forces the plain uniform shell for
+  comparison (bulges hidden, the whole stack at pushed depth).
   A bulge showing
   with the switch on means the pair was not called (check the log for
   `garment verdict:` lines) or the shell no longer reaches the depth

@@ -454,7 +454,7 @@ fn garment_shell(rec: DrawRecord) -> f32 {
 // (every joint weighted at least a quarter, the dominant always) is
 // below that joint's outer radius (garment_radii by the record's
 // garment slot: the bind-pose radius of the garment immediately
-// over it there) by more than the shell plus 10 mm. There the
+// over it there) by more than the shell plus 20 mm. There the
 // vertex loses to the outer surface by depth either way, and
 // keeping its true depth is what stops outside-in reveals: a phone
 // sinking into trousers or a chain into a neck, within the shell
@@ -548,7 +548,7 @@ fn garment_region(rec: DrawRecord, in: VsIn) -> f32 {
             continue;
         }
         any_radius = true;
-        if (radial >= radius - (shell + 0.010)) {
+        if (radial >= radius - (shell + 0.020)) {
             deep = false;
         }
     }

@@ -77,7 +77,7 @@ pub struct GarmentStats {
 /// the radii buffer (object.wgsl uses the same count).
 pub const SECTORS: usize = 8;
 /// Vertices of one (joint, sector) before its median is trusted.
-const MIN_PER_SECTOR: u32 = 4;
+const MIN_PER_SECTOR: u32 = 8;
 
 /// The bind-space frame of joint `j`'s bone axis: direction toward
 /// the parent's rest position and two perpendiculars (e1 from the
@@ -447,6 +447,15 @@ pub fn combined(summaries: &[&GarmentStats]) -> Option<GarmentStats> {
     (!joints.is_empty()).then_some(GarmentStats { joints, sectors })
 }
 
+/// The farthest a garment surface can credibly sit from a bone axis
+/// (a flared skirt or dress at the pelvis is the extreme): beyond
+/// this a sector median is a stray prim whose bind shape sits far
+/// from the skeleton, and folding it in would cancel the inner
+/// garment's push over metres of phantom surface (grid validation,
+/// 2026-12-12: radii to 8.5 m, skin through the tank). Such sectors
+/// carry no radius; the shader falls back to the uniform push there.
+const MAX_RADIUS_M: f32 = 0.75;
+
 /// Fold one outer garment's surface into an inner garment's radii
 /// slot (`radii[joint * SECTORS + sector]`): per joint both garments
 /// share, the outer's median radius in each sector (`sectors`),
@@ -465,7 +474,7 @@ pub fn outer_radii(inner: &GarmentStats, outer: &GarmentStats, radii: &mut [f32;
             continue;
         }
         for (s, &(median, count)) in secs.iter().enumerate() {
-            if count > 0 {
+            if count > 0 && median <= MAX_RADIUS_M {
                 let idx = joint as usize * SECTORS + s;
                 radii[idx] = if radii[idx] <= 0.0 { median } else { radii[idx].min(median) };
             }
@@ -642,6 +651,31 @@ mod tests {
         let body = stats(&[(1, 0.05, 20_000), (2, 0.06, 20_000), (3, 0.05, 20_000)]);
         let bauble = stats(&[(1, 0.051, 500), (2, 0.061, 500)]);
         assert_eq!(compare_detail(&body, &bauble, &[], true, false).0, PairOrder::None);
+    }
+
+    #[test]
+    fn outer_radii_skip_stray_far_sector_medians() {
+        // a stray prim whose bind shape sits metres from the skeleton
+        // must not fold a phantom surface into the radii (grid
+        // validation, 2026-12-12: radii to 8.5 m cancelled the push
+        // everywhere and the skin came through the tank)
+        let inner = GarmentStats {
+            joints: vec![(3, 0.15, 100)],
+            sectors: Vec::new(),
+        };
+        let mut secs = [(0.0f32, 0u32); SECTORS];
+        secs[0] = (8.479, 40);
+        secs[1] = (0.20, 40);
+        secs[2] = (0.75, 40);
+        let outer = GarmentStats {
+            joints: vec![(3, 0.20, 100)],
+            sectors: vec![(3, secs)],
+        };
+        let mut radii = [0.0f32; 256 * SECTORS];
+        outer_radii(&inner, &outer, &mut radii);
+        assert_eq!(radii[3 * SECTORS], 0.0);
+        assert_eq!(radii[3 * SECTORS + 1], 0.20);
+        assert_eq!(radii[3 * SECTORS + 2], 0.75);
     }
 
     #[test]
