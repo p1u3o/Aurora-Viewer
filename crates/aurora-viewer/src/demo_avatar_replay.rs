@@ -23,6 +23,13 @@
 //! rigid and nearest-joint, so poses near the bind pose replay
 //! faithfully and extreme poses drift; the bind-pose measurements the
 //! garment verdicts use are exact either way.
+//!
+//! A glTF export (`<name>.glb`) of the same garment wins over OBJ and
+//! DAE: it carries the mesh's real skin (joint names and weights), so
+//! the replay remaps those joints by name onto the demo rig and plays
+//! the garment's own weights instead of synthesizing rigid ones. The
+//! file is in bind space (skinned prims are placed by their joints),
+//! so it needs no alignment shift.
 
 use super::*;
 use crate::scene::avatar::AvatarLibrary;
@@ -179,6 +186,88 @@ fn synthesize_skin(lib: &AvatarLibrary, model: &mut Model) {
     });
 }
 
+/// A file's own skin (a glTF export's real weights) remapped onto the
+/// demo rig by joint name, with the rig's inverse binds — the same
+/// convention as [`synthesize_skin`], so `normalize` treats both alike.
+/// A joint name the rig has not keeps its nearest rig joint by bind
+/// position.
+fn remap_skin_to_rig(lib: &AvatarLibrary, model: &mut Model) {
+    let rig = &lib.rig;
+    let Some(skin) = model.skin.clone() else { return };
+    let joint_pos = |inv: &Mat4| inv.inverse().w_axis.truncate();
+    let rig_pos: Vec<Option<Vec3>> = (0..rig.default_world_inv.len().min(256))
+        .map(|j| {
+            let p = joint_pos(&rig.default_world_inv[j]);
+            (p.is_finite() && p.length() < 10.0).then_some(p)
+        })
+        .collect();
+    let by_name: HashMap<&str, usize> = rig
+        .canonical_names
+        .iter()
+        .enumerate()
+        .filter_map(|(j, n)| rig_pos.get(j).copied().flatten().map(|_| (n.as_str(), j)))
+        .collect();
+    let file_joint = |index: usize| -> usize {
+        let name = skin.names.get(index).map(String::as_str).unwrap_or("");
+        if let Some(&j) = by_name.get(name) {
+            return j;
+        }
+        let p = skin.inverse_bind.get(index).map(&joint_pos).unwrap_or(Vec3::ZERO);
+        let mut best = 0usize;
+        let mut best_d = f32::MAX;
+        for (j, rp) in rig_pos.iter().enumerate() {
+            if let Some(rp) = rp {
+                let d = p.distance_squared(*rp);
+                if d < best_d {
+                    best_d = d;
+                    best = j;
+                }
+            }
+        }
+        best
+    };
+    let mut used: Vec<usize> = Vec::new();
+    let mut slot: HashMap<usize, u16> = HashMap::new();
+    let mut remap = vec![0usize; skin.names.len().max(1)];
+    for (i, _) in skin.names.iter().enumerate() {
+        remap[i] = file_joint(i);
+    }
+    for face in &mut model.faces {
+        for vertex in &mut face.vertices {
+            for k in 0..4 {
+                if vertex.weights[k] > 0.0 {
+                    let src = vertex.joints[k] as usize;
+                    let rig_joint = remap.get(src).copied().unwrap_or(0);
+                    let at = *slot.entry(rig_joint).or_insert_with(|| {
+                        used.push(rig_joint);
+                        (used.len() - 1) as u16
+                    });
+                    vertex.joints[k] = at;
+                }
+            }
+            if vertex.weights.iter().sum::<f32>() <= 0.0 {
+                vertex.joints = [0, 0, 0, 0];
+                vertex.weights = [1.0, 0.0, 0.0, 0.0];
+                let at = *slot.entry(0).or_insert_with(|| {
+                    used.push(0);
+                    (used.len() - 1) as u16
+                });
+                vertex.joints[0] = at;
+            }
+        }
+    }
+    if used.is_empty() {
+        used.push(0);
+    }
+    model.skin = Some(Skin {
+        names: used.iter().map(|&j| rig.canonical_names[j].clone()).collect(),
+        inverse_bind: used.iter().map(|&j| rig.default_world_inv[j]).collect(),
+        alternate_bind: Vec::new(),
+        bind_shape: Mat4::IDENTITY,
+        pelvis_offset: skin.pelvis_offset,
+    });
+}
+
 /// One exported model as a worn prim: its mesh in the scene cache and
 /// the copy that wears it. `parent` is the wearer for a linkset root
 /// and the previous prim afterwards.
@@ -194,7 +283,13 @@ fn worn_prim(
     parent: u32,
     root: bool,
 ) -> Result<ObjectUpdate, aurora_assets::AssetError> {
-    synthesize_skin(lib, &mut model);
+    // the file's own weights when it carries them (a glTF export),
+    // rigid synthesized ones otherwise
+    if model.skin.is_some() {
+        remap_skin_to_rig(lib, &mut model);
+    } else {
+        synthesize_skin(lib, &mut model);
+    }
     model.normalize()?;
     let size = model.size;
     let mut entry = (*te([0.0, 0.0, 0.0, 0.0], 0, false, 0.0)).clone();
@@ -487,6 +582,40 @@ fn parse_garment(bytes: &[u8], skeleton: &aurora_assets::Skeleton) -> Result<Vec
     let parsed = import_mesh::collada::parse_with_options(text.as_bytes(), skeleton, false, 8192)?;
     Ok(parsed.models)
 }
+/// A glTF export parsed by Aurora's own importer: models in bind
+/// space (each instance's transform applied), each with the file's
+/// skin — joint names and weights as exported. External resources
+/// (a `.gltf` with sidecar images) load from the same folder.
+fn parse_glb(bytes: &[u8], dir: &Path, skeleton: &aurora_assets::Skeleton) -> Result<Vec<Model>, aurora_assets::AssetError> {
+    let dir = dir.to_path_buf();
+    let doc = aurora_assets::import_gltf::Document::parse(bytes, |uri| {
+        let name = Path::new(uri).file_name().and_then(|n| n.to_str()).unwrap_or(uri);
+        std::fs::read(dir.join(name)).map_err(|e| aurora_assets::AssetError::invalid(format!("glTF {uri}: {e}")))
+    })?;
+    let scene = import_mesh::gltf::parse(&doc, skeleton)?;
+    for warning in &scene.warnings {
+        log::warn!("demo avatar replay: glTF: {warning}");
+    }
+    let mut models = Vec::new();
+    for inst in &scene.instances {
+        let Some(mut model) = scene.models.get(inst.model).cloned() else {
+            continue;
+        };
+        for face in &mut model.faces {
+            for vertex in &mut face.vertices {
+                vertex.position = inst.transform.transform_point3(Vec3::from_array(vertex.position)).to_array();
+                vertex.normal = inst
+                    .transform
+                    .transform_vector3(Vec3::from_array(vertex.normal))
+                    .normalize_or_zero()
+                    .to_array();
+            }
+        }
+        models.push(model);
+    }
+    Ok(models)
+}
+
 /// Each export is centred on its root prim's render position
 /// (its attachment point on the worn avatar), so the files do
 /// not share an origin with the rig, let alone each other.
@@ -605,33 +734,52 @@ pub fn tick(world: &mut crate::world::World, scene: &mut crate::scene::Scene, fr
     let mut next_local = LOCAL_BASE;
     let mut next_mesh = MESH_BASE;
     for name in FILES {
-        // An OBJ export of the same garment wins when present: its
-        // transforms are baked into the positions, unlike the DAE.
-        let obj_path = dir.join(format!("{name}.obj"));
-        let mut models = if obj_path.exists() {
-            match std::fs::read(&obj_path) {
-                Ok(bytes) => parse_obj(&String::from_utf8_lossy(&bytes)),
-                Err(e) => {
-                    log::warn!("demo avatar replay: cannot read {}: {e}", obj_path.display());
-                    continue;
-                }
+        let empty_skeleton = aurora_assets::Skeleton::default();
+        let skeleton = lib.skeleton.as_ref().unwrap_or(&empty_skeleton);
+        // A glTF export of the same garment wins: it carries the skin.
+        let glb_path = dir.join(format!("{name}.glb"));
+        let mut models: Vec<Model> = Vec::new();
+        let mut rigged = false;
+        if glb_path.exists() {
+            match std::fs::read(&glb_path) {
+                Ok(bytes) => match parse_glb(&bytes, &dir, skeleton) {
+                    Ok(parsed) if !parsed.is_empty() => {
+                        models = parsed;
+                        rigged = true;
+                    }
+                    Ok(_) => log::warn!("demo avatar replay: {name}.glb: no models, falling back"),
+                    Err(e) => log::warn!("demo avatar replay: cannot parse {name}.glb: {e}, falling back"),
+                },
+                Err(e) => log::warn!("demo avatar replay: cannot read {}: {e}, falling back", glb_path.display()),
             }
-        } else {
-            let path = dir.join(format!("{name}.dae"));
-            let Ok(bytes) = std::fs::read(&path) else {
-                log::warn!("demo avatar replay: cannot read {}", path.display());
-                continue;
+        }
+        if !rigged {
+            // An OBJ export of the same garment wins when present: its
+            // transforms are baked into the positions, unlike the DAE.
+            let obj_path = dir.join(format!("{name}.obj"));
+            models = if obj_path.exists() {
+                match std::fs::read(&obj_path) {
+                    Ok(bytes) => parse_obj(&String::from_utf8_lossy(&bytes)),
+                    Err(e) => {
+                        log::warn!("demo avatar replay: cannot read {}: {e}", obj_path.display());
+                        continue;
+                    }
+                }
+            } else {
+                let path = dir.join(format!("{name}.dae"));
+                let Ok(bytes) = std::fs::read(&path) else {
+                    log::warn!("demo avatar replay: cannot read {}", path.display());
+                    continue;
+                };
+                match parse_garment(&bytes, skeleton) {
+                    Ok(models) => models,
+                    Err(e) => {
+                        log::warn!("demo avatar replay: cannot parse {name}.dae: {e}");
+                        continue;
+                    }
+                }
             };
-            let empty_skeleton = aurora_assets::Skeleton::default();
-            let skeleton = lib.skeleton.as_ref().unwrap_or(&empty_skeleton);
-            match parse_garment(&bytes, skeleton) {
-                Ok(models) => models,
-                Err(e) => {
-                    log::warn!("demo avatar replay: cannot parse {name}.dae: {e}");
-                    continue;
-                }
-            }
-        };
+        }
         // Align the file to the rig (its origin is its root prim's
         // attachment point); a collapsed export (the body OBJ is a
         // millimetre pile at the origin) cannot align and is skipped,
@@ -642,12 +790,68 @@ pub fn tick(world: &mut crate::world::World, scene: &mut crate::scene::Scene, fr
             lo = lo.min(p);
             hi = hi.max(p);
         }
-        if (hi - lo).max_element() < 0.02 {
+        // A rigged file is already in bind space (the exporter places
+        // skinned prims by their joints, the importer converts back):
+        // no shift. A posed one (OBJ/DAE) is centred on its attachment
+        // point: align its surface to the body's surface there.
+        if (hi - lo).max_element() < if rigged { 0.002 } else { 0.02 } {
             log::warn!("demo avatar replay: {name}: collapsed export (span {hi}-{lo}), skipped");
             continue;
         }
-        let (shift, score) = align_translation(name, lib, &models);
-        log::info!("demo avatar replay: {name}: aligned by {shift} (median joint dist2 {score:.4})");
+        let shift = if rigged {
+            log::info!("demo avatar replay: {name}: bind space as exported ({lo}..{hi})");
+            // Skinned prims are placed by their joints, in bind space:
+            // keep the sane ones untouched, skip the wild (a centred
+            // skinned model would skin from a displaced bind). A prim
+            // the mesh does not rig (eyes on the head, rings) stands at
+            // its export-time world transform or in mesh-local space
+            // instead: centre such a model on the origin and align its
+            // surface to the body's, as a posed file is — unless it is
+            // absurdly large or no alignment lands it on the body.
+            let mut kept = Vec::new();
+            for mut model in models {
+                let (mut mlo, mut mhi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+                for v in model.faces.iter().flat_map(|f| &f.vertices) {
+                    let p = Vec3::from_array(v.position);
+                    mlo = mlo.min(p);
+                    mhi = mhi.max(p);
+                }
+                let centre = (mlo + mhi) * 0.5;
+                let span = (mhi - mlo).length();
+                let sane = centre.x.abs() < 1.0 && centre.y.abs() < 1.0 && (-0.5..2.2).contains(&centre.z) && span < 2.5;
+                if model.skin.is_some() {
+                    if sane {
+                        kept.push(model);
+                    } else {
+                        log::warn!("demo avatar replay: {name}: skinned model outside bind space ({mlo}..{mhi}), skipped");
+                    }
+                    continue;
+                }
+                if span >= 2.5 {
+                    log::warn!("demo avatar replay: {name}: model with absurd span {mlo}..{mhi}, skipped");
+                    continue;
+                }
+                for v in model.faces.iter_mut().flat_map(|f| &mut f.vertices) {
+                    v.position = (Vec3::from_array(v.position) - centre).to_array();
+                }
+                let (shift, score) = align_translation(name, lib, std::slice::from_ref(&model));
+                if score >= 0.0225 {
+                    log::warn!("demo avatar replay: {name}: unrigged model would not land on the body (score {score:.4}), skipped");
+                    continue;
+                }
+                log::info!("demo avatar replay: {name}: unrigged model centred and aligned by {shift} (median joint dist2 {score:.4})");
+                for v in model.faces.iter_mut().flat_map(|f| &mut f.vertices) {
+                    v.position = (Vec3::from_array(v.position) + shift).to_array();
+                }
+                kept.push(model);
+            }
+            models = kept;
+            Vec3::ZERO
+        } else {
+            let (shift, score) = align_translation(name, lib, &models);
+            log::info!("demo avatar replay: {name}: aligned by {shift} (median joint dist2 {score:.4})");
+            shift
+        };
         for model in &mut models {
             for v in model.faces.iter_mut().flat_map(|f| &mut f.vertices) {
                 v.position = (Vec3::from_array(v.position) + shift).to_array();
@@ -670,7 +874,9 @@ pub fn tick(world: &mut crate::world::World, scene: &mut crate::scene::Scene, fr
                     name: model.name.clone(),
                     submodel: model.submodel,
                     faces: chunk.to_vec(),
-                    skin: None,
+                    // a rigged file's skin rides along (remapped per
+                    // prim in worn_prim); a posed one gets synthesized
+                    skin: model.skin.clone(),
                     center: Vec3::ZERO,
                     size: Vec3::ONE,
                 };

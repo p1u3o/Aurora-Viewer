@@ -191,6 +191,7 @@ Actual grid login and teleporting are performed by the human.
 | `AURORA_SHADOWS=0..4` | Override the shadow quality, the Shadows switch with it (details below) |
 | `AURORA_BLEND_ORDER=<0..5>` | Override the order of transparent surfaces: 0 sorted (Standard), 1 to 4 exact, from fast to full, 5 stochastic |
 | `AURORA_GARMENT_OCCLUSION=0\|1`, `AURORA_GARMENT_SHELL_MM=<0..32>` | Override "Hide clothing poking through an outer garment" and its shell thickness (Graphics › Image), for that launch only |
+| `AURORA_GARMENT_CANCEL=0` | Force the plain uniform garment shell (no phase-2 outside-in cancellation), for A/B comparisons in demo and on the grid |
 | `AURORA_GARMENT_DEBUG=1` | Garment occlusion diagnostics: logs attachment point, BOM detection, slot and radii ranges per garment (`garment debug:` lines; details in the garment demo below) |
 | `AURORA_LOCAL_LIGHTS=0..64` | Overrides "Maximum nearby lights" (Graphics › Light) |
 | `AURORA_PROJECTOR_SHADOW_LIMIT=1..16` | Override the projector shadow budget (default 2) |
@@ -6151,7 +6152,7 @@ both open states and the selection count. Capture at frame 620.
 | `AURORA_DEMO_RIGGED_PROP=1` | A rigged mesh chain rezzed on a cube ahead of the start position, and the same chain worn by our avatar |
 | `AURORA_DEMO_COPLANAR_LAYERS=1` | A worn dark layer lying exactly on a worn skin, in eight strips behind our avatar; `aux`: a blended bake over an add-on's own opaque face |
 | `AURORA_DEMO_GARMENT_POKE=1` | A red shirt poking 5 mm through a blue jacket behind our avatar (`AURORA_GARMENT_OCCLUSION=1` hides the poke) |
-| `AURORA_DEMO_AVATAR_REPLAY=<folder>` | An exported outfit (OBJ preferred, else DAE) worn by our avatar, rigid-synthesized skin, aligned to the rig; `1` means `.scratch/avatar-export` |
+| `AURORA_DEMO_AVATAR_REPLAY=<folder>` | An exported outfit (glTF preferred — real skin weights — else OBJ, else DAE) worn by our avatar; `1` means `.scratch/avatar-export` |
 | `AURORA_DEMO_VEILS=<n>[,<strings>[,<gap cm>]]` | A hall hung with `n` lace curtains, some crossing the others, and glowing strings among them: order and cost of many blended layers |
 | `AURORA_DEMO_COPLANAR_DECAL=1`, `mask`, `blend` or `layers` | Two dirt strips blended over a grass face of the same static mesh, 9 m along the start view (#3059); `layers`: three blended faces on it and on one another |
 | `AURORA_DEMO_LOD_REPAIR=1`, `switch`, `field` or `worn` | A mesh with collapsed levels of detail, one with heavy levels and one whose levels have the wrong shape, as uploaded and repaired, in rows at 6.5, 10, 36 and 71 m along the start view; `switch`: the two settings go off, then on again; `field`: one dense mesh in rows from 2.5 to 14 m, through the lighter versions of its high level; `worn`: the avatars of `AURORA_DEMO_CROWD` wear a dense rigged knot, through the lighter versions of what an avatar wears |
@@ -6525,33 +6526,41 @@ both open states and the selection count. Capture at frame 620.
   them; with `AURORA_GARMENT_OCCLUSION=1` (or the Preferences switch)
   the stack order is detected from the bind poses and every shelled
   garment's depth is pushed back by the shell (12 mm by default),
-  hiding both bulges and keeping the stack's order. Known limitation,
-  visible here on purpose: under the uniform shell the pendant's tip
-  inside the body plate shows through the pushed-back body plate
-  below the tank's hem (its outside part shows either way) — the
-  outside-in case the phase-2 work will cancel. A bulge showing
+  hiding both bulges and keeping the stack's order. The pendant's
+  tip inside the body plate, below the tank's hem, is the outside-in
+  case: the phase-2 cancellation cancels the body plate's push-back
+  where it sits confidently inside the tank (posed radial below the
+  tank's bind radius by more than the shell plus 10 mm), so the tip
+  is clipped by the plate at its true depth again (its outside part
+  shows either way). `AURORA_GARMENT_CANCEL=0` forces the plain
+  uniform shell, where the tip shows through the pushed-back plate.
+  A bulge showing
   with the switch on means the pair was not called (check the log for
   `garment verdict:` lines) or the shell no longer reaches the depth
   test. `AURORA_GARMENT_DEBUG=1` logs, per worn garment, its
   attachment point, BOM (skin-face majority) detection, radii slot
   and radii ranges (`garment debug:` lines).
 - **`AURORA_DEMO_AVATAR_REPLAY=<folder>`**: an exported outfit worn by
-  our avatar (`demo_avatar_replay.rs`): the OBJ exports when present,
-  else the DAE exports, of body, head, tank, jacket, joggers, shoes
-  and rings in the folder (`1` means `.scratch/avatar-export`). The
-  exports carry no skin weights, so each vertex is bound rigidly to
-  its nearest skeleton joint, and each file is aligned to the rig by
-  translation (its origin was its root prim's attachment point;
-  attachment-point candidates in the garment's region, scored by
-  distance to our own body's surface). The body export's prims
-  collapse to a millimetre pile and are skipped, our avatar's own
-  body standing in as the inner layer; the demo body's different
-  shape makes the registration approximate (centimetres), so treat
-  the picture as indicative, not as the grid's verdicts. With
-  `AURORA_GARMENT_DEBUG=1` the log shows the same per-garment slots
-  and radii ranges the grid build computes. A glTF re-export (real
-  weights) will replace the synthesized skin and the alignment
-  search (joint names match the rig directly).
+  our avatar (`demo_avatar_replay.rs`): the glTF exports when present
+  (their real skin weights remapped by joint name onto the demo rig;
+  the file is in bind space, so no alignment shift), else the OBJ
+  exports, else the DAE exports, of body, head, tank, jacket, joggers,
+  shoes and rings in the folder (`1` means
+  `.scratch/avatar-export`). The OBJ/DAE exports carry no skin
+  weights, so each vertex is bound rigidly to its nearest skeleton
+  joint, and each file is aligned to the rig by translation (its
+  origin was its root prim's attachment point; attachment-point
+  candidates in the garment's region, scored by distance to our own
+  body's surface). The body OBJ export's prims collapse to a
+  millimetre pile and are skipped, our avatar's own body standing in
+  as the inner layer; with glTF, prims whose import lands outside
+  bind space (some head and shoe prims in the current exports) are
+  skipped with a log line, the demo avatar's own standing in. The
+  demo body's different shape makes the registration approximate
+  (centimetres where a file is posed, the wearer's own shape where
+  it is rigged), so treat the picture as indicative, not as the
+  grid's verdicts. With `AURORA_GARMENT_DEBUG=1` the log shows the
+  same per-garment slots and radii ranges the grid build computes.
 - **`AURORA_DEMO_LOD_REPAIR=1`**: one shape, a knot of 51,200 triangles on
   a round base (`demo_lod_repair.rs`), as three mesh assets with the faults
   that "Repair poor levels of detail" (Preferences › Graphics,
