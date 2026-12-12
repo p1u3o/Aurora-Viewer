@@ -183,7 +183,13 @@ fn rest_pos(rig: &Rig, cache: &mut [Option<Vec3>], j: usize) -> Option<Vec3> {
 /// shape — the space `mesh_to_faces` uploads. `None` without a skin,
 /// without weights, or without a joint worth counting.
 pub fn summarize(faces: &[MeshFace], skin: &SkinInfo, rig: &Rig) -> Option<GarmentStats> {
-    if skin.joint_names.is_empty() || skin.inverse_bind.is_empty() {
+    // No inverse binds is not a bail: such meshes skin by joint
+    // name with the same identity fallback the GPU bindings use
+    // (`Rig::skin_bind`), and the axis and rest positions here come
+    // from the rig, not the inverse binds. Bailing left those
+    // garments (some trousers) forever unjudged at steps 0, poking
+    // through at every shell setting (grid validation 2026-12-12).
+    if skin.joint_names.is_empty() {
         return None;
     }
     let mapped: Vec<usize> = skin
@@ -720,6 +726,58 @@ mod tests {
         let its_copy = one.clone();
         assert_eq!(compare(&one, &its_copy), PairOrder::None);
         assert_eq!(compare_detail(&one, &its_copy, &[], true, false).0, PairOrder::None);
+    }
+
+    #[test]
+    fn a_mesh_without_inverse_binds_still_summarizes() {
+        // a mesh whose export carries joint names but no inverse
+        // bind matrices skins by name (identity fallback, as the
+        // GPU bindings resolve it), so it must summarize too —
+        // otherwise the garment is never judged and pokes through
+        // at every shell setting (grid validation 2026-12-12: the
+        // joggers had no verdicts in any session)
+        // a two-joint rig: pelvis at the origin, its thigh child
+        // 0.4 m below (the rest positions the inverses below give)
+        let rig = Rig {
+            parent: vec![None, Some(0)],
+            local_pos: vec![Vec3::ZERO, Vec3::new(0.0, -0.4, 0.0)],
+            local_rot: vec![glam::Quat::IDENTITY, glam::Quat::IDENTITY],
+            parent_scale: vec![Vec3::ONE, Vec3::ONE],
+            scale: vec![Vec3::ONE, Vec3::ONE],
+            default_world_inv: vec![Mat4::IDENTITY, Mat4::from_translation(Vec3::new(0.0, 0.4, 0.0))],
+            order: vec![0, 1],
+            names: HashMap::from([("mPelvis".to_string(), 0), ("mThighLeft".to_string(), 1)]),
+            canonical_names: vec!["mPelvis".to_string(), "mThighLeft".to_string()],
+            pelvis: 0,
+            tag_chain: Vec::new(),
+            skin_points: HashMap::new(),
+        };
+        let (thigh, pelvis) = (1, 0);
+        let rest = |j: usize| rig.default_world_inv[j].inverse().w_axis.truncate();
+        let (a, b) = (rest(thigh), rest(pelvis));
+        let (e1, e2, _) = axis_frame((b - a).normalize());
+        let mid = (a + b) / 2.0;
+        let ring = |n: usize| {
+            let mut face = MeshFace::default();
+            for k in 0..n {
+                let t = k as f32 / n as f32 * std::f32::consts::TAU;
+                face.positions.push((mid + 0.09 * (e1 * t.cos() + e2 * t.sin())).to_array());
+                face.joints.push([0, 0, 0, 0]);
+                face.weights.push([1.0, 0.0, 0.0, 0.0]);
+            }
+            face.indices = (0..n).map(|i| i as u16).collect();
+            face
+        };
+        let skin = SkinInfo {
+            joint_names: vec!["mThighLeft".to_string()],
+            ..Default::default()
+        };
+        let stats = summarize(&[ring(16)], &skin, &rig).expect("summarizes without inverse binds");
+        assert_eq!(stats.joints.len(), 1);
+        assert_eq!(stats.joints[0].0 as usize, thigh);
+        assert!((stats.joints[0].1 - 0.09).abs() < 0.01, "median {}", stats.joints[0].1);
+        // and still none without joint names at all
+        assert!(summarize(&[ring(16)], &SkinInfo::default(), &rig).is_none());
     }
 
     #[test]
