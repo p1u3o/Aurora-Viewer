@@ -45,7 +45,7 @@
 //! the probe needing it most first (never captured by distance, then the
 //! best `update_score`): a probe's six irradiance faces, then its six
 //! radiance faces (`CapturePass`). Once every probe kept has its capture,
-//! the refresh is paced in time instead ([`REFRESH_CAPTURES_PER_SEC`]).
+//! the refresh is paced in time instead (`refresh_per_sec`).
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -97,14 +97,13 @@ const EDGE_EASE: f32 = 0.5;
 /// How fast the edge of the field comes in at most (m/s).
 const EDGE_IN_SPEED: f32 = 16.0;
 const DEFAULT_PERIOD: Duration = Duration::from_secs(2);
-/// Captures drawn per second at most once every probe kept has its capture
-/// (`next_capture`). The Legacy Viewer draws one every frame
-/// (doProbeUpdate), as Aurora did: the refresh cost a capture every frame,
-/// more often as the frame rate rose, for a scene that most of the time
-/// gives the same capture again. 60 a second refresh 5 probes a second
-/// (12 captures a probe, its irradiance and radiance passes), the Legacy
-/// Viewer's at 60 fps.
-const REFRESH_CAPTURES_PER_SEC: f32 = 60.0;
+/// Captures drawn per second by default once every probe kept has its
+/// capture (`next_capture`, `refresh_per_sec`): the pace the Legacy Viewer
+/// draws at 20 fps (doProbeUpdate, one pass a frame), common in a busy
+/// region, where the capture cost matters most. The setting
+/// (`probe_refresh`, 5 to 60 a second) chooses it; 60 a second is the
+/// Legacy Viewer's at 60 fps, 5 probes a second (12 captures a probe, its
+/// irradiance and radiance passes).
 const SCAN_PERIOD: Duration = Duration::from_millis(500);
 /// The candidate scan visits every object of the scene and of the world: it
 /// is spread over this many frames (in one frame it made a slow frame every
@@ -225,6 +224,23 @@ impl Updating {
 /// `AURORA_PROBE_SPLIT=off|alt`: a probe starting now draws one pass a
 /// frame (as by default), both together as before, or one second in two
 /// each.
+/// `AURORA_PROBE_REFRESH=<n>`: the paced refresh rate for this launch
+/// (captures a second), without changing the setting. Wider than the
+/// slider (1 to 240) so a profile can compare past both ends.
+fn refresh_env(value: Option<&str>) -> Option<f32> {
+    let v: f32 = value?.trim().parse().ok()?;
+    v.is_finite().then(|| v.clamp(1.0, 240.0))
+}
+
+/// The paced refresh rate to use: `AURORA_PROBE_REFRESH` when set, else
+/// the `probe_refresh` setting.
+pub fn refresh_rate(setting: u32) -> f32 {
+    static OVERRIDE: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    OVERRIDE
+        .get_or_init(|| refresh_env(std::env::var("AURORA_PROBE_REFRESH").ok().as_deref()))
+        .unwrap_or(setting as f32)
+}
+
 fn split_mode() -> u8 {
     match std::env::var("AURORA_PROBE_SPLIT").as_deref().map(str::trim) {
         Ok("off" | "0") => 0,
@@ -269,8 +285,10 @@ pub struct ProbeManager {
     /// default probe is drawn again and again (LLReflectionMapManager::pause).
     crossfading: bool,
     updating: Option<Updating>,
-    /// Captures the paced refresh may draw now, up to 1
-    /// ([`REFRESH_CAPTURES_PER_SEC`]).
+    /// Captures a second of the paced refresh (`refresh_rate`): the
+    /// `probe_refresh` setting, or `AURORA_PROBE_REFRESH` for this launch.
+    pub refresh_per_sec: f32,
+    /// Captures the paced refresh may draw now, up to 1.
     refresh_budget: f32,
     /// The sky has a probe ambiance: the captures have an irradiance face
     /// (the renderer's `irr_capture`); without one a probe draws both
@@ -309,6 +327,7 @@ impl Default for ProbeManager {
             capture_epoch: None,
             crossfading: false,
             updating: None,
+            refresh_per_sec: crate::settings::PROBE_REFRESH_DEFAULT as f32,
             refresh_budget: 0.0,
             irradiance: true,
             split_mode: split_mode(),
@@ -647,10 +666,11 @@ impl ProbeManager {
     /// A capture every frame while a probe kept waits for its first
     /// (arrival, teleport, a probe coming into the slots, a settings change:
     /// `refresh`), as in the Legacy Viewer; once they all have one, the
-    /// refresh goes at [`REFRESH_CAPTURES_PER_SEC`] (`dt`: time since the last
-    /// frame). A difference with the Legacy Viewer: a still scene gives the
-    /// same captures, a change shows in the probes later than at a high
-    /// frame rate, as soon as the Legacy Viewer's at 60 fps.
+    /// refresh goes at `refresh_per_sec` captures a second (`dt`: time
+    /// since the last frame). A difference with the Legacy Viewer: a still
+    /// scene gives the same captures, a change shows in the probes later
+    /// than at a high frame rate, as soon as the Legacy Viewer's pace at
+    /// the frame rate the setting matches.
     fn next_capture(&mut self, order: &[Key], eye: Vec3, now: Instant, dt: f32) -> Option<ProbeCapture> {
         // (a probe fading out past the slots is not drawn again)
         let keep = self.slots.saturating_sub(1) as usize;
@@ -666,7 +686,7 @@ impl ProbeManager {
                 .take(keep)
                 .filter_map(live)
                 .any(|p| !p.complete || p.last_update.is_none());
-        self.refresh_budget = (self.refresh_budget + dt * REFRESH_CAPTURES_PER_SEC).min(1.0);
+        self.refresh_budget = (self.refresh_budget + dt * self.refresh_per_sec).min(1.0);
         if !waiting && self.refresh_budget < 1.0 {
             return None;
         }
@@ -1129,6 +1149,8 @@ mod tests {
                 default_last: Some(start),
                 split_mode,
                 irradiance,
+                // (the pass order, not the pace: a capture every frame)
+                refresh_per_sec: 60.0,
                 ..Default::default()
             };
             // a refresh: the probe has its capture
@@ -1344,6 +1366,16 @@ mod tests {
     }
 
     #[test]
+    fn probe_refresh_env_is_wider_than_the_slider() {
+        assert_eq!(refresh_env(Some("20")), Some(20.0));
+        assert_eq!(refresh_env(Some("0")), Some(1.0));
+        assert_eq!(refresh_env(Some("999")), Some(240.0));
+        assert_eq!(refresh_env(Some("fast")), None);
+        assert_eq!(refresh_env(Some("inf")), None);
+        assert_eq!(refresh_env(None), None);
+    }
+
+    #[test]
     fn the_probe_split_alternates_by_the_second() {
         let at = |s: u64| std::time::UNIX_EPOCH + Duration::from_secs(s) + Duration::from_millis(400);
         assert!(split_now(1, at(7)) && split_now(1, at(8)));
@@ -1366,11 +1398,18 @@ mod tests {
             m.probes.insert(cell_key(x), p);
         }
         let order: Vec<Key> = (0..4).map(cell_key).collect();
-        // one second at 240 fps: 60 captures, not 240
+        // one second at 240 fps: about the default 20 captures, not 240
+        // (the budget capped at one capture wastes the overshoot past it)
         let faces = faces_over(&mut m, &order, start, 240, 1.0 / 240.0);
-        assert!((59..=60).contains(&faces), "{faces}");
-        // under 60 fps the pacing changes nothing: a capture every frame
+        assert!((17..=20).contains(&faces), "{faces}");
+        // the same second at 30 fps: a capture every other frame, the
+        // capped budget wasting the rest of each overshoot
         let later = start + Duration::from_secs(1);
+        let faces = faces_over(&mut m, &order, later, 30, 1.0 / 30.0);
+        assert!((14..=16).contains(&faces), "{faces}");
+        // at 60 captures a second, 30 fps still captures every frame
+        m.refresh_per_sec = 60.0;
+        let later = start + Duration::from_secs(2);
         assert_eq!(faces_over(&mut m, &order, later, 30, 1.0 / 30.0), 30);
     }
 

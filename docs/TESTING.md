@@ -6263,6 +6263,7 @@ both open states and the selection count. Capture at frame 620.
 | `AURORA_DEMO_FOOT_TRACES=1` | A platform of spheres under the start position (`AURORA_DEMO_POS="x,y"`), for the foot placement traces |
 | `AURORA_GROUND_FEET=0` or `1` | Aurora's foot placement for this launch, instead of the setting |
 | `AURORA_DEMO_PROBE_ROOM=<ambiance>[,box\|inner][,shiny]` | A closed room with a lamp at `AURORA_DEMO_POS="100,100"`, and a manual probe of that ambiance: a sphere crossing the floor, a box filling the room, or a box on its inner faces; `shiny` makes the room shiny |
+| `AURORA_DEMO_PROBES=1` | A yard of about 700 stacked prims, lamps and six manual probes around (108, 104), for profiling the probes' cost (`AURORA_PROBE_REFRESH`, `AURORA_PROFILE`); start at `AURORA_DEMO_POS="100,100"` |
 | `AURORA_DEMO_NEON_ROOM=1`, `closed` or `dark` | A room with a doorway, a red wall and two emissive neons, a covered porch outside, our avatar inside: the traced global illumination against `AURORA_GI=0` and `AURORA_RT_GI=0` |
 | `AURORA_DEMO_PARKED=1`, `solid`, `open`, `balls` or `slit`, then `,polished[=<roughness>]`, `,clearance=<m>`, `,frame`, `,round`, `,sheet`, `,lamps` or `,gap=<mm>` | A body the size of a parked van low over a slab, spheres hovering over it or two sheets a gap apart: the traced light, the shadows and the reflections under them |
 | `AURORA_DEMO_GEOMETRY=<mb>[,<mb per second>]` | Geometry load: meshes filling the geometry arena |
@@ -15563,6 +15564,8 @@ What the inventory must show with these scenarios:
 | `AURORA_PROBE_WALK=list`, `0`, `alt` or `check` | Reflection probes without sorting by screen tile, or check of the sort |
 | `AURORA_PROBE_FACE=exact` or `alt` | Surfaces find their reflection probes from their own position, as before (grain on a wall lying on the face of a box probe), or one second in two |
 | `AURORA_PROBE_SPLIT=off` or `alt` | A reflection probe draws a face's radiance and irradiance in the same frame, as before, or one second in two |
+| `AURORA_PROBE_REFRESH=<n>` | Reflection probe refresh rate for this launch, in captures a second (1 to 240), instead of the probe_refresh setting |
+| `AURORA_PROBE_LEVEL=<0-3>` | Reflection probe level for this launch (0 sky only, 1 manual, 2 manual + terrain, 3 full scene), instead of the setting |
 | `AURORA_BLEND_EARLY_DISCARD=0` or `alt` | Invisible fragments of transparent faces lit before being discarded |
 | `AURORA_LEGACY_GLARE=0` | Transparent legacy materials without their glare (wet and shine layers invisible), as before #3259 |
 | `AURORA_BLEND_FACE_RANK=0` | Blended faces of one object lying on one another without their face order in the exact and stochastic orders, as before |
@@ -17036,8 +17039,9 @@ What the inventory must show with these scenarios:
   its six radiance faces (`CapturePass`, scene/probes.rs). Each pass
   draws everything within 64 m of the probe; drawn together, a face
   cost about 0.7 ms of GPU in a busy region (1.3 ms with the probe's
-  shadow map), a frame in three. The refresh stays at 60 captures a
-  second: 5 probes a second, the Legacy Viewer's at 60 fps. A probe's
+  shadow map), a frame in three. The refresh is paced in time at the
+  `probe_refresh` setting (20 captures a second by default, the Legacy
+  Viewer's at 20 fps; the slider takes 5 to 60). A probe's
   first capture (arrival, teleport, a probe coming in on a walk) draws
   both passes together, ready in six frames as before, and so does the
   default probe (sky and terrain only).
@@ -17046,6 +17050,19 @@ What the inventory must show with these scenarios:
   - `alt`: `off` one second in two (chosen when a probe starts). With
     `AURORA_PROFILE=1`, the `probe captures:` lines compare the
     variants (Profiling).
+- **`AURORA_PROBE_REFRESH=<n>`**: the paced refresh rate of the kept
+  reflection probes, in captures a second, for this launch only (1 to
+  240, wider than the probe_refresh slider's 5 to 60). It changes
+  nothing else: a probe's first capture (arrival, teleport, a settings
+  change) still draws a face every frame, and the mirrors are drawn
+  every frame as before. With `AURORA_PROFILE=1`, compare the `g_probe`
+  part of the `perf summary` lines at, for example, 60, 20 and 5 in the
+  same place (Profiling). `AURORA_PROBE_LEVEL=3` likewise forces the
+  probe level for this launch, so a profile need not change the shared
+  setting. Demo: `AURORA_DEMO_PROBES=1` with
+  `AURORA_DEMO_POS="100,100"` is a yard built to make the probes cost:
+  about 700 stacked prims, ten lamps and six manual probes. Let the
+  first captures finish (they are not paced) before reading the lines.
 - **`AURORA_LIGHT_TILES=0|alt|check`**: by default, a lit fragment only
   walks the local lights that cover at once its screen column, its row and
   its depth slice (32 of each; sets computed each frame on the render
