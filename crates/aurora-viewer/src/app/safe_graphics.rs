@@ -96,6 +96,24 @@ fn recognition(settings: &crate::settings::Settings, legacy_backup: bool) -> Opt
     }
 }
 
+/// Whether the kept settings are the live safe-graphics ones: still
+/// on Potato, nothing restored or set back by hand since. A backup
+/// kept after a restore (see `safe_graphics_choice`) awaits only the
+/// next start's check; it does not prove the safe graphics are still
+/// on, so a recovery backs up the settings as they are now instead of
+/// keeping that spent file.
+fn backup_is_active(settings: &crate::settings::Settings, kept: bool, legacy_backup: bool) -> bool {
+    kept && recognition(settings, legacy_backup) == Some(Preset::Potato)
+}
+
+/// Whether restoring the kept settings at `path` would change nothing:
+/// they are the settings already on. The profile was Potato before the
+/// safe graphics, or a restore of Potato has just landed and its save
+/// is the one on disk; either way the way back has nothing to offer.
+fn backup_restores_nothing(settings: &crate::settings::Settings, path: &std::path::Path) -> bool {
+    read_backup(path).is_some_and(|values| Values::read(settings) == values)
+}
+
 impl App {
     pub(super) fn safe_graphics_at_start(&mut self) {
         let trouble = crate::crash::take_gpu_trouble();
@@ -111,6 +129,12 @@ impl App {
                 Err(e) => log::warn!("{FILE} not removed ({e})"),
             }
             kept = false;
+        } else if kept && level == Some(Preset::Potato) && backup_restores_nothing(&self.settings, &path) {
+            match std::fs::remove_file(&path) {
+                Ok(()) => log::info!("safe graphics already the settings on disk: the settings kept aside dropped"),
+                Err(e) => log::warn!("{FILE} not removed ({e})"),
+            }
+            kept = false;
         }
         let demo = std::env::var_os("AURORA_DEMO").and_then(|_| std::env::var("AURORA_DEMO_SAFE_GRAPHICS").ok());
         self.login_form.safe_graphics = at_start(trouble, kept, demo.as_deref());
@@ -119,9 +143,15 @@ impl App {
     /// A second GPU loss within a few minutes (gpu_recovery.rs): the Potato
     /// level, the settings before kept aside as the login card's choice does,
     /// so it offers them back. Settings already kept aside stay as they are
-    /// (the first ones are the user's).
+    /// only while the safe graphics are still on (the first ones are the
+    /// user's); a backup kept after a restore is spent, and the settings
+    /// as they are now are kept instead, through the choice below.
     pub(super) fn safe_graphics_after_losses(&mut self) {
-        if backup_path().exists() || Preset::matching(&self.settings) == Some(Preset::Potato) {
+        let path = backup_path();
+        let kept = path.exists();
+        if backup_is_active(&self.settings, kept, kept && backup_predates_probe_refresh(&path))
+            || Preset::matching(&self.settings) == Some(Preset::Potato)
+        {
             Preset::Potato.apply(&mut self.settings);
             self.settings.save();
             log::info!("safe graphics on after GPU losses (settings kept aside already)");
@@ -324,5 +354,54 @@ mod tests {
         assert!(left_by_hand(true, recognition(&settings, false)));
         assert!(left_by_hand(true, recognition(&settings, true)));
         assert_eq!(at_start(false, false, None), None);
+    }
+
+    /// A backup kept after a restore does not prove the safe graphics
+    /// are still on: only a profile still on Potato keeps the first
+    /// kept settings, so a recovery after a restore (and a change
+    /// since, High here) backs up the settings as they are now.
+    #[test]
+    fn a_kept_backup_is_only_active_while_still_on_potato() {
+        let mut settings = crate::settings::Settings::default();
+        Preset::Potato.apply(&mut settings);
+        assert!(backup_is_active(&settings, true, false));
+        assert!(backup_is_active(&settings, true, true));
+        assert!(!backup_is_active(&settings, false, false));
+        // a profile of then, its refresh read as the default: active
+        // against a backup of then, not against one of now
+        settings.probe_refresh = crate::settings::PROBE_REFRESH_DEFAULT;
+        assert!(backup_is_active(&settings, true, true));
+        assert!(!backup_is_active(&settings, true, false));
+        // restored and set to High since: the kept file is spent
+        Preset::High.apply(&mut settings);
+        assert!(!backup_is_active(&settings, true, false));
+        assert!(!backup_is_active(&settings, true, true));
+        // Potato again but the refresh set by hand since: spent too
+        Preset::Potato.apply(&mut settings);
+        settings.probe_refresh = 30;
+        assert!(!backup_is_active(&settings, true, true));
+    }
+
+    /// A kept backup holding the settings already on offers no way
+    /// back: the profile was Potato before the safe graphics, or a
+    /// restore of Potato has just landed. Anything else restores.
+    #[test]
+    fn a_backup_that_restores_nothing_is_spent() {
+        let mut settings = crate::settings::Settings::default();
+        Preset::Potato.apply(&mut settings);
+        let dir = std::env::temp_dir().join(format!("aurora-safe-graphics-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join(FILE);
+        // nothing kept aside, or kept aside unreadable: restores nothing
+        assert!(!backup_restores_nothing(&settings, &path));
+        std::fs::write(&path, b"not json").unwrap();
+        assert!(!backup_restores_nothing(&settings, &path));
+        // the settings already on: restoring changes nothing
+        std::fs::write(&path, serde_json::to_vec(&Values::read(&settings)).unwrap()).unwrap();
+        assert!(backup_restores_nothing(&settings, &path));
+        // one field since: a restore would put it back
+        settings.draw_distance += 1.0;
+        assert!(!backup_restores_nothing(&settings, &path));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
