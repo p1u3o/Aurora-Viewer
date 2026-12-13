@@ -15420,7 +15420,7 @@ What the inventory must show with these scenarios:
 | `AURORA_PROBE_SPLIT=off` or `alt` | A reflection probe draws a face's radiance and irradiance in the same frame, as before, or one second in two |
 | `AURORA_PROBE_REFRESH=<n>` | Reflection probe refresh rate for this launch, in captures a second (1 to 240), instead of the probe_refresh setting |
 | `AURORA_PROBE_LEVEL=<0-3>` | Reflection probe level for this launch (0 sky only, 1 manual, 2 manual + terrain, 3 full scene), instead of the setting |
-| `AURORA_PROBE_MIN_INTERVAL=<seconds>` | Minimum interval between two captures of the same completed reflection probe for this launch (0 to 60, 2 by default) |
+| `AURORA_PROBE_MIN_INTERVAL=<seconds>` | Minimum interval between two captures of the same completed reflection probe for this launch (0 to 60, 2 by default; the default sky probe keeps its own 2 s) |
 | `AURORA_BLEND_EARLY_DISCARD=0` or `alt` | Invisible fragments of transparent faces lit before being discarded |
 | `AURORA_LEGACY_GLARE=0` | Transparent legacy materials without their glare (wet and shine layers invisible), as before #3259 |
 | `AURORA_BLEND_FACE_RANK=0` | Blended faces of one object lying on one another without their face order in the exact and stochastic orders, as before |
@@ -16895,7 +16895,7 @@ What the inventory must show with these scenarios:
     `AURORA_PROFILE=1`, the `probe captures:` lines compare the
     variants (Profiling).
 - **`AURORA_PROBE_REFRESH=<n>`**: the paced refresh rate of the kept
-  reflection probes, in captures a second, for this launch only (1 to
+  reflection probes, in face captures a second, for this launch only (1 to
   240, wider than the probe_refresh slider's 5 to 60). It changes
   nothing else: a probe's first capture (arrival, teleport, a settings
   change) still draws a face every frame, and the mirrors are drawn
@@ -16906,6 +16906,8 @@ What the inventory must show with these scenarios:
   setting. A completed probe is also not captured again until
   `AURORA_PROBE_MIN_INTERVAL` seconds passed since its last capture
   (2 by default); a probe waiting for its first capture is not paced.
+  The default (sky) probe is not covered: it keeps its fixed 2 second
+  period whatever the override.
   Demo: `AURORA_DEMO_PROBES=1` with
   `AURORA_DEMO_POS="100,100"` is a yard built to make the probes cost:
   about 700 stacked prims, ten lamps and six manual probes. Let the
