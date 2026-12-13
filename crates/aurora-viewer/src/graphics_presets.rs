@@ -131,6 +131,7 @@ impl Preset {
                 ssr: false,
                 reflection_probes: 0,
                 probe_count: 8,
+                probe_refresh: 5,
                 antialiasing: 0,
                 blend_order: 0,
                 anisotropy: 1,
@@ -164,6 +165,7 @@ impl Preset {
                 ssr: false,
                 reflection_probes: 0,
                 probe_count: 32,
+                probe_refresh: 10,
                 antialiasing: 0,
                 blend_order: 0,
                 anisotropy: 1,
@@ -196,6 +198,7 @@ impl Preset {
                 ssr: false,
                 reflection_probes: 1,
                 probe_count: 64,
+                probe_refresh: 20,
                 antialiasing: 1,
                 blend_order: 4,
                 anisotropy: 8,
@@ -230,6 +233,7 @@ impl Preset {
                 ssr: false,
                 reflection_probes: 2,
                 probe_count: 128,
+                probe_refresh: 30,
                 antialiasing: 6,
                 blend_order: 4,
                 anisotropy: 8,
@@ -248,6 +252,8 @@ impl Preset {
             Preset::Deluxe => Values {
                 effects: Effects::DELUXE,
                 projector_shadows: true,
+                // the Legacy Viewer's pace at 60 fps: Deluxe holds nothing back
+                probe_refresh: 60,
                 ..Preset::High.values()
             },
         }
@@ -432,6 +438,8 @@ pub(crate) fn deluxe_v45() -> Values {
         ssr: false,
         reflection_probes: 3,
         probe_count: 256,
+        // (files of then hold no probe refresh: the default it reads as)
+        probe_refresh: crate::settings::PROBE_REFRESH_DEFAULT,
         antialiasing: 6,
         blend_order: 4,
         anisotropy: 16,
@@ -491,6 +499,8 @@ pub(crate) fn high_v20() -> Values {
     Values {
         gtao_quality: 1,
         effects: Effects::OFF,
+        // (files of then hold no probe refresh: the default it reads as)
+        probe_refresh: crate::settings::PROBE_REFRESH_DEFAULT,
         ..Preset::High.values()
     }
 }
@@ -501,6 +511,8 @@ pub(crate) fn medium_v20() -> Values {
         ssao: 0,
         ao_method: 0,
         gtao_quality: 2,
+        // (files of then hold no probe refresh: the default it reads as)
+        probe_refresh: crate::settings::PROBE_REFRESH_DEFAULT,
         ..Preset::Medium.values()
     }
 }
@@ -812,6 +824,11 @@ pub struct Values {
     pub ssr: bool,
     pub reflection_probes: u8,
     pub probe_count: u32,
+    /// `Settings::probe_refresh`: 5 in Potato, 10 in Low, 20 in Medium, 30
+    /// in High, 60 in Deluxe (a backup or a saved preset written before it
+    /// holds none: 20, the default then).
+    #[serde(default = "probe_refresh_default")]
+    pub probe_refresh: u32,
     pub antialiasing: u8,
     /// `Settings::blend_order`: the sorted order in Potato and Low, the exact
     /// one at its finest above (a backup or a saved preset written before
@@ -859,6 +876,10 @@ pub(crate) const BLEND_ORDER_STOCHASTIC: u8 = 5;
 
 fn blend_order_full() -> u8 {
     BLEND_ORDER_FULL
+}
+
+fn probe_refresh_default() -> u32 {
+    crate::settings::PROBE_REFRESH_DEFAULT
 }
 
 /// The method behind a `Settings::blend_order`, as the preferences show it:
@@ -1001,6 +1022,7 @@ impl Values {
             ssr: s.ssr,
             reflection_probes: s.reflection_probes,
             probe_count: s.probe_count,
+            probe_refresh: s.probe_refresh,
             antialiasing: s.antialiasing,
             blend_order: s.blend_order,
             anisotropy: s.anisotropy,
@@ -1044,6 +1066,9 @@ impl Values {
         s.ssr = self.ssr;
         s.reflection_probes = self.reflection_probes;
         s.probe_count = self.probe_count;
+        s.probe_refresh = self
+            .probe_refresh
+            .clamp(crate::settings::PROBE_REFRESH_MIN, crate::settings::PROBE_REFRESH_MAX);
         s.antialiasing = self.antialiasing;
         s.blend_order = self.blend_order;
         s.anisotropy = self.anisotropy;
@@ -1180,6 +1205,29 @@ mod tests {
             assert_eq!(Preset::matching(&s), Some(preset), "{preset:?}");
             assert_eq!(s.shadows, s.shadow_quality > 0);
         }
+    }
+
+    #[test]
+    fn each_level_sets_its_probe_refresh_rate() {
+        for (preset, rate) in [
+            (Preset::Potato, 5),
+            (Preset::Low, 10),
+            (Preset::Medium, 20),
+            (Preset::High, 30),
+            (Preset::Deluxe, 60),
+        ] {
+            let mut s = Settings::default();
+            preset.apply(&mut s);
+            assert_eq!(s.probe_refresh, rate, "{preset:?}");
+            assert_eq!(Preset::matching(&s), Some(preset), "{preset:?}");
+        }
+        // a saved preset written before the rate holds none: 20, the default
+        let mut v = Preset::High.values();
+        v.probe_refresh = crate::settings::PROBE_REFRESH_DEFAULT;
+        let json = serde_json::to_string(&v).expect("a values");
+        let json = json.replace(&format!("\"probe_refresh\":{},", crate::settings::PROBE_REFRESH_DEFAULT), "");
+        let back: Values = serde_json::from_str(&json).expect("the old values");
+        assert_eq!(back.probe_refresh, crate::settings::PROBE_REFRESH_DEFAULT);
     }
 
     #[test]
@@ -1584,6 +1632,7 @@ mod tests {
             Values {
                 effects: Effects::DELUXE,
                 projector_shadows: true,
+                probe_refresh: 60,
                 ..Preset::High.values()
             }
         );
@@ -1654,6 +1703,7 @@ mod tests {
         s.ray_tracing = RayTracingSettings { enabled: false, ..all };
         assert_eq!(Preset::matching(&s), None);
         s.projector_shadows = false;
+        s.probe_refresh = Preset::High.values().probe_refresh;
         assert_eq!(Preset::matching(&s), Some(Preset::High));
         s.projector_shadows = true;
         for changed in [
@@ -1667,6 +1717,7 @@ mod tests {
             assert_eq!(Preset::matching(&s), None, "{changed:?}");
         }
         s.ray_tracing = all;
+        s.probe_refresh = Preset::Deluxe.values().probe_refresh;
         assert_eq!(Preset::matching(&s), Some(Preset::Deluxe));
         // a saved profile and the safe graphics' backup keep it, and one
         // written before it reads as off
