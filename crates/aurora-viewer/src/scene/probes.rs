@@ -102,12 +102,12 @@ const DEFAULT_PERIOD: Duration = Duration::from_secs(2);
 /// recapture the same probe again and again for the same picture.
 const MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 /// Captures drawn per second by default once every probe kept has its
-/// capture (`next_capture`, `refresh_per_sec`): the pace the Legacy Viewer
-/// draws at 20 fps (doProbeUpdate, one pass a frame), common in a busy
-/// region, where the capture cost matters most. The setting
+/// capture (`next_capture`, `refresh_per_sec`): the pace the Second Life
+/// viewer draws at 20 fps (doProbeUpdate, one pass a frame), common in a
+/// busy region, where the capture cost matters most. The setting
 /// (`probe_refresh`, 5 to 60 a second) chooses it; 60 a second is the
-/// Legacy Viewer's at 60 fps, 5 probes a second (12 captures a probe, its
-/// irradiance and radiance passes).
+/// Second Life viewer's at 60 fps, 5 probes a second (12 captures a
+/// probe, its irradiance and radiance passes).
 const SCAN_PERIOD: Duration = Duration::from_millis(500);
 /// The candidate scan visits every object of the scene and of the world: it
 /// is spread over this many frames (in one frame it made a slow frame every
@@ -702,14 +702,14 @@ impl ProbeManager {
     ///
     /// A capture every frame while a probe kept waits for its first
     /// (arrival, teleport, a probe coming into the slots, a settings change:
-    /// `refresh`), as in the Legacy Viewer; once they all have one, the
-    /// refresh goes at `refresh_per_sec` captures a second (`dt`: time
+    /// `refresh`), as in the Second Life viewer; once they all have one,
+    /// the refresh goes at `refresh_per_sec` captures a second (`dt`: time
     /// since the last frame), and a probe that has its capture is not
     /// captured again until `min_interval` passed since its last one. A
-    /// difference with the Legacy Viewer: a still
-    /// scene gives the same captures, a change shows in the probes later
-    /// than at a high frame rate, as soon as the Legacy Viewer's pace at
-    /// the frame rate the setting matches.
+    /// difference with the Second Life viewer: a still scene gives the
+    /// same captures, a change shows in the probes later than at a high
+    /// frame rate, as soon as the Second Life viewer's pace at the frame
+    /// rate the setting matches.
     fn next_capture(&mut self, order: &[Key], eye: Vec3, now: Instant, dt: f32) -> Option<ProbeCapture> {
         // (a probe fading out past the slots is not drawn again)
         let keep = self.slots.saturating_sub(1) as usize;

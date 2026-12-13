@@ -697,7 +697,7 @@ pub const FPS_LIMIT_MAX: u32 = 360;
 pub const PROBE_RANGE_MIN: f32 = 32.0;
 /// The reflection probes' refresh rate range (captures a second): the slider
 /// of Preferences › Graphics (`probe_refresh`). The default is the pace the
-/// Legacy Viewer draws at 20 fps, common in a busy region, where the
+/// Second Life viewer draws at 20 fps, common in a busy region, where the
 /// capture cost matters most.
 pub const PROBE_REFRESH_MIN: u32 = 5;
 pub const PROBE_REFRESH_MAX: u32 = 60;

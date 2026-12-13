@@ -252,7 +252,7 @@ impl Preset {
             Preset::Deluxe => Values {
                 effects: Effects::DELUXE,
                 projector_shadows: true,
-                // the Legacy Viewer's pace at 60 fps: Deluxe holds nothing back
+                // the Second Life viewer's pace at 60 fps: Deluxe holds nothing back
                 probe_refresh: 60,
                 ..Preset::High.values()
             },
