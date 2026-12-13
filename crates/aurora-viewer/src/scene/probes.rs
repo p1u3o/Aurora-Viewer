@@ -255,6 +255,19 @@ pub fn refresh_rate(setting: u32) -> f32 {
         .unwrap_or(setting as f32)
 }
 
+/// `AURORA_PROBE_LEVEL=<0..3>`: the probe level for this launch, without
+/// changing the shared setting (a profile of the probes must not change
+/// it for the next viewers). Read once, like `AURORA_PROBE_REFRESH`:
+/// the frame loop asks for it every frame.
+pub fn level_override() -> Option<u8> {
+    static OVERRIDE: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| level_env(std::env::var("AURORA_PROBE_LEVEL").ok().as_deref()))
+}
+
+fn level_env(value: Option<&str>) -> Option<u8> {
+    value?.trim().parse::<u8>().ok().map(|v| v.min(3))
+}
+
 fn split_mode() -> u8 {
     match std::env::var("AURORA_PROBE_SPLIT").as_deref().map(str::trim) {
         Ok("off" | "0") => 0,
@@ -305,7 +318,9 @@ pub struct ProbeManager {
     /// How long a completed probe waits before it may be captured again
     /// (`AURORA_PROBE_MIN_INTERVAL`, 2 s by default).
     pub min_interval: Duration,
-    /// Captures the paced refresh may draw now, up to 1.
+    /// Captures the paced refresh may draw now, up to 2: the cap bounds
+    /// the burst after a hitch, and below it the remainder is kept, so
+    /// the pace is the setting's at any frame rate.
     refresh_budget: f32,
     /// The sky has a probe ambiance: the captures have an irradiance face
     /// (the renderer's `irr_capture`); without one a probe draws both
@@ -706,7 +721,7 @@ impl ProbeManager {
                 .take(keep)
                 .filter_map(live)
                 .any(|p| !p.complete || p.last_update.is_none());
-        self.refresh_budget = (self.refresh_budget + dt * self.refresh_per_sec).min(1.0);
+        self.refresh_budget = (self.refresh_budget + dt * self.refresh_per_sec).min(2.0);
         if !waiting && self.refresh_budget < 1.0 {
             return None;
         }
@@ -1437,6 +1452,16 @@ mod tests {
     }
 
     #[test]
+    fn probe_level_env_parses_and_clamps() {
+        assert_eq!(level_env(Some("3")), Some(3));
+        assert_eq!(level_env(Some("0")), Some(0));
+        assert_eq!(level_env(Some("9")), Some(3));
+        assert_eq!(level_env(Some("full")), None);
+        assert_eq!(level_env(Some("-1")), None);
+        assert_eq!(level_env(None), None);
+    }
+
+    #[test]
     fn probe_refresh_env_is_wider_than_the_slider() {
         assert_eq!(refresh_env(Some("20")), Some(20.0));
         assert_eq!(refresh_env(Some("0")), Some(1.0));
@@ -1472,14 +1497,13 @@ mod tests {
         }
         let order: Vec<Key> = (0..4).map(cell_key).collect();
         // one second at 240 fps: about the default 20 captures, not 240
-        // (the budget capped at one capture wastes the overshoot past it)
         let faces = faces_over(&mut m, &order, start, 240, 1.0 / 240.0);
-        assert!((17..=20).contains(&faces), "{faces}");
-        // the same second at 30 fps: a capture every other frame, the
-        // capped budget wasting the rest of each overshoot
+        assert!((19..=20).contains(&faces), "{faces}");
+        // the same second at 30 fps: the budget's remainder is kept, so
+        // the pace is still the setting's, not a capture every other frame
         let later = start + Duration::from_secs(1);
         let faces = faces_over(&mut m, &order, later, 30, 1.0 / 30.0);
-        assert!((14..=16).contains(&faces), "{faces}");
+        assert!((19..=20).contains(&faces), "{faces}");
         // at 60 captures a second, 30 fps still captures every frame
         m.refresh_per_sec = 60.0;
         let later = start + Duration::from_secs(2);
