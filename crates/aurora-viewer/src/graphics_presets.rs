@@ -327,6 +327,23 @@ impl Preset {
     }
 }
 
+/// Whether the profile is exactly Potato apart from the probe refresh:
+/// a profile saved before the refresh was a setting holds none and
+/// reads as the default (20), which is not Potato's 5, so `matching`
+/// misses it. Used where that miss would lose something (the safe
+/// graphics kept aside, app/safe_graphics.rs); an ordinary older
+/// profile keeps the default and shows as custom until its level is
+/// applied again.
+pub(crate) fn is_potato_apart_from_probe_refresh(s: &Settings) -> bool {
+    let potato = Preset::Potato.values();
+    Values {
+        probe_refresh: potato.probe_refresh,
+        ..Values::read(s)
+    }
+    .as_shown()
+        == potato.as_shown()
+}
+
 /// The Legacy Viewer's Mac "MidHigh" default: indra/newview/featuretable_mac.txt,
 /// the list of GPU class 3, at which `LLFeatureManager::loadGPUClass`
 /// (indra/newview/llfeaturemanager.cpp) caps Apple GPUs ("high throughput,

@@ -61,11 +61,39 @@ pub(super) fn at_start(trouble: bool, kept: bool, demo: Option<&str>) -> Option<
     }
 }
 
+/// Whether the settings kept aside were saved before the probe refresh
+/// was a setting (the file holds no `probe_refresh`). Such a profile
+/// reads as the default refresh, not Potato's, so `Preset::matching`
+/// no longer recognizes the safe graphics and the kept settings would
+/// be dropped as a hand edit (see `recognition`).
+fn backup_predates_probe_refresh(path: &std::path::Path) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|v| v.as_object().map(|o| !o.contains_key("probe_refresh")))
+        .unwrap_or(false)
+}
+
 /// Settings are kept aside, but the level is no longer Potato: the user set
 /// their graphics back by hand in Preferences (#3631). The way back has
 /// nothing left to offer, and would replace what they chose since.
 fn left_by_hand(kept: bool, level: Option<Preset>) -> bool {
     kept && level != Some(Preset::Potato)
+}
+
+/// The level to recognize the safe graphics by: a backup saved before
+/// the probe refresh was a setting keeps recognizing an untouched
+/// Potato profile, whose refresh reads as the default; a backup of now
+/// recognizes by `Preset::matching`, so a hand edit of the refresh
+/// still counts as the user's own.
+fn recognition(settings: &crate::settings::Settings, legacy_backup: bool) -> Option<Preset> {
+    if legacy_backup && crate::graphics_presets::is_potato_apart_from_probe_refresh(settings) {
+        Some(Preset::Potato)
+    } else {
+        Preset::matching(settings)
+    }
 }
 
 impl App {
@@ -76,7 +104,8 @@ impl App {
         }
         let path = backup_path();
         let mut kept = path.exists();
-        if left_by_hand(kept, Preset::matching(&self.settings)) {
+        let level = recognition(&self.settings, kept && backup_predates_probe_refresh(&path));
+        if left_by_hand(kept, level) {
             match std::fs::remove_file(&path) {
                 Ok(()) => log::info!("safe graphics left by hand: the settings kept aside dropped"),
                 Err(e) => log::warn!("{FILE} not removed ({e})"),
@@ -179,6 +208,36 @@ mod tests {
         assert!(!left_by_hand(false, Preset::matching(&settings)), "nothing kept aside");
         // new trouble still offers the safe graphics
         assert_eq!(at_start(true, false, None), Some(SafeGraphics::Offer));
+    }
+
+    #[test]
+    fn a_profile_saved_before_the_probe_refresh_is_still_the_safe_graphics() {
+        // Potato applied by an older build: no probe refresh saved, so it
+        // loads as the default (20), which `matching` no longer calls
+        // Potato. Against a backup of then the safe graphics are still
+        // recognized and the kept settings stay; against a backup of
+        // now the same profile counts as edited by hand.
+        let mut settings = crate::settings::Settings::default();
+        Preset::Potato.apply(&mut settings);
+        settings.probe_refresh = crate::settings::PROBE_REFRESH_DEFAULT;
+        assert_eq!(Preset::matching(&settings), None);
+        assert_eq!(recognition(&settings, true), Some(Preset::Potato));
+        assert!(!left_by_hand(true, recognition(&settings, true)));
+        assert!(left_by_hand(true, recognition(&settings, false)));
+        // a genuine other edit is not Potato either way
+        settings.draw_distance += 1.0;
+        assert_eq!(recognition(&settings, true), None);
+        // the backup of then holds no probe_refresh; one of now does
+        let dir = std::env::temp_dir().join(format!("aurora-safe-graphics-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join(FILE);
+        std::fs::write(&path, br#"{"draw_distance": 64.0}"#).unwrap();
+        assert!(backup_predates_probe_refresh(&path));
+        std::fs::write(&path, br#"{"probe_refresh": 5}"#).unwrap();
+        assert!(!backup_predates_probe_refresh(&path));
+        std::fs::write(&path, b"not json").unwrap();
+        assert!(!backup_predates_probe_refresh(&path));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
