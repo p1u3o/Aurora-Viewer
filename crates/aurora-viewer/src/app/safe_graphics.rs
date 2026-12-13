@@ -224,6 +224,12 @@ mod tests {
         assert_eq!(recognition(&settings, true), Some(Preset::Potato));
         assert!(!left_by_hand(true, recognition(&settings, true)));
         assert!(left_by_hand(true, recognition(&settings, false)));
+        // only the inherited default qualifies: a refresh set since is
+        // the user's edit, even against a backup of then
+        settings.probe_refresh = 30;
+        assert_eq!(recognition(&settings, true), None);
+        assert!(left_by_hand(true, recognition(&settings, true)));
+        settings.probe_refresh = crate::settings::PROBE_REFRESH_DEFAULT;
         // a genuine other edit is not Potato either way
         settings.draw_distance += 1.0;
         assert_eq!(recognition(&settings, true), None);

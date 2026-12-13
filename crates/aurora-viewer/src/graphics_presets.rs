@@ -333,8 +333,13 @@ impl Preset {
 /// misses it. Used where that miss would lose something (the safe
 /// graphics kept aside, app/safe_graphics.rs); an ordinary older
 /// profile keeps the default and shows as custom until its level is
-/// applied again.
+/// applied again. Only the inherited default qualifies: a refresh the
+/// user set since (the setting saved by a build that has it) is their
+/// edit, and recognizing Potato anyway would lose it on Restore.
 pub(crate) fn is_potato_apart_from_probe_refresh(s: &Settings) -> bool {
+    if s.probe_refresh != crate::settings::PROBE_REFRESH_DEFAULT {
+        return false;
+    }
     let potato = Preset::Potato.values();
     Values {
         probe_refresh: potato.probe_refresh,
