@@ -158,12 +158,32 @@ impl App {
                 return;
             }
             Choice::Restore => {
-                if let Some(values) = read_backup(&path) {
+                // The card was checked at start, but Preferences stays
+                // reachable behind it: an edit since (the refresh rate
+                // included) is the user's own, and restoring would
+                // silently replace it. Recheck here, as at start; a
+                // refused restore still saves below, with the settings
+                // as they are now, never with the kept ones.
+                let kept = path.exists();
+                if left_by_hand(kept, recognition(&self.settings, kept && backup_predates_probe_refresh(&path))) {
+                    let _ = std::fs::remove_file(&path);
+                    log::info!("safe graphics left by hand since the card: the settings kept aside dropped, nothing restored");
+                    self.login_form.safe_graphics = None;
+                } else if let Some(values) = read_backup(&path) {
                     values.write(&mut self.settings);
                     log::info!("graphics settings restored from {FILE}");
+                    // The kept file stays until the next start: the save
+                    // below runs on a thread, and deleting the file now
+                    // would lose the way back if that save never lands.
+                    // At the next start the same check drops it once the
+                    // restored settings are on disk; while Potato still
+                    // is, the card offers them again.
+                    self.login_form.safe_graphics = None;
+                } else {
+                    // nothing readable to restore: drop the kept file
+                    let _ = std::fs::remove_file(&path);
+                    self.login_form.safe_graphics = None;
                 }
-                let _ = std::fs::remove_file(&path);
-                self.login_form.safe_graphics = None;
             }
             Choice::Stay => {
                 let _ = std::fs::remove_file(&path);
@@ -263,5 +283,46 @@ mod tests {
         std::fs::write(&path, b"{\"draw_distance\": \"far\"}").unwrap();
         assert_eq!(read_backup(&path), None);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Preferences stays reachable behind the card, so an edit between
+    /// the start check and Restore counts at Restore too: a refresh set
+    /// by hand since the card refuses it, against a backup of now and
+    /// of then alike, while the untouched Potato profile restores.
+    #[test]
+    fn an_edit_since_the_card_refuses_the_restore() {
+        let mut settings = crate::settings::Settings::default();
+        Preset::Potato.apply(&mut settings);
+        assert!(!left_by_hand(true, recognition(&settings, false)));
+        assert!(!left_by_hand(true, recognition(&settings, true)));
+        settings.probe_refresh = 30;
+        assert!(left_by_hand(true, recognition(&settings, false)));
+        assert!(left_by_hand(true, recognition(&settings, true)));
+        // only the inherited default qualifies against a backup of then
+        settings.probe_refresh = crate::settings::PROBE_REFRESH_DEFAULT;
+        assert!(!left_by_hand(true, recognition(&settings, true)));
+        assert!(left_by_hand(true, recognition(&settings, false)));
+        // any other preset field changed since: refused either way
+        settings.draw_distance += 1.0;
+        assert!(left_by_hand(true, recognition(&settings, false)));
+        assert!(left_by_hand(true, recognition(&settings, true)));
+    }
+
+    /// A restore keeps the kept file until the next start: if the save
+    /// never lands and Potato is still on disk, the start check keeps
+    /// it and the card offers the way back again; once the restored
+    /// settings are on disk, the same check drops it.
+    #[test]
+    fn a_restore_keeps_the_kept_file_until_the_next_start() {
+        let mut settings = crate::settings::Settings::default();
+        Preset::Deluxe.apply(&mut settings);
+        let before = Values::read(&settings);
+        Preset::Potato.apply(&mut settings);
+        assert!(!left_by_hand(true, recognition(&settings, false)));
+        assert_eq!(at_start(false, true, None), Some(SafeGraphics::Active));
+        before.write(&mut settings);
+        assert!(left_by_hand(true, recognition(&settings, false)));
+        assert!(left_by_hand(true, recognition(&settings, true)));
+        assert_eq!(at_start(false, false, None), None);
     }
 }
