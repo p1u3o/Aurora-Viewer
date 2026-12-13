@@ -14371,6 +14371,7 @@ impl App {
         } else {
             aurora_render::ProbeFrame::default()
         };
+        t_part = self.scene.parts.lap(Part::ParamsProbes, t_part);
         let photo_shadows = self.photo_shadows();
         // Aurora Weather: the Weather window's clean-up button: the
         // footprints and the snow on avatars go now, the renderer's memory
@@ -14757,6 +14758,7 @@ impl App {
             fp.debris = None;
             fp.rain_look.aurora = [0.0; 4];
         }
+        t_part = self.scene.parts.lap(Part::ParamsFrame, t_part);
         // a photo's look, or the live view's in the photo mode
         let focus = fp.dof.as_ref().map(|d| d.focus);
         self.snapshots.look_focus = focus;
@@ -14774,7 +14776,7 @@ impl App {
             Some(_) => None,
             None => self.look_thumbs_request((w, h), focus),
         };
-        self.scene.parts.lap(Part::ParamsProbes, t_part);
+        self.scene.parts.lap(Part::ParamsLook, t_part);
 
         self.frame_profile.lap(Lap::Params);
         // ---- UI

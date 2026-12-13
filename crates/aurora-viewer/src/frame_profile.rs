@@ -206,9 +206,16 @@ pub enum Part {
     ParamsPartList,
     /// Local lights nearest to the camera.
     ParamsLights,
-    /// Reflection probes (candidate scan, slots, face to capture), then
-    /// the frame parameters put together.
+    /// Reflection probes (candidate scan, slots, face to capture).
     ParamsProbes,
+    /// The frame parameters put together: photo and sun shadows, the
+    /// weather's look, debris, fog and clouds, far terrain, the snow
+    /// on avatars and the feet in lying snow.
+    ParamsFrame,
+    /// The look of the frame and its pictures: the live view's colours
+    /// or the photo's, the world's filters, the filters catalogue's
+    /// thumbnails, the depth of field's focus.
+    ParamsLook,
     /// `Scene::update_loading`: avatars still loading, their clouds and
     /// progress bars (`Extras`).
     ExtrasLoading,
@@ -257,7 +264,7 @@ pub enum Part {
 }
 
 impl Part {
-    pub const ALL: [Part; 45] = [
+    pub const ALL: [Part; 47] = [
         Part::Fetched,
         Part::Geometry,
         Part::Decoded,
@@ -284,6 +291,8 @@ impl Part {
         Part::ParamsPartList,
         Part::ParamsLights,
         Part::ParamsProbes,
+        Part::ParamsFrame,
+        Part::ParamsLook,
         Part::ExtrasLoading,
         Part::ExtrasRez,
         Part::ExtrasLodFades,
@@ -343,6 +352,8 @@ impl Part {
             Part::ParamsPartList => "part_list",
             Part::ParamsLights => "lights",
             Part::ParamsProbes => "probes",
+            Part::ParamsFrame => "frame",
+            Part::ParamsLook => "look",
             Part::ExtrasLoading => "loading",
             Part::ExtrasRez => "rez",
             Part::ExtrasLodFades => "lod_fades",
