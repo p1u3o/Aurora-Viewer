@@ -15420,6 +15420,7 @@ What the inventory must show with these scenarios:
 | `AURORA_PROBE_SPLIT=off` or `alt` | A reflection probe draws a face's radiance and irradiance in the same frame, as before, or one second in two |
 | `AURORA_PROBE_REFRESH=<n>` | Reflection probe refresh rate for this launch, in captures a second (1 to 240), instead of the probe_refresh setting |
 | `AURORA_PROBE_LEVEL=<0-3>` | Reflection probe level for this launch (0 sky only, 1 manual, 2 manual + terrain, 3 full scene), instead of the setting |
+| `AURORA_PROBE_MIN_INTERVAL=<seconds>` | Minimum interval between two captures of the same completed reflection probe for this launch (0 to 60, 2 by default) |
 | `AURORA_BLEND_EARLY_DISCARD=0` or `alt` | Invisible fragments of transparent faces lit before being discarded |
 | `AURORA_LEGACY_GLARE=0` | Transparent legacy materials without their glare (wet and shine layers invisible), as before #3259 |
 | `AURORA_BLEND_FACE_RANK=0` | Blended faces of one object lying on one another without their face order in the exact and stochastic orders, as before |
@@ -16902,7 +16903,10 @@ What the inventory must show with these scenarios:
   part of the `perf summary` lines at, for example, 60, 20 and 5 in the
   same place (Profiling). `AURORA_PROBE_LEVEL=3` likewise forces the
   probe level for this launch, so a profile need not change the shared
-  setting. Demo: `AURORA_DEMO_PROBES=1` with
+  setting. A completed probe is also not captured again until
+  `AURORA_PROBE_MIN_INTERVAL` seconds passed since its last capture
+  (2 by default); a probe waiting for its first capture is not paced.
+  Demo: `AURORA_DEMO_PROBES=1` with
   `AURORA_DEMO_POS="100,100"` is a yard built to make the probes cost:
   about 700 stacked prims, ten lamps and six manual probes. Let the
   first captures finish (they are not paced) before reading the lines.

@@ -95,6 +95,10 @@ const EDGE_EASE: f32 = 0.5;
 /// How fast the edge of the field comes in at most (m/s).
 const EDGE_IN_SPEED: f32 = 16.0;
 const DEFAULT_PERIOD: Duration = Duration::from_secs(2);
+/// How long a completed probe waits before it may be captured again
+/// (`min_interval`): with few probes kept, the paced rate alone would
+/// recapture the same probe again and again for the same picture.
+const MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 /// Captures drawn per second by default once every probe kept has its
 /// capture (`next_capture`, `refresh_per_sec`): the pace the Legacy Viewer
 /// draws at 20 fps (doProbeUpdate, one pass a frame), common in a busy
@@ -230,6 +234,16 @@ fn refresh_env(value: Option<&str>) -> Option<f32> {
     v.is_finite().then(|| v.clamp(1.0, 240.0))
 }
 
+/// `AURORA_PROBE_MIN_INTERVAL=<seconds>`: the minimum interval between
+/// two captures of the same probe for this launch (0 to 60), without
+/// changing the default.
+fn min_interval_env(value: Option<&str>) -> Duration {
+    value
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|s| s.is_finite())
+        .map_or(MIN_REFRESH_INTERVAL, |s| Duration::from_secs_f32(s.clamp(0.0, 60.0)))
+}
+
 /// The paced refresh rate to use: `AURORA_PROBE_REFRESH` when set, else
 /// the `probe_refresh` setting.
 pub fn refresh_rate(setting: u32) -> f32 {
@@ -272,6 +286,9 @@ pub struct ProbeManager {
     /// Captures a second of the paced refresh (`refresh_rate`): the
     /// `probe_refresh` setting, or `AURORA_PROBE_REFRESH` for this launch.
     pub refresh_per_sec: f32,
+    /// How long a completed probe waits before it may be captured again
+    /// (`AURORA_PROBE_MIN_INTERVAL`, 2 s by default).
+    pub min_interval: Duration,
     /// Captures the paced refresh may draw now, up to 1.
     refresh_budget: f32,
     /// The sky has a probe ambiance: the captures have an irradiance face
@@ -306,6 +323,7 @@ impl Default for ProbeManager {
             default_last: None,
             updating: None,
             refresh_per_sec: crate::settings::PROBE_REFRESH_DEFAULT as f32,
+            min_interval: min_interval_env(std::env::var("AURORA_PROBE_MIN_INTERVAL").ok().as_deref()),
             refresh_budget: 0.0,
             irradiance: true,
             split_mode: split_mode(),
@@ -595,7 +613,9 @@ impl ProbeManager {
     /// (arrival, teleport, a probe coming into the slots, a settings change:
     /// `refresh`), as in the Legacy Viewer; once they all have one, the
     /// refresh goes at `refresh_per_sec` captures a second (`dt`: time
-    /// since the last frame). A difference with the Legacy Viewer: a still
+    /// since the last frame), and a probe that has its capture is not
+    /// captured again until `min_interval` passed since its last one. A
+    /// difference with the Legacy Viewer: a still
     /// scene gives the same captures, a change shows in the probes later
     /// than at a high frame rate, as soon as the Legacy Viewer's pace at
     /// the frame rate the setting matches.
@@ -643,7 +663,11 @@ impl ProbeManager {
             let candidate = order
                 .iter()
                 .take(keep)
-                .filter(|k| self.probes.get(k).is_some_and(|p| p.slot.is_some() && p.retired.is_none()))
+                .filter(|k| {
+                    self.probes.get(k).is_some_and(|p| {
+                        p.slot.is_some() && p.retired.is_none() && p.last_update.is_none_or(|t| now.duration_since(t) >= self.min_interval)
+                    })
+                })
                 .min_by(|a, b| {
                     let (pa, pb) = (&self.probes[a], &self.probes[b]);
                     capture_order((pa.last_update, pa.distance), (pb.last_update, pb.distance), now)
@@ -1061,6 +1085,7 @@ mod tests {
                 irradiance,
                 // (the pass order, not the pace: a capture every frame)
                 refresh_per_sec: 60.0,
+                min_interval: Duration::ZERO,
                 ..Default::default()
             };
             // a refresh: the probe has its capture
@@ -1132,6 +1157,48 @@ mod tests {
     }
 
     #[test]
+    fn a_completed_probe_waits_out_its_minimum_interval() {
+        let start = Instant::now();
+        let mut m = ProbeManager {
+            default_complete: true,
+            // (the default probe is not the one measured here)
+            default_last: Some(start),
+            refresh_per_sec: 240.0,
+            min_interval: Duration::from_secs(2),
+            ..Default::default()
+        };
+        let mut p = cell_probe(Vec3::ZERO, 8.0, true);
+        p.slot = Some(1);
+        p.last_update = Some(start);
+        m.probes.insert(cell_key(0), p);
+        let order = [cell_key(0)];
+        // a whole second at a pace that allows a capture every frame: none
+        assert_eq!(faces_over(&mut m, &order, start, 240, 1.0 / 240.0), 0);
+        // two seconds after its capture the same probe is taken again, and
+        // the default probe (due after the same two seconds) goes first
+        let at = start + Duration::from_secs(2);
+        let mut got = None;
+        for _ in 0..6 {
+            got = m.next_capture(&order, Vec3::ZERO, at, 1.0 / 30.0);
+        }
+        assert_eq!(got.map(|c| c.slot), Some(0));
+        // the default probe done, the local one is captured at once: the
+        // interval counts from its own last capture, not the default's
+        let c = m.next_capture(&order, Vec3::ZERO, at, 1.0 / 30.0).expect("the local probe");
+        assert_eq!(c.slot, 1);
+    }
+
+    #[test]
+    fn probe_min_interval_env_parses_and_clamps() {
+        assert_eq!(min_interval_env(Some("2")), Duration::from_secs(2));
+        assert_eq!(min_interval_env(Some("0")), Duration::ZERO);
+        assert_eq!(min_interval_env(Some("999")), Duration::from_secs(60));
+        assert_eq!(min_interval_env(Some("slow")), MIN_REFRESH_INTERVAL);
+        assert_eq!(min_interval_env(Some("inf")), MIN_REFRESH_INTERVAL);
+        assert_eq!(min_interval_env(None), MIN_REFRESH_INTERVAL);
+    }
+
+    #[test]
     fn probe_refresh_env_is_wider_than_the_slider() {
         assert_eq!(refresh_env(Some("20")), Some(20.0));
         assert_eq!(refresh_env(Some("0")), Some(1.0));
@@ -1155,6 +1222,8 @@ mod tests {
         let mut m = ProbeManager {
             default_complete: true,
             default_last: Some(start),
+            // (the global pace alone; the minimum interval has its test)
+            min_interval: Duration::ZERO,
             ..Default::default()
         };
         for x in 0..4 {
