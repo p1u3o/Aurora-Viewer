@@ -536,9 +536,13 @@ impl ProbeManager {
                     p.fade -= dt;
                 }
                 if leaving && (p.kind != 0.0 || !p.complete || p.fade <= 0.0) {
-                    // free the cube index of distant probes
+                    // free the cube index of distant probes; its capture
+                    // time goes with the cube: the probe shows nothing
+                    // until it is captured again, so the minimum interval
+                    // must not hold that capture back when it returns
                     p.slot = None;
                     p.complete = false;
+                    p.last_update = None;
                     p.fade = 0.0;
                 } else if let Some(s) = p.slot
                     && let Some(u) = used.get_mut(s as usize)
@@ -1534,6 +1538,49 @@ mod tests {
         assert_eq!(weights[2], (-1.0, 1.0));
         assert_eq!(weights[0].0, 0.0);
         assert!(weights[0].1 > 0.0 && weights[0].1 <= 1.0, "{weights:?}");
+    }
+
+    #[test]
+    fn a_probe_that_lost_its_cube_is_captured_again_at_once() {
+        // past the kept probes, a manual probe loses its cube at once:
+        // it shows nothing until captured again, so coming back within
+        // the minimum interval must not wait it out
+        let world = World::new(Arc::new(crate::scene::avatar::AvatarLibrary::load()));
+        let scene = Scene::new(std::path::PathBuf::new(), world.avatar_lib.clone());
+        let now = Instant::now();
+        let mut m = ProbeManager {
+            slots: 3,
+            default_complete: true,
+            default_last: Some(now),
+            last_scan: Some(now),
+            min_interval: Duration::from_secs(60),
+            split_mode: 1,
+            ..Default::default()
+        };
+        let manual = Key::Object(Uuid::from_u128(7));
+        // two completed automatic probes nearer the eye than the manual
+        // one: with three slots the manual one is past the kept two
+        for (x, k) in [(2.0, cell_key(10)), (4.0, cell_key(11))] {
+            let mut p = cell_probe(Vec3::new(x, 0.0, 0.0), 1.0, true);
+            p.last_update = Some(now);
+            m.probes.insert(k, p);
+        }
+        let mut p = cell_probe(Vec3::new(50.0, 0.0, 0.0), 1.0, true);
+        p.kind = 1.0;
+        p.slot = Some(1);
+        p.last_update = Some(now);
+        m.probes.insert(manual, p);
+        m.update(&scene, &world, Vec3::ZERO, 0.0, now);
+        let p = &m.probes[&manual];
+        assert!(p.slot.is_none() && !p.complete && p.last_update.is_none());
+        // back within the interval, the nearer probes now far past it:
+        // captured at once, the interval counts only probes that kept
+        // their capture
+        m.probes.get_mut(&manual).expect("the manual probe").origin.x = 1.0;
+        m.probes.get_mut(&cell_key(10)).expect("near").origin.x = 400.0;
+        m.probes.get_mut(&cell_key(11)).expect("near").origin.x = 401.0;
+        let frame = m.update(&scene, &world, Vec3::ZERO, 0.0, now + Duration::from_millis(400));
+        assert!(frame.capture.is_some(), "the returning probe waits out the interval");
     }
 
     #[test]
