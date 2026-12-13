@@ -1403,6 +1403,24 @@ fn reflections_and_water(cx: &mut Cx) {
                 .changed()
             },
         );
+        cx.row(
+            tr!("ui-options-probe-refresh"),
+            tr!("ui-options-probe-refresh-help"),
+            &field!(probe_refresh),
+            |ui, s| {
+                ui.add(
+                    egui::Slider::new(
+                        &mut s.probe_refresh,
+                        crate::settings::PROBE_REFRESH_MIN..=crate::settings::PROBE_REFRESH_MAX,
+                    )
+                    .custom_parser(aurora_i18n::parse_number)
+                    .step_by(5.0)
+                    .suffix(" /s")
+                    .trailing_fill(true),
+                )
+                .changed()
+            },
+        );
     });
     // Aurora's own water effects, experimental and off by default
     cx.group(tr!("ui-options-aurora-water"), |cx| {
