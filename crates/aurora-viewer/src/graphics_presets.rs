@@ -630,6 +630,10 @@ pub(crate) fn upgrade_physics_detail(s: &mut Settings) {
             max_texture_resolution: level.max_texture_resolution,
             tree_lod_factor: level.tree_lod_factor,
             local_light_count: level.local_light_count,
+            // (files of then hold no probe refresh: left aside, as the
+            // lights are below, so the default it reads as cannot keep a
+            // Potato or Low profile from matching its level)
+            probe_refresh: level.probe_refresh,
             ..Values::read(s)
         };
         if current.as_shown() == level.as_shown() {
@@ -652,6 +656,7 @@ pub(crate) fn upgrade_hdr_emissive(s: &mut Settings) {
             max_texture_resolution: level.max_texture_resolution,
             tree_lod_factor: level.tree_lod_factor,
             local_light_count: level.local_light_count,
+            probe_refresh: level.probe_refresh,
             ..Values::read(s)
         };
         if current.as_shown() == level.as_shown() {
@@ -672,6 +677,7 @@ pub(crate) fn upgrade_max_texture_resolution(s: &mut Settings) {
             max_texture_resolution: level.max_texture_resolution,
             tree_lod_factor: level.tree_lod_factor,
             local_light_count: level.local_light_count,
+            probe_refresh: level.probe_refresh,
             ..Values::read(s)
         };
         if current.as_shown() == level.as_shown() {
@@ -691,6 +697,7 @@ pub(crate) fn upgrade_tree_detail(s: &mut Settings) {
         let current = Values {
             tree_lod_factor: level.tree_lod_factor,
             local_light_count: level.local_light_count,
+            probe_refresh: level.probe_refresh,
             ..Values::read(s)
         };
         if current.as_shown() == level.as_shown() {
@@ -708,6 +715,7 @@ pub(crate) fn upgrade_local_light_count(s: &mut Settings) {
     let level = Preset::Potato.values();
     let current = Values {
         local_light_count: level.local_light_count,
+        probe_refresh: level.probe_refresh,
         ..Values::read(s)
     };
     if current.as_shown() == level.as_shown() {
@@ -724,6 +732,7 @@ pub(crate) fn upgrade_blend_order(s: &mut Settings) {
         let level = level.values();
         let current = Values {
             blend_order: level.blend_order,
+            probe_refresh: level.probe_refresh,
             ..Values::read(s)
         };
         current.as_shown() == level.as_shown()
@@ -1507,6 +1516,41 @@ mod tests {
         odd.local_light_count = 256;
         odd.write(&mut s);
         assert_eq!(s.local_light_count, ALL_LIGHTS);
+    }
+
+    #[test]
+    fn an_older_file_without_the_probe_refresh_still_migrates() {
+        // a file written before the probe refresh was a setting holds
+        // none: it reads as the default (20), which is neither Potato's
+        // nor Low's. The historical upgrades leave the field aside, so
+        // the profile still matches its level; the loaded setting keeps
+        // the default (the upgrades never write it).
+        let fixture = |preset: Preset| {
+            let mut json = serde_json::to_value(preset.values()).expect("values serialize");
+            json.as_object_mut().expect("an object").remove("probe_refresh");
+            let read: Values = serde_json::from_value(json).expect("file without the field");
+            assert_eq!(read.probe_refresh, crate::settings::PROBE_REFRESH_DEFAULT);
+            let mut s = Settings::default();
+            read.write(&mut s);
+            s
+        };
+        // version 37 on Potato: every light, the blend order of now
+        let mut s = fixture(Preset::Potato);
+        assert_eq!(s.probe_refresh, crate::settings::PROBE_REFRESH_DEFAULT);
+        s.local_light_count = ALL_LIGHTS;
+        upgrade_local_light_count(&mut s);
+        assert_eq!(s.local_light_count, 8);
+        assert_eq!(s.probe_refresh, crate::settings::PROBE_REFRESH_DEFAULT);
+        let mut s = fixture(Preset::Potato);
+        upgrade_blend_order(&mut s);
+        assert_eq!(s.blend_order, 0);
+        assert_eq!(s.probe_refresh, crate::settings::PROBE_REFRESH_DEFAULT);
+        // and on Low, through the earlier upgrades
+        let mut s = fixture(Preset::Low);
+        s.avatar_physics_detail = 1.0;
+        upgrade_physics_detail(&mut s);
+        assert_eq!(s.avatar_physics_detail, Preset::Low.values().avatar_physics_detail);
+        assert_eq!(s.probe_refresh, crate::settings::PROBE_REFRESH_DEFAULT);
     }
 
     #[test]
