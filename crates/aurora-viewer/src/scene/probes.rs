@@ -949,9 +949,13 @@ impl ProbeManager {
                 // as in the Legacy Viewer. An automatic one keeps showing its
                 // capture until the new one replaces it (`refresh`), its
                 // first in line: objects entering a large cell would else
-                // send a wide area to the default probe at each scan.
+                // send a wide area to the default probe at each scan. Its
+                // capture time is kept too: cleared, it would look never
+                // captured, and every scan a vehicle crossing shifts the
+                // cell bounds would recapture it at once, past both the
+                // paced refresh and the minimum interval.
                 p.complete = old.complete && (!moved || p.kind == 0.0);
-                p.last_update = if moved { None } else { old.last_update };
+                p.last_update = if moved && p.kind != 0.0 { None } else { old.last_update };
                 p.fade = if p.complete { old.fade } else { 0.0 };
             }
             next.insert(k, p);
@@ -1576,17 +1580,59 @@ mod tests {
             p.fade = 1.0;
             p.last_update = Some(now);
         }
-        // its bounds move: still shown, and first in line for a new capture
+        // its bounds move: still shown, and its capture time kept, so the
+        // paced refresh and the minimum interval still govern it
         m.commit(pass(&[(a, cell(40.0, 60.0))]), &world, now);
         let p = &m.probes[&ka];
         assert!(p.complete && p.fade == 1.0 && p.retired.is_none() && p.slot == Some(3));
-        assert!(p.last_update.is_none());
+        assert_eq!(p.last_update, Some(now));
         // gone from the scan: retired, not dropped; found again: back
         m.commit(pass(&[(b, cell(40.0, 60.0))]), &world, now);
         assert_eq!(m.probes[&ka].retired, Some(now));
         assert!(!m.probes[&Key::Cell(b.0, b.1)].complete);
         m.commit(pass(&[(a, cell(40.0, 60.0))]), &world, now);
         assert!(m.probes[&ka].retired.is_none() && m.probes[&ka].complete);
+    }
+
+    #[test]
+    fn a_moved_automatic_cell_waits_out_the_minimum_interval() {
+        let world = World::new(Arc::new(crate::scene::avatar::AvatarLibrary::load()));
+        let now = Instant::now();
+        let mut m = ProbeManager {
+            refresh_per_sec: 240.0,
+            min_interval: Duration::from_secs(2),
+            ..Default::default()
+        };
+        let cell = |lo: f32, hi: f32| (Vec3::splat(lo), Vec3::splat(hi));
+        let pass = |cells: &[((u8, IVec3), (Vec3, Vec3))]| ScanPass {
+            cells: cells.iter().copied().collect(),
+            ..Default::default()
+        };
+        let a = (0u8, IVec3::ZERO);
+        m.commit(pass(&[(a, cell(40.0, 50.0))]), &world, now);
+        let ka = Key::Cell(a.0, a.1);
+        {
+            let p = m.probes.get_mut(&ka).expect("probe");
+            p.complete = true;
+            p.slot = Some(3);
+            p.fade = 1.0;
+            p.last_update = Some(now);
+        }
+        // the cell moves a second later (a vehicle crossing it): the
+        // capture and its time both stay
+        m.commit(pass(&[(a, cell(40.0, 60.0))]), &world, now + Duration::from_secs(1));
+        assert_eq!(m.probes[&ka].last_update, Some(now));
+        assert!(m.probes[&ka].complete);
+        // inside the minimum interval: no capture, budget notwithstanding
+        m.default_complete = true;
+        m.default_last = Some(now + Duration::from_secs(1));
+        let order = [ka];
+        assert!(m.next_capture(&order, Vec3::ZERO, now + Duration::from_secs(1), 1.0).is_none());
+        // once due, it is captured again (the default probe is not due)
+        let c = m
+            .next_capture(&order, Vec3::ZERO, now + Duration::from_secs(2), 1.0)
+            .expect("the moved cell, due");
+        assert_eq!(c.slot, 3);
     }
 
     #[test]
