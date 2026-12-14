@@ -1420,7 +1420,7 @@ fn reflections_and_water(cx: &mut Cx) {
                     )
                     .custom_parser(aurora_i18n::parse_number)
                     .step_by(5.0)
-                    .suffix(" /s")
+                    .suffix(tr!("ui-options-probe-refresh-suffix"))
                     .trailing_fill(true),
                 )
                 .changed()

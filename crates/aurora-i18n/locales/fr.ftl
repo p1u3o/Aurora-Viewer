@@ -6270,7 +6270,8 @@ ui-options-probe-count = Nombre de sondes
 ui-options-probe-range = Portée des sondes
 ui-options-probe-range-help = Jusqu’où autour de vous la scène reçoit des sondes de réflexion, dans la distance d’affichage (plus loin ne coûte pas plus de mémoire vidéo)
 ui-options-probe-refresh = Actualisation des sondes
-ui-options-probe-refresh-help-2 = Fréquence de recapture des faces des sondes de réflexion autour de vous, en captures de faces par seconde. Une sonde demande six captures (douze avec les passes séparées) : à 20 par seconde, environ trois sondes sont actualisées par seconde, moins de deux avec les passes séparées. Les sondes qui entrent dans le champ sont capturées aussitôt, quel que soit le taux. Plus bas économise du temps graphique ; les reflets se mettent à jour moins souvent.
+ui-options-probe-refresh-help-2 = Fréquence de recapture des faces des sondes de réflexion autour de vous, en captures de faces par seconde. Une sonde demande six captures (douze avec les passes séparées) : à 20 par seconde, environ trois sondes par seconde quand il y en a assez de conservées, moins de deux avec les passes séparées. Une sonde terminée n'est en outre actualisée qu'une fois toutes les deux secondes au plus, donc une seule sonde ne peut atteindre ce taux. Les sondes qui entrent dans le champ sont capturées aussitôt, quel que soit le taux. Plus bas économise du temps graphique ; les reflets se mettent à jour moins souvent.
+ui-options-probe-refresh-suffix = { " /s" }
 ui-options-maximum-pages-videos-loaded-at-once-plugininstancestotal = Nombre maximal de pages / vidéos chargées en même temps (PluginInstancesTotal)
 ui-options-maximum-particles-0-disabled = Nombre maximal de particules (0 = désactivées)
 ui-options-names = Noms
