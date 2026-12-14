@@ -723,6 +723,12 @@ pub struct App {
     ime_preedit: bool,
     screen: Screen,
     login_form: LoginForm,
+    /// The backup this session kept after a Restore (its values): only
+    /// that copy may automatic recovery replace (app/safe_graphics.rs).
+    safe_spent_backup: Option<crate::graphics_presets::Values>,
+    /// A safe-graphics backup being published on a worker; Potato
+    /// applies when it lands (app/safe_graphics.rs).
+    pending_safe_backup: Option<safe_graphics::PendingSafeBackup>,
     // Bug report form (disabled, see main.rs):
     // bug_report: ui::bug_report::BugReportUi,
     login_progress: Option<(String, f32)>,
@@ -2424,6 +2430,8 @@ impl App {
             ime_preedit: false,
             screen: Screen::Login,
             login_form: LoginForm::default(),
+            safe_spent_backup: None,
+            pending_safe_backup: None,
             // Bug report form (disabled, see main.rs):
             // bug_report: Default::default(),
             login_progress: None,
@@ -18402,6 +18410,7 @@ impl App {
     }
 
     fn handle_actions(&mut self, mut a: UiActions, event_loop: &ActiveEventLoop) {
+        self.poll_safe_backup();
         if let Some(action) = a.exit {
             self.confirm_exit(action);
             return;

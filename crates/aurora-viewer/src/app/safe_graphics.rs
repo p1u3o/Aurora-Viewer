@@ -112,6 +112,20 @@ fn backup_is_active(settings: &crate::settings::Settings, kept: bool, legacy_bac
     kept && recognition(settings, legacy_backup) == Some(Preset::Potato)
 }
 
+/// Whether the file on disk is still the spent copy this session kept
+/// after a Restore: automatic recovery may replace only its own, never
+/// a copy another viewer sharing this profile published since.
+fn spent_owned(spent: Option<&Values>, on_disk: Option<&Values>) -> bool {
+    matches!((spent, on_disk), (Some(a), Some(b)) if a == b)
+}
+
+/// A backup being published on a worker: Potato applies when it lands
+/// (`finish_safe_backup`), so the frame thread never waits on the disk.
+pub(super) struct PendingSafeBackup {
+    rx: std::sync::mpsc::Receiver<std::io::Result<()>>,
+    automatic: bool,
+}
+
 /// Whether restoring the kept settings at `path` would change nothing:
 /// they are the settings already on. The profile was Potato before the
 /// safe graphics, or a restore of Potato has just landed and its save
@@ -167,43 +181,109 @@ impl App {
             log::info!("safe graphics on after GPU losses (settings kept aside already)");
             return;
         }
-        self.safe_graphics_choice(Choice::Use);
+        if kept && !spent_owned(self.safe_spent_backup.as_ref(), read_backup(&path).as_ref()) {
+            // a copy this session did not keep after a Restore: another
+            // viewer sharing this profile may still need it, so it stays
+            Preset::Potato.apply(&mut self.settings);
+            self.settings.save();
+            log::info!("safe graphics on after GPU losses (settings kept aside already)");
+            return;
+        }
+        self.begin_safe_backup(true);
+    }
+
+    /// Keep the settings as they are now aside, then switch to Potato:
+    /// already on the safe graphics, the kept copy stays as it is. The
+    /// publish runs on a worker (a flush, and a rename another program
+    /// may refuse for a while, are not frame work); Potato applies in
+    /// `finish_safe_backup` when it lands.
+    fn begin_safe_backup(&mut self, automatic: bool) {
+        if self.pending_safe_backup.is_some() {
+            return;
+        }
+        let path = backup_path();
+        let kept = path.exists();
+        if backup_is_active(&self.settings, kept, kept && backup_predates_probe_refresh(&path)) {
+            Preset::Potato.apply(&mut self.settings);
+            log::info!("safe graphics on: Potato level, the settings before kept aside already");
+            self.login_form.safe_graphics = Some(SafeGraphics::Active);
+            self.settings.save();
+            self.snapshots.settings_changed = true;
+            return;
+        }
+        // the user's values as they would be saved, not a temporary
+        // holder's (photo quality, Autotune, steps)
+        let before = Values::read(&self.settings.to_saved());
+        match serde_json::to_vec_pretty(&before).map_err(std::io::Error::other) {
+            Ok(bytes) => {
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    // published whole or not at all: replacing the copy
+                    // already there must not damage it on a failed write
+                    let _ = tx.send(crate::atomic_file::write(&path, &bytes));
+                });
+                self.pending_safe_backup = Some(PendingSafeBackup { rx, automatic });
+            }
+            Err(e) => self.finish_safe_backup(automatic, Err(e)),
+        }
+    }
+
+    /// A landed publication: Potato on, the settings saved. A failed
+    /// one refuses the switch on the card, as before; on automatic
+    /// recovery the switch happens anyway (the copy kept is whole,
+    /// only stale), because recovery failing to lower the load is worse.
+    fn finish_safe_backup(&mut self, automatic: bool, result: std::io::Result<()>) {
+        match result {
+            Ok(()) => {
+                Preset::Potato.apply(&mut self.settings);
+                self.safe_spent_backup = None;
+                log::info!("safe graphics on: Potato level, the settings before kept in {FILE}");
+                self.login_form.safe_graphics = Some(SafeGraphics::Active);
+                self.settings.save();
+                self.snapshots.settings_changed = true;
+            }
+            Err(e) => {
+                if automatic {
+                    log::warn!("the settings before not kept ({e}): {FILE} kept as it was, Potato applied");
+                    Preset::Potato.apply(&mut self.settings);
+                    self.settings.save();
+                    self.snapshots.settings_changed = true;
+                } else {
+                    // never replace settings that could not be kept
+                    log::warn!("safe graphics not applied: {FILE} not written ({e})");
+                    self.login_form.safe_graphics = None;
+                }
+            }
+        }
+    }
+
+    /// A landed (or failed) publication, taken on the next frame.
+    pub(super) fn poll_safe_backup(&mut self) {
+        let Some(pending) = &self.pending_safe_backup else {
+            return;
+        };
+        match pending.rx.try_recv() {
+            Ok(result) => {
+                let pending = self.pending_safe_backup.take().expect("polled above");
+                self.finish_safe_backup(pending.automatic, result);
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                let pending = self.pending_safe_backup.take().expect("polled above");
+                self.finish_safe_backup(pending.automatic, Err(std::io::Error::other("backup worker gone")));
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
     }
 
     pub(super) fn safe_graphics_choice(&mut self, choice: Choice) {
         let path = backup_path();
         match choice {
             Choice::Use => {
-                // already on the safe graphics with their settings kept
-                // aside: writing the backup now would replace the user's
-                // settings before with the Potato ones already on
-                let kept = path.exists();
-                if backup_is_active(&self.settings, kept, kept && backup_predates_probe_refresh(&path)) {
-                    Preset::Potato.apply(&mut self.settings);
-                    log::info!("safe graphics on: Potato level, the settings before kept aside already");
-                    self.login_form.safe_graphics = Some(SafeGraphics::Active);
-                } else {
-                    // the user's values as they would be saved, not a
-                    // temporary holder's (photo quality, Autotune, steps)
-                    let before = Values::read(&self.settings.to_saved());
-                    // published whole or not at all: replacing the copy
-                    // already there must not damage it on a failed write
-                    match serde_json::to_vec_pretty(&before)
-                        .map_err(std::io::Error::other)
-                        .and_then(|b| crate::atomic_file::write(&path, &b))
-                    {
-                        Ok(()) => {
-                            Preset::Potato.apply(&mut self.settings);
-                            log::info!("safe graphics on: Potato level, the settings before kept in {FILE}");
-                            self.login_form.safe_graphics = Some(SafeGraphics::Active);
-                        }
-                        Err(e) => {
-                            // never replace settings that could not be kept
-                            log::warn!("safe graphics not applied: {FILE} not written ({e})");
-                            self.login_form.safe_graphics = None;
-                            return;
-                        }
-                    }
+                self.begin_safe_backup(false);
+                if self.pending_safe_backup.is_some() {
+                    // Potato applies when the publication lands
+                    // (poll_safe_backup); the save below is its then.
+                    return;
                 }
             }
             Choice::Keep => {
@@ -221,9 +301,14 @@ impl App {
                 let kept = path.exists();
                 if left_by_hand(kept, recognition(&self.settings, kept && backup_predates_probe_refresh(&path))) {
                     let _ = std::fs::remove_file(&path);
+                    self.safe_spent_backup = None;
                     log::info!("safe graphics left by hand since the card: the settings kept aside dropped, nothing restored");
                     self.login_form.safe_graphics = None;
                 } else if let Some(values) = read_backup(&path) {
+                    // this session's spent copy, kept below until the
+                    // next start: automatic recovery may replace only
+                    // a file still holding exactly these values
+                    self.safe_spent_backup = Some(values);
                     values.write(&mut self.settings);
                     log::info!("graphics settings restored from {FILE}");
                     // The kept file stays until the next start: the save
@@ -236,11 +321,13 @@ impl App {
                 } else {
                     // nothing readable to restore: drop the kept file
                     let _ = std::fs::remove_file(&path);
+                    self.safe_spent_backup = None;
                     self.login_form.safe_graphics = None;
                 }
             }
             Choice::Stay => {
                 let _ = std::fs::remove_file(&path);
+                self.safe_spent_backup = None;
                 log::info!("safe graphics kept; the settings kept aside dropped");
                 self.login_form.safe_graphics = None;
                 return;
@@ -423,6 +510,22 @@ mod tests {
         assert!(left_by_hand(true, recognition(&settings, false)));
         assert!(left_by_hand(true, recognition(&settings, true)));
         assert_eq!(at_start(false, false, None), None);
+    }
+
+    /// Automatic recovery may replace only the spent copy this session
+    /// kept, still holding the values it kept: a copy published since
+    /// (another viewer on this profile) is not ours to replace.
+    #[test]
+    fn only_the_spent_copy_this_session_kept_is_ours_to_replace() {
+        let mut settings = crate::settings::Settings::default();
+        Preset::Deluxe.apply(&mut settings);
+        let spent = Values::read(&settings);
+        assert!(spent_owned(Some(&spent), Some(&spent)));
+        Preset::Potato.apply(&mut settings);
+        let replaced = Values::read(&settings);
+        assert!(!spent_owned(Some(&spent), Some(&replaced)));
+        assert!(!spent_owned(None, Some(&spent)));
+        assert!(!spent_owned(Some(&spent), None));
     }
 
     /// A backup kept after a restore does not prove the safe graphics
