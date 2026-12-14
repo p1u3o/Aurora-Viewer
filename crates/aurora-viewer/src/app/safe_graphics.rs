@@ -186,9 +186,11 @@ impl App {
                     // the user's values as they would be saved, not a
                     // temporary holder's (photo quality, Autotune, steps)
                     let before = Values::read(&self.settings.to_saved());
+                    // published whole or not at all: replacing the copy
+                    // already there must not damage it on a failed write
                     match serde_json::to_vec_pretty(&before)
                         .map_err(std::io::Error::other)
-                        .and_then(|b| std::fs::write(&path, b))
+                        .and_then(|b| crate::atomic_file::write(&path, &b))
                     {
                         Ok(()) => {
                             Preset::Potato.apply(&mut self.settings);
