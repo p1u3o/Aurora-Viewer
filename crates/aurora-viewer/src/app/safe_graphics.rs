@@ -86,10 +86,13 @@ fn left_by_hand(kept: bool, level: Option<Preset>) -> bool {
 /// The level to recognize the safe graphics by: a backup saved before
 /// the probe refresh was a setting keeps recognizing an untouched
 /// Potato profile, whose refresh reads as the default; a backup of now
-/// recognizes by `Preset::matching`, so a hand edit of the refresh
-/// still counts as the user's own.
+/// recognizes by the values at rest, so a hand edit of the refresh
+/// still counts as the user's own, and draw steps on their way up (an
+/// arrival is stepping the distance) do not unmake a Potato profile.
 fn recognition(settings: &crate::settings::Settings, legacy_backup: bool) -> Option<Preset> {
-    if legacy_backup && crate::graphics_presets::is_potato_apart_from_probe_refresh(settings) {
+    if crate::graphics_presets::is_potato_at_rest(settings)
+        || (legacy_backup && crate::graphics_presets::is_potato_apart_from_probe_refresh(settings))
+    {
         Some(Preset::Potato)
     } else {
         Preset::matching(settings)
@@ -130,11 +133,15 @@ impl App {
             }
             kept = false;
         } else if kept && level == Some(Preset::Potato) && backup_restores_nothing(&self.settings, &path) {
-            match std::fs::remove_file(&path) {
-                Ok(()) => log::info!("safe graphics already the settings on disk: the settings kept aside dropped"),
-                Err(e) => log::warn!("{FILE} not removed ({e})"),
+            // another viewer sharing this profile may have replaced the
+            // file since it was read: only drop the copy still checked
+            if backup_restores_nothing(&self.settings, &path) {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => log::info!("safe graphics already the settings on disk: the settings kept aside dropped"),
+                    Err(e) => log::warn!("{FILE} not removed ({e})"),
+                }
+                kept = false;
             }
-            kept = false;
         }
         let demo = std::env::var_os("AURORA_DEMO").and_then(|_| std::env::var("AURORA_DEMO_SAFE_GRAPHICS").ok());
         self.login_form.safe_graphics = at_start(trouble, kept, demo.as_deref());
@@ -150,7 +157,7 @@ impl App {
         let path = backup_path();
         let kept = path.exists();
         if backup_is_active(&self.settings, kept, kept && backup_predates_probe_refresh(&path))
-            || Preset::matching(&self.settings) == Some(Preset::Potato)
+            || crate::graphics_presets::is_potato_at_rest(&self.settings)
         {
             Preset::Potato.apply(&mut self.settings);
             self.settings.save();
@@ -346,6 +353,25 @@ mod tests {
         settings.draw_distance += 1.0;
         assert!(left_by_hand(true, recognition(&settings, false)));
         assert!(left_by_hand(true, recognition(&settings, true)));
+    }
+
+    /// Draw steps on their way up (an arrival stepping the distance
+    /// from 32 to the user's 64) do not unmake the safe graphics: the
+    /// profile rests at Potato, so its backup stays active and a
+    /// recovery keeps it instead of replacing it.
+    #[test]
+    fn draw_steps_do_not_unmake_the_safe_graphics() {
+        let mut settings = crate::settings::Settings::default();
+        Preset::Potato.apply(&mut settings);
+        settings.draw_distance = 32.0;
+        settings.draw_stepping = Some(crate::settings::draw_stepping::Stepping {
+            user: 64.0,
+            step: 32.0,
+            next: std::time::Instant::now(),
+        });
+        assert_eq!(recognition(&settings, false), Some(Preset::Potato));
+        assert!(backup_is_active(&settings, true, false));
+        assert!(!left_by_hand(true, recognition(&settings, false)));
     }
 
     /// A restore keeps the kept file until the next start: if the save
