@@ -164,21 +164,31 @@ impl App {
         let path = backup_path();
         match choice {
             Choice::Use => {
-                let before = Values::read(&self.settings);
-                match serde_json::to_vec_pretty(&before)
-                    .map_err(std::io::Error::other)
-                    .and_then(|b| std::fs::write(&path, b))
-                {
-                    Ok(()) => {
-                        Preset::Potato.apply(&mut self.settings);
-                        log::info!("safe graphics on: Potato level, the settings before kept in {FILE}");
-                        self.login_form.safe_graphics = Some(SafeGraphics::Active);
-                    }
-                    Err(e) => {
-                        // never replace settings that could not be kept
-                        log::warn!("safe graphics not applied: {FILE} not written ({e})");
-                        self.login_form.safe_graphics = None;
-                        return;
+                // already on the safe graphics with their settings kept
+                // aside: writing the backup now would replace the user's
+                // settings before with the Potato ones already on
+                let kept = path.exists();
+                if backup_is_active(&self.settings, kept, kept && backup_predates_probe_refresh(&path)) {
+                    Preset::Potato.apply(&mut self.settings);
+                    log::info!("safe graphics on: Potato level, the settings before kept aside already");
+                    self.login_form.safe_graphics = Some(SafeGraphics::Active);
+                } else {
+                    let before = Values::read(&self.settings);
+                    match serde_json::to_vec_pretty(&before)
+                        .map_err(std::io::Error::other)
+                        .and_then(|b| std::fs::write(&path, b))
+                    {
+                        Ok(()) => {
+                            Preset::Potato.apply(&mut self.settings);
+                            log::info!("safe graphics on: Potato level, the settings before kept in {FILE}");
+                            self.login_form.safe_graphics = Some(SafeGraphics::Active);
+                        }
+                        Err(e) => {
+                            // never replace settings that could not be kept
+                            log::warn!("safe graphics not applied: {FILE} not written ({e})");
+                            self.login_form.safe_graphics = None;
+                            return;
+                        }
                     }
                 }
             }

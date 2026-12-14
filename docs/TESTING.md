@@ -17062,7 +17062,9 @@ What the inventory must show with these scenarios:
   part of the `perf summary` lines at, for example, 60, 20 and 5 in the
   same place (Profiling). `AURORA_PROBE_LEVEL=3` likewise forces the
   probe level for this launch, so a profile need not change the shared
-  setting. A completed probe is also not captured again until
+  setting; a Potato profile keeps its level whatever the override, so
+  a profiling launch cannot undo the safe graphics. A completed probe
+  is also not captured again until
   `AURORA_PROBE_MIN_INTERVAL` seconds passed since its last capture
   (2 by default); a probe waiting for its first capture is not paced.
   The default (sky) probe is not covered by `AURORA_PROBE_MIN_INTERVAL`:

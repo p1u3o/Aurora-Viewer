@@ -14419,8 +14419,14 @@ impl App {
         t_part = self.scene.parts.lap(Part::ParamsLights, t_part);
         let probes = if in_world && studio_view.is_none() {
             let slots = gfx.renderer.fitted_probe_slots(self.settings.probe_count.clamp(8, 256));
-            // AURORA_PROBE_LEVEL for this launch (0 to 3), else the setting
-            let level = crate::scene::probes::level_override().unwrap_or(self.settings.reflection_probes);
+            // AURORA_PROBE_LEVEL for this launch (0 to 3), else the setting;
+            // a Potato profile keeps its level whatever the override, so a
+            // profiling launch cannot undo the safe graphics
+            let level = if crate::graphics_presets::is_potato_profile(&self.settings) {
+                self.settings.reflection_probes
+            } else {
+                crate::scene::probes::level_override().unwrap_or(self.settings.reflection_probes)
+            };
             if self.probes.slots != slots || self.probes.level != level {
                 self.probes.slots = slots;
                 self.probes.level = level;

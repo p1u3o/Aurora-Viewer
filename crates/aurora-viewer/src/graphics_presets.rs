@@ -349,6 +349,14 @@ pub(crate) fn is_potato_apart_from_probe_refresh(s: &Settings) -> bool {
         == potato.as_shown()
 }
 
+/// Whether the profile is Potato's: exactly [`Preset::Potato`], or
+/// that apart from the inherited probe-refresh default (a profile
+/// saved before the refresh was a setting). Used where Potato must
+/// win over a launch override (the probe level, app.rs).
+pub(crate) fn is_potato_profile(s: &Settings) -> bool {
+    Preset::matching(s) == Some(Preset::Potato) || is_potato_apart_from_probe_refresh(s)
+}
+
 /// The Legacy Viewer's Mac "MidHigh" default: indra/newview/featuretable_mac.txt,
 /// the list of GPU class 3, at which `LLFeatureManager::loadGPUClass`
 /// (indra/newview/llfeaturemanager.cpp) caps Apple GPUs ("high throughput,
@@ -1226,6 +1234,21 @@ mod tests {
         assert_eq!(s.weather.quality, WeatherQuality::Medium);
         Preset::Deluxe.apply(&mut s);
         assert_eq!(s.weather.quality, WeatherQuality::High);
+    }
+
+    #[test]
+    fn a_potato_profile_is_potato_with_or_without_the_inherited_refresh() {
+        let mut s = Settings::default();
+        Preset::Potato.apply(&mut s);
+        assert!(is_potato_profile(&s));
+        // saved before the refresh was a setting: it reads as the default
+        s.probe_refresh = crate::settings::PROBE_REFRESH_DEFAULT;
+        assert!(is_potato_profile(&s));
+        // a refresh set since is an edit, and another level is not Potato
+        s.probe_refresh = 30;
+        assert!(!is_potato_profile(&s));
+        Preset::Deluxe.apply(&mut s);
+        assert!(!is_potato_profile(&s));
     }
 
     #[test]
