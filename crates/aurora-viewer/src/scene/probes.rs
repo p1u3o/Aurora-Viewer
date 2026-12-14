@@ -1376,6 +1376,8 @@ mod tests {
     fn a_new_sky_during_the_default_probes_capture_draws_it_once_more() {
         let start = Instant::now();
         let (mut m, order) = settled(start, 1);
+        // at the pace this test draws: a face a frame at 60 fps
+        m.refresh_per_sec = 60.0;
         // the default probe due (two seconds on), drawn a face a frame
         let mut t = start + DEFAULT_PERIOD;
         let dt = 1.0 / 60.0;
@@ -1804,7 +1806,7 @@ mod tests {
         p.slot = Some(1);
         p.last_update = Some(now);
         m.probes.insert(manual, p);
-        m.update(&scene, &world, Vec3::ZERO, 0.0, now);
+        m.update(&scene, &world, Vec3::ZERO, 0.0, now, now);
         let p = &m.probes[&manual];
         assert!(p.slot.is_none() && !p.complete && p.last_update.is_none());
         // back within the interval, the nearer probes now far past it:
@@ -1813,7 +1815,8 @@ mod tests {
         m.probes.get_mut(&manual).expect("the manual probe").origin.x = 1.0;
         m.probes.get_mut(&cell_key(10)).expect("near").origin.x = 400.0;
         m.probes.get_mut(&cell_key(11)).expect("near").origin.x = 401.0;
-        let frame = m.update(&scene, &world, Vec3::ZERO, 0.0, now + Duration::from_millis(400));
+        let later = now + Duration::from_millis(400);
+        let frame = m.update(&scene, &world, Vec3::ZERO, 0.0, later, later);
         assert!(frame.capture.is_some(), "the returning probe waits out the interval");
     }
 
