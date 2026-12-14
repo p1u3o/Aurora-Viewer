@@ -357,6 +357,18 @@ pub(crate) fn is_potato_profile(s: &Settings) -> bool {
     Preset::matching(s) == Some(Preset::Potato) || is_potato_apart_from_probe_refresh(s)
 }
 
+/// The probe level in force: a launch override over the setting,
+/// except on a Potato profile, which keeps its level (the safe
+/// graphics over a profiling launch). One selection for the frame
+/// loop and for the profile log that reports it.
+pub(crate) fn effective_probe_level(s: &Settings, launch_override: Option<u8>) -> u8 {
+    if is_potato_profile(s) {
+        s.reflection_probes
+    } else {
+        launch_override.unwrap_or(s.reflection_probes)
+    }
+}
+
 /// The Legacy Viewer's Mac "MidHigh" default: indra/newview/featuretable_mac.txt,
 /// the list of GPU class 3, at which `LLFeatureManager::loadGPUClass`
 /// (indra/newview/llfeaturemanager.cpp) caps Apple GPUs ("high throughput,
@@ -1249,6 +1261,16 @@ mod tests {
         assert!(!is_potato_profile(&s));
         Preset::Deluxe.apply(&mut s);
         assert!(!is_potato_profile(&s));
+    }
+
+    #[test]
+    fn potato_keeps_its_probe_level_over_a_launch_override() {
+        let mut s = Settings::default();
+        Preset::Potato.apply(&mut s);
+        assert_eq!(effective_probe_level(&s, Some(3)), s.reflection_probes);
+        Preset::Deluxe.apply(&mut s);
+        assert_eq!(effective_probe_level(&s, Some(3)), 3);
+        assert_eq!(effective_probe_level(&s, None), s.reflection_probes);
     }
 
     #[test]

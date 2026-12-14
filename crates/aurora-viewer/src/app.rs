@@ -14422,11 +14422,7 @@ impl App {
             // AURORA_PROBE_LEVEL for this launch (0 to 3), else the setting;
             // a Potato profile keeps its level whatever the override, so a
             // profiling launch cannot undo the safe graphics
-            let level = if crate::graphics_presets::is_potato_profile(&self.settings) {
-                self.settings.reflection_probes
-            } else {
-                crate::scene::probes::level_override().unwrap_or(self.settings.reflection_probes)
-            };
+            let level = crate::graphics_presets::effective_probe_level(&self.settings, crate::scene::probes::level_override());
             if self.probes.slots != slots || self.probes.level != level {
                 self.probes.slots = slots;
                 self.probes.level = level;
@@ -18117,7 +18113,7 @@ impl App {
                 s.max_avatars,
                 s.shadows,
                 s.shadow_quality,
-                crate::scene::probes::level_override().unwrap_or(s.reflection_probes),
+                crate::graphics_presets::effective_probe_level(s, crate::scene::probes::level_override()),
                 s.mirrors,
                 s.render_settings(),
             )
