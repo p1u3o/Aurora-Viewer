@@ -320,7 +320,8 @@ pub struct ProbeManager {
     pub min_interval: Duration,
     /// Captures the paced refresh may draw now, up to 2: the cap bounds
     /// the burst after a hitch, and below it the remainder is kept, so
-    /// the pace is the setting's at any frame rate.
+    /// the pace is the setting's when the frame rate reaches it; below
+    /// that, one capture a frame, as in the Second Life viewer.
     refresh_budget: f32,
     /// The sky has a probe ambiance: the captures have an irradiance face
     /// (the renderer's `irr_capture`); without one a probe draws both

@@ -1419,7 +1419,9 @@ fn reflections_and_water(cx: &mut Cx) {
                         crate::settings::PROBE_REFRESH_MIN..=crate::settings::PROBE_REFRESH_MAX,
                     )
                     .custom_parser(aurora_i18n::parse_number)
-                    .step_by(5.0)
+                    // one unit: the settings keep every rate in range, and
+                    // egui rounds the value to the step whenever it draws
+                    .step_by(1.0)
                     .suffix(tr!("ui-options-probe-refresh-suffix"))
                     .trailing_fill(true),
                 )
