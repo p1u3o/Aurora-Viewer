@@ -17056,19 +17056,26 @@ What the inventory must show with these scenarios:
   240, wider than the probe_refresh slider's 5 to 60). It changes
   nothing else: a probe's first capture (arrival, teleport, a settings
   change) still draws a face every frame, and the mirrors are drawn
-  every frame as before. With `AURORA_PROFILE=1`, compare the `g_probe`
+  every frame as before. Probes that come into range while driving are
+  likewise captured at once, whatever the rate; the slider paces only
+  the refresh of probes already kept. With `AURORA_PROFILE=1`, compare the `g_probe`
   part of the `perf summary` lines at, for example, 60, 20 and 5 in the
   same place (Profiling). `AURORA_PROBE_LEVEL=3` likewise forces the
   probe level for this launch, so a profile need not change the shared
   setting. A completed probe is also not captured again until
   `AURORA_PROBE_MIN_INTERVAL` seconds passed since its last capture
   (2 by default); a probe waiting for its first capture is not paced.
-  The default (sky) probe is not covered: it keeps its fixed 2 second
-  period whatever the override.
+  The default (sky) probe is not covered by `AURORA_PROBE_MIN_INTERVAL`:
+  it keeps its 2 second period when the budget allows, but its six
+  faces come from the same paced budget, so at a low rate (5) it
+  refreshes about every 3 seconds.
   Demo: `AURORA_DEMO_PROBES=1` with
   `AURORA_DEMO_POS="100,100"` is a yard built to make the probes cost:
   about 700 stacked prims, ten lamps and six manual probes. Let the
   first captures finish (they are not paced) before reading the lines.
+  The yard is added wherever `AURORA_DEMO_PROBES=1` is already used for
+  another scenario (the plaza probes, the Build › Options outlines),
+  so those scenarios gain the yard too.
 - **`AURORA_LIGHT_TILES=0|alt|check`**: by default, a lit fragment only
   walks the local lights that cover at once its screen column, its row and
   its depth slice (32 of each; sets computed each frame on the render

@@ -18111,7 +18111,7 @@ impl App {
                 s.max_avatars,
                 s.shadows,
                 s.shadow_quality,
-                s.reflection_probes,
+                crate::scene::probes::level_override().unwrap_or(s.reflection_probes),
                 s.mirrors,
                 s.render_settings(),
             )

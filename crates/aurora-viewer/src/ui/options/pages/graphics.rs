@@ -1410,7 +1410,7 @@ fn reflections_and_water(cx: &mut Cx) {
         );
         cx.row(
             tr!("ui-options-probe-refresh"),
-            tr!("ui-options-probe-refresh-help"),
+            tr!("ui-options-probe-refresh-help-2"),
             &field!(probe_refresh),
             |ui, s| {
                 ui.add(
