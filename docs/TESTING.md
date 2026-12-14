@@ -17058,9 +17058,12 @@ What the inventory must show with these scenarios:
   change) still draws a face every frame, and the mirrors are drawn
   every frame as before. Probes that come into range while driving are
   likewise captured at once, whatever the rate; the slider paces only
-  the refresh of probes already kept. With `AURORA_PROFILE=1`, compare the `g_probe`
-  part of the `perf summary` lines at, for example, 60, 20 and 5 in the
-  same place (Profiling). `AURORA_PROBE_LEVEL=3` likewise forces the
+  the refresh of probes already kept. A refresh already in progress is
+  finished without pacing when a new probe is waiting, so moments
+  mixing arrivals with refreshes can measure above the set rate. With
+  `AURORA_PROFILE=1`, compare the `g_probe` part of the `perf summary`
+  lines at, for example, 60, 20 and 5 in the same place (Profiling).
+  `AURORA_PROBE_LEVEL=3` likewise forces the
   probe level for this launch, so a profile need not change the shared
   setting; a Potato profile keeps its level whatever the override, so
   a profiling launch cannot undo the safe graphics. A completed probe
@@ -17070,7 +17073,9 @@ What the inventory must show with these scenarios:
   The default (sky) probe is not covered by `AURORA_PROBE_MIN_INTERVAL`:
   it keeps its 2 second period when the budget allows, but its six
   faces come from the same paced budget, so at a low rate (5) it
-  refreshes about every 3 seconds.
+  refreshes about every 3 seconds when no capture in progress delays
+  it; one in progress (a split local refresh is twelve captures) holds
+  it until it finishes.
   Demo: `AURORA_DEMO_PROBES=1` with
   `AURORA_DEMO_POS="100,100"` is a yard built to make the probes cost:
   about 700 stacked prims, ten lamps and six manual probes. Let the
