@@ -343,10 +343,30 @@ pub(crate) fn is_potato_apart_from_probe_refresh(s: &Settings) -> bool {
     let potato = Preset::Potato.values();
     Values {
         probe_refresh: potato.probe_refresh,
-        ..Values::read(s)
+        ..at_rest(s)
     }
     .as_shown()
         == potato.as_shown()
+}
+
+/// The values as they rest: while draw steps run (an arrival stepping
+/// the distance up), the user's distance they will give back, as the
+/// settings save writes it -- unless Autotune holds the distance,
+/// whose shown value `Values::read` already has.
+fn at_rest(s: &Settings) -> Values {
+    let mut values = Values::read(s);
+    if s.autotune_hold.is_none()
+        && let Some(stepping) = s.draw_stepping
+    {
+        values.draw_distance = stepping.user;
+    }
+    values
+}
+
+/// Whether the profile rests exactly at Potato: its values at rest
+/// (`at_rest`), so draw steps on their way up do not unmake it.
+pub(crate) fn is_potato_at_rest(s: &Settings) -> bool {
+    at_rest(s).as_shown() == Preset::Potato.values().as_shown()
 }
 
 /// Whether the profile is Potato's: exactly [`Preset::Potato`], or
@@ -354,7 +374,7 @@ pub(crate) fn is_potato_apart_from_probe_refresh(s: &Settings) -> bool {
 /// saved before the refresh was a setting). Used where Potato must
 /// win over a launch override (the probe level, app.rs).
 pub(crate) fn is_potato_profile(s: &Settings) -> bool {
-    Preset::matching(s) == Some(Preset::Potato) || is_potato_apart_from_probe_refresh(s)
+    is_potato_at_rest(s) || is_potato_apart_from_probe_refresh(s)
 }
 
 /// The probe level in force: a launch override over the setting,
@@ -1271,6 +1291,25 @@ mod tests {
         Preset::Deluxe.apply(&mut s);
         assert_eq!(effective_probe_level(&s, Some(3)), 3);
         assert_eq!(effective_probe_level(&s, None), s.reflection_probes);
+    }
+
+    #[test]
+    fn draw_steps_do_not_unmake_a_potato_profile() {
+        let mut s = Settings::default();
+        Preset::Potato.apply(&mut s);
+        // an arrival stepping the distance up from 32 to the user's 64
+        s.draw_distance = 32.0;
+        s.draw_stepping = Some(crate::settings::draw_stepping::Stepping {
+            user: 64.0,
+            step: 32.0,
+            next: std::time::Instant::now(),
+        });
+        assert!(is_potato_at_rest(&s));
+        assert!(is_potato_profile(&s));
+        assert_eq!(effective_probe_level(&s, Some(3)), s.reflection_probes);
+        // the inherited refresh (saved before it was a setting) too
+        s.probe_refresh = crate::settings::PROBE_REFRESH_DEFAULT;
+        assert!(is_potato_profile(&s));
     }
 
     #[test]
