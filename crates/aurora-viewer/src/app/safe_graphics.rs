@@ -86,16 +86,19 @@ fn left_by_hand(kept: bool, level: Option<Preset>) -> bool {
 /// The level to recognize the safe graphics by: a backup saved before
 /// the probe refresh was a setting keeps recognizing an untouched
 /// Potato profile, whose refresh reads as the default; a backup of now
-/// recognizes by the values at rest, so a hand edit of the refresh
-/// still counts as the user's own, and draw steps on their way up (an
-/// arrival is stepping the distance) do not unmake a Potato profile.
+/// recognizes by the values that would be saved, so a hand edit of the
+/// refresh still counts as the user's own, and no temporary holder
+/// (draw steps, an Autotune hold, the photo quality) unmakes a Potato
+/// profile. Only called from start, a card click and a recovery, where
+/// the saved copy's cost does not matter.
 fn recognition(settings: &crate::settings::Settings, legacy_backup: bool) -> Option<Preset> {
-    if crate::graphics_presets::is_potato_at_rest(settings)
-        || (legacy_backup && crate::graphics_presets::is_potato_apart_from_probe_refresh(settings))
+    let saved = settings.to_saved();
+    if crate::graphics_presets::is_potato_at_rest(&saved)
+        || (legacy_backup && crate::graphics_presets::is_potato_apart_from_probe_refresh(&saved))
     {
         Some(Preset::Potato)
     } else {
-        Preset::matching(settings)
+        Preset::matching(&saved)
     }
 }
 
@@ -157,7 +160,7 @@ impl App {
         let path = backup_path();
         let kept = path.exists();
         if backup_is_active(&self.settings, kept, kept && backup_predates_probe_refresh(&path))
-            || crate::graphics_presets::is_potato_at_rest(&self.settings)
+            || recognition(&self.settings, false) == Some(Preset::Potato)
         {
             Preset::Potato.apply(&mut self.settings);
             self.settings.save();
@@ -180,7 +183,9 @@ impl App {
                     log::info!("safe graphics on: Potato level, the settings before kept aside already");
                     self.login_form.safe_graphics = Some(SafeGraphics::Active);
                 } else {
-                    let before = Values::read(&self.settings);
+                    // the user's values as they would be saved, not a
+                    // temporary holder's (photo quality, Autotune, steps)
+                    let before = Values::read(&self.settings.to_saved());
                     match serde_json::to_vec_pretty(&before)
                         .map_err(std::io::Error::other)
                         .and_then(|b| std::fs::write(&path, b))
@@ -372,6 +377,32 @@ mod tests {
         assert_eq!(recognition(&settings, false), Some(Preset::Potato));
         assert!(backup_is_active(&settings, true, false));
         assert!(!left_by_hand(true, recognition(&settings, false)));
+    }
+
+    /// The photo quality's boost and an Autotune hold under draw steps
+    /// are temporary holders: recognition reads the values as they
+    /// would be saved, so neither unmakes the safe graphics, and a
+    /// recovery keeps the backup taken before them.
+    #[test]
+    fn temporary_holds_do_not_unmake_the_safe_graphics() {
+        let mut settings = crate::settings::Settings::default();
+        Preset::Potato.apply(&mut settings);
+        settings.photo_held = Some(crate::snapshot::quality::boost(&mut settings));
+        assert_eq!(recognition(&settings, false), Some(Preset::Potato));
+        assert!(backup_is_active(&settings, true, false));
+        // the boost over, an Autotune hold with steps climbing to the
+        // user's distance: the saved values are still the user's
+        settings.photo_held = None;
+        Preset::Potato.apply(&mut settings);
+        settings.autotune_hold = Some(crate::settings::autotune::Hold::new(&settings));
+        settings.draw_distance = 32.0;
+        settings.draw_stepping = Some(crate::settings::draw_stepping::Stepping {
+            user: 64.0,
+            step: 32.0,
+            next: std::time::Instant::now(),
+        });
+        assert_eq!(recognition(&settings, false), Some(Preset::Potato));
+        assert!(backup_is_active(&settings, true, false));
     }
 
     /// A restore keeps the kept file until the next start: if the save
