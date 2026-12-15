@@ -128,8 +128,10 @@ pub(super) struct PendingSafeBackup {
     /// The card's choice was withdrawn (Keep/Stay/Restore) while this
     /// was publishing: a manual landing then switches nothing.
     cancelled: bool,
-    /// The values kept aside, on a manual request: if the settings
-    /// changed since, the landing must not replace the edit.
+    /// The snapshot an edit is measured against: on a manual request
+    /// the values kept aside (an edit since must not be replaced),
+    /// on automatic recovery the saved values right after Potato
+    /// went in (an edit since is kept as settled). See `edited_since`.
     snapshot: Option<Values>,
     /// A fresh snapshot (serialized) taken when automatic recovery
     /// promoted a cancelled manual request: published after the
@@ -153,6 +155,16 @@ enum SafeFinish {
 /// Automatic recovery always lands the switch (settling for the
 /// current settings if edited since); a manual request switches
 /// unless withdrawn (cancelled) or overtaken by an edit.
+/// Whether the settings as they would be saved differ from
+/// `snapshot`: the raw values, not `Preset::matching`, which masks
+/// the fields a level leaves off (`shadow_softness` while the
+/// shadows are off): an edit to a masked field made while an
+/// automatic backup publishes must count, or the landing would
+/// write the level's value back over it and save that.
+fn edited_since(snapshot: &Values, settings: &crate::settings::Settings) -> bool {
+    Values::read(&settings.to_saved()) != *snapshot
+}
+
 fn safe_finish(automatic: bool, cancelled: bool, edited: bool) -> SafeFinish {
     if automatic {
         if edited { SafeFinish::Settled } else { SafeFinish::Apply }
@@ -251,6 +263,9 @@ impl App {
                 }
                 Preset::Potato.apply(&mut self.settings);
                 self.settings.safe_backup_pending = true;
+                // edits are measured from the saved values Potato
+                // left behind, not from the manual request's snapshot
+                pending.snapshot = Some(Values::read(&self.settings.to_saved()));
             }
             return;
         }
@@ -275,17 +290,23 @@ impl App {
                     // already there must not damage it on a failed write
                     let _ = tx.send(crate::atomic_file::write(&path, &bytes));
                 });
-                self.pending_safe_backup = Some(PendingSafeBackup {
-                    rx,
-                    automatic,
-                    cancelled: false,
-                    snapshot: (!automatic).then_some(before),
-                    republish: None,
-                });
                 if automatic {
                     Preset::Potato.apply(&mut self.settings);
                     self.settings.safe_backup_pending = true;
                 }
+                self.pending_safe_backup = Some(PendingSafeBackup {
+                    rx,
+                    automatic,
+                    cancelled: false,
+                    // automatic: the saved values right after Potato
+                    // went in; manual: the values kept aside
+                    snapshot: Some(if automatic {
+                        Values::read(&self.settings.to_saved())
+                    } else {
+                        before
+                    }),
+                    republish: None,
+                });
             }
             Err(e) => self.finish_safe_backup(automatic, false, None, None, Err(e)),
         }
@@ -320,18 +341,17 @@ impl App {
                         rx,
                         automatic: true,
                         cancelled: false,
-                        snapshot: None,
+                        // still measured from when Potato went in at
+                        // the promotion, not from this landing
+                        snapshot,
                         republish: None,
                     });
                     return;
                 }
-                let edited = if automatic {
-                    // edited since Potato went in (automatic recovery
-                    // applies it at once): anything but Potato itself
-                    Preset::matching(&self.settings.to_saved()) != Some(Preset::Potato)
-                } else {
-                    snapshot.is_some_and(|before| Values::read(&self.settings.to_saved()) != before)
-                };
+                // manual: edited since the values kept aside;
+                // automatic: edited since Potato went in (it applies
+                // at once, so its snapshot is the one from then)
+                let edited = snapshot.is_some_and(|before| edited_since(&before, &self.settings));
                 match safe_finish(automatic, cancelled, edited) {
                     SafeFinish::Apply => {
                         Preset::Potato.apply(&mut self.settings);
@@ -412,14 +432,33 @@ impl App {
     /// the shutdown save, so the switch it gates -- and edits made
     /// while it ran -- are not held back or lost with the process.
     /// A disk that does not answer bounds the wait like the other
-    /// exit waits.
+    /// exit waits. A timeout is not a failure: the worker may still
+    /// land, so nothing is finished and `safe_backup_pending` stays
+    /// set, and the shutdown save is held back instead of writing
+    /// Potato over the user's values with no backup landed. Edits
+    /// made after recovery began are lost with that save, but the
+    /// settings from before recovery stay on disk.
     pub(super) fn finish_safe_backup_at_exit(&mut self) {
         while let Some(pending) = self.pending_safe_backup.take() {
-            let result = pending
-                .rx
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .unwrap_or_else(|_| Err(std::io::Error::other("backup worker timed out at exit")));
-            self.finish_safe_backup(pending.automatic, pending.cancelled, pending.snapshot, pending.republish, result);
+            match pending.rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(result) => {
+                    self.finish_safe_backup(pending.automatic, pending.cancelled, pending.snapshot, pending.republish, result);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    log::warn!("the settings before still being kept aside at exit: the shutdown save held back, {FILE} may still land");
+                    self.pending_safe_backup = Some(pending);
+                    return;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    self.finish_safe_backup(
+                        pending.automatic,
+                        pending.cancelled,
+                        pending.snapshot,
+                        pending.republish,
+                        Err(std::io::Error::other("backup worker gone")),
+                    );
+                }
+            }
         }
     }
 
@@ -673,6 +712,26 @@ mod tests {
         assert_eq!(safe_finish(true, true, true), SafeFinish::Settled);
         assert_eq!(safe_finish(true, false, true), SafeFinish::Settled);
         assert_eq!(safe_finish(true, false, false), SafeFinish::Apply);
+    }
+
+    /// An edit made while an automatic backup publishes counts even
+    /// when the level masks the field: Potato has the shadows off,
+    /// so `shadow_softness` does not show in `matching`, yet the
+    /// landing must settle for the edit instead of writing the
+    /// level's size back over it.
+    #[test]
+    fn an_edit_to_a_masked_field_since_potato_counts() {
+        let mut settings = crate::settings::Settings::default();
+        Preset::Potato.apply(&mut settings);
+        let after_potato = Values::read(&settings.to_saved());
+        assert!(!edited_since(&after_potato, &settings));
+        settings.shadow_softness = 1.7;
+        assert_eq!(Preset::matching(&settings), Some(Preset::Potato));
+        assert!(edited_since(&after_potato, &settings));
+        assert_eq!(
+            safe_finish(true, false, edited_since(&after_potato, &settings)),
+            SafeFinish::Settled
+        );
     }
 
     /// Automatic recovery may replace only the spent copy this session
