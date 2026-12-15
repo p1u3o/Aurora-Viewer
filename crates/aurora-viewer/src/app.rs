@@ -8375,6 +8375,10 @@ impl App {
         if let Some(path) = self.name_cache_path() {
             self.world.social.avatar_names.save(&path);
         }
+        // a safe-graphics backup still publishing lands (or fails)
+        // before this save, so the shutdown save is not held back and
+        // the switch it gates is not lost with the process
+        self.finish_safe_backup_at_exit();
         self.settings.save();
         // the copies of the script editors closed just before (ui/scripts/backup.rs)
         self.script_editors.back_up_before_exit();

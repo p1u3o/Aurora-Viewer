@@ -131,6 +131,11 @@ pub(super) struct PendingSafeBackup {
     /// The values kept aside, on a manual request: if the settings
     /// changed since, the landing must not replace the edit.
     snapshot: Option<Values>,
+    /// A fresh snapshot (serialized) taken when automatic recovery
+    /// promoted a cancelled manual request: published after the
+    /// withdrawn choice's copy lands, so the backup holds the values
+    /// as they were when recovery asked, not when the card did.
+    republish: Option<Vec<u8>>,
 }
 
 /// What a landed publication does.
@@ -138,14 +143,20 @@ pub(super) struct PendingSafeBackup {
 enum SafeFinish {
     /// Switch to Potato.
     Apply,
+    /// Automatic, and edited since Potato went in: keep the edits,
+    /// clear the save hold, save them (the backup has landed).
+    Settled,
     /// Leave the settings as they are, card closed.
     Leave,
 }
 
-/// Automatic recovery always switches; a manual request switches
+/// Automatic recovery always lands the switch (settling for the
+/// current settings if edited since); a manual request switches
 /// unless withdrawn (cancelled) or overtaken by an edit.
 fn safe_finish(automatic: bool, cancelled: bool, edited: bool) -> SafeFinish {
-    if automatic || (!cancelled && !edited) {
+    if automatic {
+        if edited { SafeFinish::Settled } else { SafeFinish::Apply }
+    } else if !cancelled && !edited {
         SafeFinish::Apply
     } else {
         SafeFinish::Leave
@@ -232,6 +243,12 @@ impl App {
             // now (the renderer reopens next), and its fallback below
             if automatic && !pending.automatic {
                 pending.automatic = true;
+                if pending.cancelled {
+                    // the withdrawn publication holds the choice then
+                    // current: snapshot the values as they are now,
+                    // before Potato goes in, to publish next
+                    pending.republish = serde_json::to_vec_pretty(&Values::read(&self.settings.to_saved())).ok();
+                }
                 Preset::Potato.apply(&mut self.settings);
                 self.settings.safe_backup_pending = true;
             }
@@ -263,13 +280,14 @@ impl App {
                     automatic,
                     cancelled: false,
                     snapshot: (!automatic).then_some(before),
+                    republish: None,
                 });
                 if automatic {
                     Preset::Potato.apply(&mut self.settings);
                     self.settings.safe_backup_pending = true;
                 }
             }
-            Err(e) => self.finish_safe_backup(automatic, false, None, Err(e)),
+            Err(e) => self.finish_safe_backup(automatic, false, None, None, Err(e)),
         }
     }
 
@@ -279,16 +297,56 @@ impl App {
     /// on the card, as before; on automatic recovery the switch
     /// happens anyway (the copy kept is whole, only stale), because
     /// recovery failing to lower the load is worse.
-    fn finish_safe_backup(&mut self, automatic: bool, cancelled: bool, snapshot: Option<Values>, result: std::io::Result<()>) {
+    fn finish_safe_backup(
+        &mut self,
+        automatic: bool,
+        cancelled: bool,
+        snapshot: Option<Values>,
+        republish: Option<Vec<u8>>,
+        result: std::io::Result<()>,
+    ) {
         match result {
             Ok(()) => {
-                let edited = !automatic && snapshot.is_some_and(|before| Values::read(&self.settings.to_saved()) != before);
+                if automatic && let Some(bytes) = republish {
+                    // the withdrawn choice's copy landed: publish the
+                    // fresh snapshot from the promotion instead (Potato
+                    // is already in, saves still held until it lands)
+                    let path = backup_path();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(crate::atomic_file::write(&path, &bytes));
+                    });
+                    self.pending_safe_backup = Some(PendingSafeBackup {
+                        rx,
+                        automatic: true,
+                        cancelled: false,
+                        snapshot: None,
+                        republish: None,
+                    });
+                    return;
+                }
+                let edited = if automatic {
+                    // edited since Potato went in (automatic recovery
+                    // applies it at once): anything but Potato itself
+                    Preset::matching(&self.settings.to_saved()) != Some(Preset::Potato)
+                } else {
+                    snapshot.is_some_and(|before| Values::read(&self.settings.to_saved()) != before)
+                };
                 match safe_finish(automatic, cancelled, edited) {
                     SafeFinish::Apply => {
                         Preset::Potato.apply(&mut self.settings);
                         self.safe_spent_backup = None;
                         self.settings.safe_backup_pending = false;
                         log::info!("safe graphics on: Potato level, the settings before kept in {FILE}");
+                        self.login_form.safe_graphics = Some(SafeGraphics::Active);
+                        self.settings.save();
+                        self.snapshots.settings_changed = true;
+                    }
+                    SafeFinish::Settled => {
+                        self.settings.safe_backup_pending = false;
+                        log::info!(
+                            "safe graphics on: the settings changed since Potato went in, kept as edited (the settings before kept in {FILE})"
+                        );
                         self.login_form.safe_graphics = Some(SafeGraphics::Active);
                         self.settings.save();
                         self.snapshots.settings_changed = true;
@@ -334,7 +392,7 @@ impl App {
         match pending.rx.try_recv() {
             Ok(result) => {
                 let pending = self.pending_safe_backup.take().expect("polled above");
-                self.finish_safe_backup(pending.automatic, pending.cancelled, pending.snapshot, result);
+                self.finish_safe_backup(pending.automatic, pending.cancelled, pending.snapshot, pending.republish, result);
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 let pending = self.pending_safe_backup.take().expect("polled above");
@@ -342,10 +400,26 @@ impl App {
                     pending.automatic,
                     pending.cancelled,
                     pending.snapshot,
+                    pending.republish,
                     Err(std::io::Error::other("backup worker gone")),
                 );
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    /// At exit: a publication still running lands (or fails) before
+    /// the shutdown save, so the switch it gates -- and edits made
+    /// while it ran -- are not held back or lost with the process.
+    /// A disk that does not answer bounds the wait like the other
+    /// exit waits.
+    pub(super) fn finish_safe_backup_at_exit(&mut self) {
+        while let Some(pending) = self.pending_safe_backup.take() {
+            let result = pending
+                .rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap_or_else(|_| Err(std::io::Error::other("backup worker timed out at exit")));
+            self.finish_safe_backup(pending.automatic, pending.cancelled, pending.snapshot, pending.republish, result);
         }
     }
 
@@ -596,7 +670,8 @@ mod tests {
         assert_eq!(safe_finish(false, false, false), SafeFinish::Apply);
         assert_eq!(safe_finish(false, true, false), SafeFinish::Leave);
         assert_eq!(safe_finish(false, false, true), SafeFinish::Leave);
-        assert_eq!(safe_finish(true, true, true), SafeFinish::Apply);
+        assert_eq!(safe_finish(true, true, true), SafeFinish::Settled);
+        assert_eq!(safe_finish(true, false, true), SafeFinish::Settled);
         assert_eq!(safe_finish(true, false, false), SafeFinish::Apply);
     }
 
