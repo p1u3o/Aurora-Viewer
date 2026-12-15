@@ -414,7 +414,9 @@ impl App {
                         log::warn!(
                             "the settings before not kept ({e}): {FILE} kept as it was, the settings changed since Potato went in kept as edited"
                         );
-                        self.login_form.safe_graphics = Some(SafeGraphics::Active);
+                        // offer the way back only when a usable copy
+                        // is actually there to restore from
+                        self.login_form.safe_graphics = read_backup(&backup_path()).map(|_| SafeGraphics::Active);
                     } else {
                         log::warn!("the settings before not kept ({e}): {FILE} kept as it was, Potato applied");
                         Preset::Potato.apply(&mut self.settings);
