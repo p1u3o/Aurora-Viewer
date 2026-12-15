@@ -119,6 +119,28 @@ fn spent_owned(spent: Option<&Values>, on_disk: Option<&Values>) -> bool {
     matches!((spent, on_disk), (Some(a), Some(b)) if a == b)
 }
 
+/// What an edit while a backup publishes is measured against: the
+/// saved preset values, and the weather quality a level also sets
+/// (`Preset::apply`) but that `Values` does not hold and matching
+/// ignores. An edit to either while publishing must count, or the
+/// landing reapplies Potato over it. Only publication edit
+/// detection needs the weather quality; it stays outside matching.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BackupSnapshot {
+    values: Values,
+    weather_quality: crate::weather::WeatherQuality,
+}
+
+impl BackupSnapshot {
+    fn take(settings: &crate::settings::Settings) -> Self {
+        let saved = settings.to_saved();
+        Self {
+            values: Values::read(&saved),
+            weather_quality: saved.weather.quality,
+        }
+    }
+}
+
 /// A backup being published on a worker: the frame thread never waits
 /// on the disk. On the card Potato applies when it lands
 /// (`finish_safe_backup`); automatic recovery already put it in memory.
@@ -132,7 +154,7 @@ pub(super) struct PendingSafeBackup {
     /// the values kept aside (an edit since must not be replaced),
     /// on automatic recovery the saved values right after Potato
     /// went in (an edit since is kept as settled). See `edited_since`.
-    snapshot: Option<Values>,
+    snapshot: Option<BackupSnapshot>,
     /// A fresh snapshot (serialized) taken when automatic recovery
     /// promoted a cancelled manual request: published after the
     /// withdrawn choice's copy lands, so the backup holds the values
@@ -152,19 +174,21 @@ enum SafeFinish {
     Leave,
 }
 
-/// Automatic recovery always lands the switch (settling for the
-/// current settings if edited since); a manual request switches
-/// unless withdrawn (cancelled) or overtaken by an edit.
 /// Whether the settings as they would be saved differ from
 /// `snapshot`: the raw values, not `Preset::matching`, which masks
 /// the fields a level leaves off (`shadow_softness` while the
-/// shadows are off): an edit to a masked field made while an
-/// automatic backup publishes must count, or the landing would
-/// write the level's value back over it and save that.
-fn edited_since(snapshot: &Values, settings: &crate::settings::Settings) -> bool {
-    Values::read(&settings.to_saved()) != *snapshot
+/// shadows are off): an edit to a masked field, or to the weather
+/// quality the values do not hold, made while a backup publishes
+/// must count, or the landing would write the level's value back
+/// over it and save that.
+fn edited_since(snapshot: &BackupSnapshot, settings: &crate::settings::Settings) -> bool {
+    let saved = settings.to_saved();
+    Values::read(&saved) != snapshot.values || saved.weather.quality != snapshot.weather_quality
 }
 
+/// Automatic recovery always lands the switch (settling for the
+/// current settings if edited since); a manual request switches
+/// unless withdrawn (cancelled) or overtaken by an edit.
 fn safe_finish(automatic: bool, cancelled: bool, edited: bool) -> SafeFinish {
     if automatic {
         if edited { SafeFinish::Settled } else { SafeFinish::Apply }
@@ -265,7 +289,7 @@ impl App {
                 self.settings.safe_backup_pending = true;
                 // edits are measured from the saved values Potato
                 // left behind, not from the manual request's snapshot
-                pending.snapshot = Some(Values::read(&self.settings.to_saved()));
+                pending.snapshot = Some(BackupSnapshot::take(&self.settings));
             }
             return;
         }
@@ -299,12 +323,9 @@ impl App {
                     automatic,
                     cancelled: false,
                     // automatic: the saved values right after Potato
-                    // went in; manual: the values kept aside
-                    snapshot: Some(if automatic {
-                        Values::read(&self.settings.to_saved())
-                    } else {
-                        before
-                    }),
+                    // went in; manual: the values kept aside (Potato
+                    // has not applied yet, so the same take)
+                    snapshot: Some(BackupSnapshot::take(&self.settings)),
                     republish: None,
                 });
             }
@@ -322,7 +343,7 @@ impl App {
         &mut self,
         automatic: bool,
         cancelled: bool,
-        snapshot: Option<Values>,
+        snapshot: Option<BackupSnapshot>,
         republish: Option<Vec<u8>>,
         result: std::io::Result<()>,
     ) {
@@ -723,7 +744,7 @@ mod tests {
     fn an_edit_to_a_masked_field_since_potato_counts() {
         let mut settings = crate::settings::Settings::default();
         Preset::Potato.apply(&mut settings);
-        let after_potato = Values::read(&settings.to_saved());
+        let after_potato = BackupSnapshot::take(&settings);
         assert!(!edited_since(&after_potato, &settings));
         settings.shadow_softness = 1.7;
         assert_eq!(Preset::matching(&settings), Some(Preset::Potato));
@@ -732,6 +753,29 @@ mod tests {
             safe_finish(true, false, edited_since(&after_potato, &settings)),
             SafeFinish::Settled
         );
+    }
+
+    /// The weather quality follows the level but is not one of its
+    /// values: an edit to it while a backup publishes leaves the
+    /// values unchanged, yet the landing must settle for it instead
+    /// of reapplying Potato's Low over it.
+    #[test]
+    fn an_edit_to_the_weather_quality_since_potato_counts() {
+        use crate::weather::WeatherQuality;
+        let mut settings = crate::settings::Settings::default();
+        Preset::Potato.apply(&mut settings);
+        assert_eq!(settings.weather.quality, WeatherQuality::Low);
+        let after_potato = BackupSnapshot::take(&settings);
+        settings.weather.quality = WeatherQuality::High;
+        assert_eq!(Values::read(&settings.to_saved()), after_potato.values);
+        assert_eq!(Preset::matching(&settings), Some(Preset::Potato));
+        assert!(edited_since(&after_potato, &settings));
+        assert_eq!(
+            safe_finish(true, false, edited_since(&after_potato, &settings)),
+            SafeFinish::Settled
+        );
+        // and a manual request overtaken by the same edit leaves
+        assert_eq!(safe_finish(false, false, edited_since(&after_potato, &settings)), SafeFinish::Leave);
     }
 
     /// Automatic recovery may replace only the spent copy this session
