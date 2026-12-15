@@ -18414,7 +18414,6 @@ impl App {
     }
 
     fn handle_actions(&mut self, mut a: UiActions, event_loop: &ActiveEventLoop) {
-        self.poll_safe_backup();
         if let Some(action) = a.exit {
             self.confirm_exit(action);
             return;
@@ -18454,6 +18453,11 @@ impl App {
             }
             LoginAction::None | LoginAction::Login => {}
         }
+        // after the login choices: a Keep, Stay or Restore captured
+        // in this frame's UI withdraws a manual publication before
+        // its landing is processed, so the landing cannot switch
+        // the settings the choice just declined to switch
+        self.poll_safe_backup();
         // the line first, then the typing stop it brings (sendChat, then
         // stopTyping)
         if let Some(c) = a.chat {

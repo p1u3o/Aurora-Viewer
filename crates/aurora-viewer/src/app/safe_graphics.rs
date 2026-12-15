@@ -156,9 +156,9 @@ pub(super) struct PendingSafeBackup {
     /// went in (an edit since is kept as settled). See `edited_since`.
     snapshot: Option<BackupSnapshot>,
     /// A fresh snapshot (serialized) taken when automatic recovery
-    /// promoted a cancelled manual request: published after the
-    /// withdrawn choice's copy lands, so the backup holds the values
-    /// as they were when recovery asked, not when the card did.
+    /// promoted a manual request: published after that choice's
+    /// copy lands, so the backup holds the values as they were
+    /// when recovery asked, not when the card did.
     republish: Option<Vec<u8>>,
 }
 
@@ -279,12 +279,11 @@ impl App {
             // now (the renderer reopens next), and its fallback below
             if automatic && !pending.automatic {
                 pending.automatic = true;
-                if pending.cancelled {
-                    // the withdrawn publication holds the choice then
-                    // current: snapshot the values as they are now,
-                    // before Potato goes in, to publish next
-                    pending.republish = serde_json::to_vec_pretty(&Values::read(&self.settings.to_saved())).ok();
-                }
+                // the publication in flight holds the choice from
+                // when the card was clicked, withdrawn or overtaken
+                // by edits since: snapshot the values as they are
+                // now, before Potato goes in, to publish next
+                pending.republish = serde_json::to_vec_pretty(&Values::read(&self.settings.to_saved())).ok();
                 Preset::Potato.apply(&mut self.settings);
                 self.settings.safe_backup_pending = true;
                 // edits are measured from the saved values Potato
@@ -350,7 +349,7 @@ impl App {
         match result {
             Ok(()) => {
                 if automatic && let Some(bytes) = republish {
-                    // the withdrawn choice's copy landed: publish the
+                    // the manual choice's copy landed: publish the
                     // fresh snapshot from the promotion instead (Potato
                     // is already in, saves still held until it lands)
                     let path = backup_path();
@@ -384,6 +383,7 @@ impl App {
                         self.snapshots.settings_changed = true;
                     }
                     SafeFinish::Settled => {
+                        self.safe_spent_backup = None;
                         self.settings.safe_backup_pending = false;
                         log::info!(
                             "safe graphics on: the settings changed since Potato went in, kept as edited (the settings before kept in {FILE})"
@@ -393,6 +393,11 @@ impl App {
                         self.snapshots.settings_changed = true;
                     }
                     SafeFinish::Leave => {
+                        // the copy that landed is this session's spent
+                        // one now: a later recovery may replace it with
+                        // the settings as they are then, never another
+                        // viewer's newer copy (see `spent_owned`)
+                        self.safe_spent_backup = snapshot.map(|now| now.values);
                         log::info!("safe graphics not applied: the choice was withdrawn or the settings changed while being kept aside");
                         self.login_form.safe_graphics = None;
                     }
@@ -400,8 +405,20 @@ impl App {
             }
             Err(e) => {
                 if automatic {
-                    log::warn!("the settings before not kept ({e}): {FILE} kept as it was, Potato applied");
-                    Preset::Potato.apply(&mut self.settings);
+                    // Potato is already in from the recovery; only
+                    // reapply it where nothing was edited since, so
+                    // an edit made after the renderer reopened is
+                    // kept (and saved) instead of replaced
+                    let edited = snapshot.is_some_and(|before| edited_since(&before, &self.settings));
+                    if edited {
+                        log::warn!(
+                            "the settings before not kept ({e}): {FILE} kept as it was, the settings changed since Potato went in kept as edited"
+                        );
+                        self.login_form.safe_graphics = Some(SafeGraphics::Active);
+                    } else {
+                        log::warn!("the settings before not kept ({e}): {FILE} kept as it was, Potato applied");
+                        Preset::Potato.apply(&mut self.settings);
+                    }
                     self.settings.safe_backup_pending = false;
                     self.settings.save();
                     self.snapshots.settings_changed = true;
