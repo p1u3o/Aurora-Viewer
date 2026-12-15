@@ -15606,6 +15606,7 @@ What the inventory must show with these scenarios:
 | `AURORA_AO=legacy`, `gtao` or `alt` (`:<0-3>`) | Ambient occlusion method (and GTAO quality) for this launch |
 | `AURORA_GTAO_SPECULAR=0` or `alt` | GTAO without its specular occlusion (reflections in creases), as before |
 | `AURORA_GTAO_TEMPORAL=0` or `alt` | GTAO without its accumulation over the frames (fixed noise, finer grain), as before |
+| `AURORA_GTAO_F16=1` or `alt` | Trial: GTAO's `main` pass in half float (`gtao_f16.wgsl`), where the device has `SHADER_F16`; `alt` switches every second to compare `g_ssao` |
 | `AURORA_GTAO_NORMALS=depth` or `alt` | GTAO with the normal rebuilt from the depth (facets on low-poly meshes), as before |
 | `AURORA_DEBUG_MOTION=1` | The screen's motion vectors shown instead of the image |
 | `AURORA_TAA_MOTION=0` or `alt` | TAA reprojected through the camera alone, without the motion vectors, as before |
@@ -16411,6 +16412,16 @@ What the inventory must show with these scenarios:
   it); `AURORA_DEMO_CAMERA=close,800,600,1` with
   `AURORA_DEMO_DOUBLECLICK=walk,1100,640` (the avatar walks before a
   camera that stays): no ring of occlusion lags behind its feet.
+- **`AURORA_GTAO_F16=1|alt`**: the half-float trial of task `f16-gtao`.
+  `main`'s horizon math (angles, unit vectors, weights) runs in f16 from
+  `gtao_f16.wgsl`; depths, positions, screen offsets and the uniform block
+  stay f32, and every other GTAO entry is unchanged. The device is opened
+  with `SHADER_F16` only while the trial is on, and the pipeline is made
+  only where the device has it (the log says `GTAO F16 trial`); elsewhere
+  both values draw the ordinary `main`. `alt` switches every second, both
+  pipelines kept ready: with `AURORA_PROFILE=1` the `g_ssao` medians of the
+  even and odd seconds are the measurement, and the image should not change
+  (half-float steps in the occlusion are under the temporal accumulation).
 - **`AURORA_GTAO_NORMALS=depth|alt`**: GTAO starts from the surface normal
   of each pixel. The depth prepass draws the mesh's smooth normal beside
   the depth (`vs_depth_normal`, the shading's normal without its normal

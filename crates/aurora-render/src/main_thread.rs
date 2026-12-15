@@ -2859,6 +2859,11 @@ fn open_device(
     if !vr && ray_queries && crate::rt_shadows::wanted_at_open() {
         features |= crate::rt_shadows::FEATURES;
     }
+    // the GTAO f16 trial (gtao.rs): asked only while the trial is on, so a
+    // device without it opens as usual and the trial stays off
+    if crate::gtao::half_float_wanted_at_open() && afeat.contains(wgpu::Features::SHADER_F16) {
+        features |= wgpu::Features::SHADER_F16;
+    }
     let timestamps = afeat.contains(wgpu::Features::TIMESTAMP_QUERY);
     if timestamps {
         features |= wgpu::Features::TIMESTAMP_QUERY;

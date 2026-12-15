@@ -41,6 +41,12 @@
 //! occlusion stays the main pass's:
 //! the same image with the light on or off. `AURORA_SSIL=0|1|alt`
 //! overrides the setting (`alt`: on every other second).
+//!
+//! Trial (task `f16-gtao`): `AURORA_GTAO_F16=1|alt` runs `main` from
+//! `gtao_f16.wgsl`, whose horizon math is in f16 (depths, positions and
+//! the uniform block stay f32), when the device has `SHADER_F16` — asked
+//! for at open only while the trial is on. Off by default; kept or dropped
+//! by its measured `g_ssao` time under `alt`.
 
 use crate::compute_modules::ComputeModules;
 use crate::pipeline_cache::CachedPipelines;
@@ -342,6 +348,55 @@ impl Normals {
     }
 }
 
+/// `AURORA_GTAO_F16`: the trial that runs `main` in half float
+/// (`gtao_f16.wgsl`). Off unless asked (see the module doc).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HalfFloat {
+    Off,
+    On,
+    /// Half float one second, full float the next.
+    Alternate,
+}
+
+impl HalfFloat {
+    pub(crate) fn parse(v: Option<&str>) -> Self {
+        match v.map(str::trim) {
+            Some("1") | Some("on") => HalfFloat::On,
+            Some("alt") => HalfFloat::Alternate,
+            _ => HalfFloat::Off,
+        }
+    }
+
+    pub(crate) fn from_env() -> Self {
+        static MODE: std::sync::OnceLock<HalfFloat> = std::sync::OnceLock::new();
+        *MODE.get_or_init(|| HalfFloat::parse(std::env::var("AURORA_GTAO_F16").ok().as_deref()))
+    }
+
+    /// Whether the frame drawn `secs` whole seconds into the session takes
+    /// the half-float `main`.
+    pub(crate) fn applied(self, secs: u64) -> bool {
+        match self {
+            HalfFloat::On => true,
+            HalfFloat::Off => false,
+            HalfFloat::Alternate => secs.is_multiple_of(2),
+        }
+    }
+
+    /// `applied` at the seconds since the first frame that asked
+    /// (the renderer's `alt` switches keep their own clocks like this).
+    pub(crate) fn applied_now(self) -> bool {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let secs = START.get_or_init(std::time::Instant::now).elapsed().as_secs();
+        self.applied(secs)
+    }
+}
+
+/// Whether the device is opened with `SHADER_F16` for the trial
+/// (main_thread.rs).
+pub(crate) fn half_float_wanted_at_open() -> bool {
+    HalfFloat::from_env() != HalfFloat::Off
+}
+
 /// What a frame's occlusion knows of its frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Frame {
@@ -585,6 +640,10 @@ pub(crate) struct Gtao {
     prefilter0: (wgpu::ComputePipeline, wgpu::BindGroupLayout),
     prefilter: (wgpu::ComputePipeline, wgpu::BindGroupLayout),
     main: (wgpu::ComputePipeline, wgpu::BindGroupLayout),
+    /// `main` in half float, where the trial is on and the device has
+    /// `SHADER_F16` (its layout is made equal to `main`'s, so the same
+    /// bind groups serve both).
+    main_f16: Option<wgpu::ComputePipeline>,
     temporal: (wgpu::ComputePipeline, wgpu::BindGroupLayout),
     denoise: (wgpu::ComputePipeline, wgpu::BindGroupLayout),
     denoise_final: (wgpu::ComputePipeline, wgpu::BindGroupLayout),
@@ -750,7 +809,45 @@ impl Gtao {
             });
             (pipeline, layout)
         };
+        // the f16 trial: `main` again from gtao_f16.wgsl, only where the
+        // device has SHADER_F16 (asked for at open only while the trial is
+        // on, main_thread.rs)
+        let main_f16 = (HalfFloat::from_env() != HalfFloat::Off && device.features().contains(wgpu::Features::SHADER_F16)).then(|| {
+            let module = device.create_compute_module(wgpu::ShaderModuleDescriptor {
+                label: Some("gtao f16"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("shaders/gtao_f16.wgsl").into()),
+            });
+            let entries = [
+                uniform_entry(),
+                texture_entry(4, UNFILTERED),
+                storage_entry(5, AO_FORMAT),
+                storage_entry(6, EDGES_FORMAT),
+                texture_entry(11, UNFILTERED),
+                texture_entry(21, UNFILTERED),
+            ];
+            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("main f16"),
+                entries: &entries,
+            });
+            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("main f16"),
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            });
+            device.create_compute_pipeline_cached(&wgpu::ComputePipelineDescriptor {
+                label: Some("main f16"),
+                layout: Some(&pl),
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        });
+        if main_f16.is_some() {
+            log::info!("GTAO F16 trial: main in half float (AURORA_GTAO_F16)");
+        }
         Gtao {
+            main_f16,
             prefilter0: make(
                 "prefilter_depth0",
                 &[
@@ -1251,7 +1348,10 @@ impl Gtao {
         }
         // the occlusion (and the edges the blurs follow), with or without the
         // light, then the light alone
-        pass.set_pipeline(&self.main.0);
+        pass.set_pipeline(match &self.main_f16 {
+            Some(p) if HalfFloat::from_env().applied_now() => p,
+            _ => &self.main.0,
+        });
         pass.set_bind_group(0, &t.main, &[]);
         dispatch(&mut pass, groups(t.size));
         let il = t.indirect.as_ref().filter(|_| indirect);
@@ -1399,6 +1499,18 @@ mod tests {
         let alt: Vec<bool> = (0..4).map(|s| Temporal::Alternate.applied(s)).collect();
         assert_eq!(alt, [true, false, true, false]);
         assert!((0..4).all(|s| Temporal::On.applied(s) && !Temporal::Off.applied(s)));
+    }
+
+    #[test]
+    fn half_float_switch_is_off_by_default_and_alternates_every_second() {
+        assert_eq!(HalfFloat::parse(None), HalfFloat::Off);
+        assert_eq!(HalfFloat::parse(Some("0")), HalfFloat::Off);
+        assert_eq!(HalfFloat::parse(Some("1")), HalfFloat::On);
+        assert_eq!(HalfFloat::parse(Some(" on ")), HalfFloat::On);
+        assert_eq!(HalfFloat::parse(Some("alt")), HalfFloat::Alternate);
+        let alt: Vec<bool> = (0..4).map(|s| HalfFloat::Alternate.applied(s)).collect();
+        assert_eq!(alt, [true, false, true, false]);
+        assert!((0..4).all(|s| HalfFloat::On.applied(s) && !HalfFloat::Off.applied(s)));
     }
 
     #[test]
