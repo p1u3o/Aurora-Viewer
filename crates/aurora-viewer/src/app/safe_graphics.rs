@@ -119,11 +119,37 @@ fn spent_owned(spent: Option<&Values>, on_disk: Option<&Values>) -> bool {
     matches!((spent, on_disk), (Some(a), Some(b)) if a == b)
 }
 
-/// A backup being published on a worker: Potato applies when it lands
-/// (`finish_safe_backup`), so the frame thread never waits on the disk.
+/// A backup being published on a worker: the frame thread never waits
+/// on the disk. On the card Potato applies when it lands
+/// (`finish_safe_backup`); automatic recovery already put it in memory.
 pub(super) struct PendingSafeBackup {
     rx: std::sync::mpsc::Receiver<std::io::Result<()>>,
     automatic: bool,
+    /// The card's choice was withdrawn (Keep/Stay/Restore) while this
+    /// was publishing: a manual landing then switches nothing.
+    cancelled: bool,
+    /// The values kept aside, on a manual request: if the settings
+    /// changed since, the landing must not replace the edit.
+    snapshot: Option<Values>,
+}
+
+/// What a landed publication does.
+#[derive(Debug, PartialEq, Eq)]
+enum SafeFinish {
+    /// Switch to Potato.
+    Apply,
+    /// Leave the settings as they are, card closed.
+    Leave,
+}
+
+/// Automatic recovery always switches; a manual request switches
+/// unless withdrawn (cancelled) or overtaken by an edit.
+fn safe_finish(automatic: bool, cancelled: bool, edited: bool) -> SafeFinish {
+    if automatic || (!cancelled && !edited) {
+        SafeFinish::Apply
+    } else {
+        SafeFinish::Leave
+    }
 }
 
 /// Whether restoring the kept settings at `path` would change nothing:
@@ -195,10 +221,20 @@ impl App {
     /// Keep the settings as they are now aside, then switch to Potato:
     /// already on the safe graphics, the kept copy stays as it is. The
     /// publish runs on a worker (a flush, and a rename another program
-    /// may refuse for a while, are not frame work); Potato applies in
+    /// may refuse for a while, are not frame work). Automatic recovery
+    /// puts Potato in memory at once, so the renderer never reopens
+    /// with the settings that lost the GPU, and saves wait for the
+    /// landing (`safe_backup_pending`); on the card, Potato applies in
     /// `finish_safe_backup` when it lands.
     fn begin_safe_backup(&mut self, automatic: bool) {
-        if self.pending_safe_backup.is_some() {
+        if let Some(pending) = &mut self.pending_safe_backup {
+            // automatic recovery takes over a manual request: Potato
+            // now (the renderer reopens next), and its fallback below
+            if automatic && !pending.automatic {
+                pending.automatic = true;
+                Preset::Potato.apply(&mut self.settings);
+                self.settings.safe_backup_pending = true;
+            }
             return;
         }
         let path = backup_path();
@@ -222,30 +258,52 @@ impl App {
                     // already there must not damage it on a failed write
                     let _ = tx.send(crate::atomic_file::write(&path, &bytes));
                 });
-                self.pending_safe_backup = Some(PendingSafeBackup { rx, automatic });
+                self.pending_safe_backup = Some(PendingSafeBackup {
+                    rx,
+                    automatic,
+                    cancelled: false,
+                    snapshot: (!automatic).then_some(before),
+                });
+                if automatic {
+                    Preset::Potato.apply(&mut self.settings);
+                    self.settings.safe_backup_pending = true;
+                }
             }
-            Err(e) => self.finish_safe_backup(automatic, Err(e)),
+            Err(e) => self.finish_safe_backup(automatic, false, None, Err(e)),
         }
     }
 
-    /// A landed publication: Potato on, the settings saved. A failed
-    /// one refuses the switch on the card, as before; on automatic
-    /// recovery the switch happens anyway (the copy kept is whole,
-    /// only stale), because recovery failing to lower the load is worse.
-    fn finish_safe_backup(&mut self, automatic: bool, result: std::io::Result<()>) {
+    /// A landed publication: Potato on, the settings saved -- unless
+    /// the card's choice was withdrawn or overtaken by an edit while
+    /// it published (`safe_finish`). A failed one refuses the switch
+    /// on the card, as before; on automatic recovery the switch
+    /// happens anyway (the copy kept is whole, only stale), because
+    /// recovery failing to lower the load is worse.
+    fn finish_safe_backup(&mut self, automatic: bool, cancelled: bool, snapshot: Option<Values>, result: std::io::Result<()>) {
         match result {
             Ok(()) => {
-                Preset::Potato.apply(&mut self.settings);
-                self.safe_spent_backup = None;
-                log::info!("safe graphics on: Potato level, the settings before kept in {FILE}");
-                self.login_form.safe_graphics = Some(SafeGraphics::Active);
-                self.settings.save();
-                self.snapshots.settings_changed = true;
+                let edited = !automatic && snapshot.is_some_and(|before| Values::read(&self.settings.to_saved()) != before);
+                match safe_finish(automatic, cancelled, edited) {
+                    SafeFinish::Apply => {
+                        Preset::Potato.apply(&mut self.settings);
+                        self.safe_spent_backup = None;
+                        self.settings.safe_backup_pending = false;
+                        log::info!("safe graphics on: Potato level, the settings before kept in {FILE}");
+                        self.login_form.safe_graphics = Some(SafeGraphics::Active);
+                        self.settings.save();
+                        self.snapshots.settings_changed = true;
+                    }
+                    SafeFinish::Leave => {
+                        log::info!("safe graphics not applied: the choice was withdrawn or the settings changed while being kept aside");
+                        self.login_form.safe_graphics = None;
+                    }
+                }
             }
             Err(e) => {
                 if automatic {
                     log::warn!("the settings before not kept ({e}): {FILE} kept as it was, Potato applied");
                     Preset::Potato.apply(&mut self.settings);
+                    self.settings.safe_backup_pending = false;
                     self.settings.save();
                     self.snapshots.settings_changed = true;
                 } else {
@@ -257,6 +315,17 @@ impl App {
         }
     }
 
+    /// Withdraw a manual request still publishing (Keep, Stay,
+    /// Restore): its landing then leaves the settings as they are.
+    /// An automatic one (recovery) is not withdrawn here.
+    fn cancel_safe_backup(&mut self) {
+        if let Some(pending) = &mut self.pending_safe_backup
+            && !pending.automatic
+        {
+            pending.cancelled = true;
+        }
+    }
+
     /// A landed (or failed) publication, taken on the next frame.
     pub(super) fn poll_safe_backup(&mut self) {
         let Some(pending) = &self.pending_safe_backup else {
@@ -265,11 +334,16 @@ impl App {
         match pending.rx.try_recv() {
             Ok(result) => {
                 let pending = self.pending_safe_backup.take().expect("polled above");
-                self.finish_safe_backup(pending.automatic, result);
+                self.finish_safe_backup(pending.automatic, pending.cancelled, pending.snapshot, result);
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 let pending = self.pending_safe_backup.take().expect("polled above");
-                self.finish_safe_backup(pending.automatic, Err(std::io::Error::other("backup worker gone")));
+                self.finish_safe_backup(
+                    pending.automatic,
+                    pending.cancelled,
+                    pending.snapshot,
+                    Err(std::io::Error::other("backup worker gone")),
+                );
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
         }
@@ -287,11 +361,13 @@ impl App {
                 }
             }
             Choice::Keep => {
+                self.cancel_safe_backup();
                 log::info!("safe graphics declined");
                 self.login_form.safe_graphics = None;
                 return;
             }
             Choice::Restore => {
+                self.cancel_safe_backup();
                 // The card was checked at start, but Preferences stays
                 // reachable behind it: an edit since (the refresh rate
                 // included) is the user's own, and restoring would
@@ -326,6 +402,7 @@ impl App {
                 }
             }
             Choice::Stay => {
+                self.cancel_safe_backup();
                 let _ = std::fs::remove_file(&path);
                 self.safe_spent_backup = None;
                 log::info!("safe graphics kept; the settings kept aside dropped");
@@ -510,6 +587,17 @@ mod tests {
         assert!(left_by_hand(true, recognition(&settings, false)));
         assert!(left_by_hand(true, recognition(&settings, true)));
         assert_eq!(at_start(false, false, None), None);
+    }
+
+    /// A landed publication switches unless a manual request was
+    /// withdrawn or overtaken by an edit; automatic always switches.
+    #[test]
+    fn a_landed_publication_switches_unless_withdrawn_or_edited() {
+        assert_eq!(safe_finish(false, false, false), SafeFinish::Apply);
+        assert_eq!(safe_finish(false, true, false), SafeFinish::Leave);
+        assert_eq!(safe_finish(false, false, true), SafeFinish::Leave);
+        assert_eq!(safe_finish(true, true, true), SafeFinish::Apply);
+        assert_eq!(safe_finish(true, false, false), SafeFinish::Apply);
     }
 
     /// Automatic recovery may replace only the spent copy this session
