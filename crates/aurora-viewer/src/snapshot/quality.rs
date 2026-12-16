@@ -82,7 +82,6 @@ macro_rules! each_value {
             ssr,
             reflection_probes,
             probe_count,
-            probe_refresh,
             antialiasing,
             blend_order,
             anisotropy,
@@ -566,10 +565,6 @@ mod tests {
             ("avatar_physics_detail", Box::new(|s| s.avatar_physics_detail -= 0.25)),
             ("hdr_emissive", Box::new(|s| s.hdr_emissive = !s.hdr_emissive)),
             ("local_light_count", Box::new(|s| s.local_light_count -= 1)),
-            (
-                "probe_refresh",
-                Box::new(|s| s.probe_refresh = if s.probe_refresh == 30 { 20 } else { 30 }),
-            ),
         ];
         for (name, change) in changes {
             let mut s = Settings::default();
@@ -599,7 +594,6 @@ mod tests {
                 "avatar_physics_detail" => after.avatar_physics_detail == mine.avatar_physics_detail,
                 "hdr_emissive" => after.hdr_emissive == mine.hdr_emissive,
                 "local_light_count" => after.local_light_count == mine.local_light_count,
-                "probe_refresh" => after.probe_refresh == mine.probe_refresh,
                 _ => unreachable!(),
             };
             assert!(now_equal, "{name} was not kept when the boost ended");

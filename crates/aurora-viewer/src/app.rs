@@ -727,12 +727,6 @@ pub struct App {
     ime_preedit: bool,
     screen: Screen,
     login_form: LoginForm,
-    /// The backup this session kept after a Restore (its values): only
-    /// that copy may automatic recovery replace (app/safe_graphics.rs).
-    safe_spent_backup: Option<crate::graphics_presets::Values>,
-    /// A safe-graphics backup being published on a worker; Potato
-    /// applies when it lands (app/safe_graphics.rs).
-    pending_safe_backup: Option<safe_graphics::PendingSafeBackup>,
     // Bug report form (disabled, see main.rs):
     // bug_report: ui::bug_report::BugReportUi,
     login_progress: Option<(String, f32)>,
@@ -2484,8 +2478,6 @@ impl App {
             ime_preedit: false,
             screen: Screen::Login,
             login_form: LoginForm::default(),
-            safe_spent_backup: None,
-            pending_safe_backup: None,
             // Bug report form (disabled, see main.rs):
             // bug_report: Default::default(),
             login_progress: None,
@@ -8479,10 +8471,6 @@ impl App {
         if let Some(path) = self.name_cache_path() {
             self.world.social.avatar_names.save(&path);
         }
-        // a safe-graphics backup still publishing lands (or fails)
-        // before this save, so the shutdown save is not held back and
-        // the switch it gates is not lost with the process
-        self.finish_safe_backup_at_exit();
         self.settings.save();
         // the copies of the script editors closed just before (ui/scripts/backup.rs)
         self.script_editors.back_up_before_exit();
@@ -18671,11 +18659,6 @@ impl App {
             }
             LoginAction::None | LoginAction::Login => {}
         }
-        // after the login choices: a Keep, Stay or Restore captured
-        // in this frame's UI withdraws a manual publication before
-        // its landing is processed, so the landing cannot switch
-        // the settings the choice just declined to switch
-        self.poll_safe_backup();
         // the line first, then the typing stop it brings (sendChat, then
         // stopTyping)
         if let Some(c) = a.chat {

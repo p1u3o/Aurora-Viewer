@@ -131,7 +131,6 @@ impl Preset {
                 ssr: false,
                 reflection_probes: 0,
                 probe_count: 8,
-                probe_refresh: 5,
                 antialiasing: 0,
                 blend_order: 0,
                 anisotropy: 1,
@@ -165,7 +164,6 @@ impl Preset {
                 ssr: false,
                 reflection_probes: 0,
                 probe_count: 32,
-                probe_refresh: 10,
                 antialiasing: 0,
                 blend_order: 0,
                 anisotropy: 1,
@@ -198,7 +196,6 @@ impl Preset {
                 ssr: false,
                 reflection_probes: 1,
                 probe_count: 64,
-                probe_refresh: 20,
                 antialiasing: 1,
                 blend_order: 4,
                 anisotropy: 8,
@@ -233,7 +230,6 @@ impl Preset {
                 ssr: false,
                 reflection_probes: 2,
                 probe_count: 128,
-                probe_refresh: 30,
                 antialiasing: 6,
                 blend_order: 4,
                 anisotropy: 8,
@@ -252,8 +248,6 @@ impl Preset {
             Preset::Deluxe => Values {
                 effects: Effects::DELUXE,
                 projector_shadows: true,
-                // the Second Life viewer's pace at 60 fps: Deluxe holds nothing back
-                probe_refresh: 60,
                 ..Preset::High.values()
             },
         }
@@ -327,62 +321,12 @@ impl Preset {
     }
 }
 
-/// Whether the profile is exactly Potato apart from the probe refresh:
-/// a profile saved before the refresh was a setting holds none and
-/// reads as the default (20), which is not Potato's 5, so `matching`
-/// misses it. Used where that miss would lose something (the safe
-/// graphics kept aside, app/safe_graphics.rs); an ordinary older
-/// profile keeps the default and shows as custom until its level is
-/// applied again. Only the inherited default qualifies: a refresh the
-/// user set since (the setting saved by a build that has it) is their
-/// edit, and recognizing Potato anyway would lose it on Restore.
-pub(crate) fn is_potato_apart_from_probe_refresh(s: &Settings) -> bool {
-    if s.probe_refresh != crate::settings::PROBE_REFRESH_DEFAULT {
-        return false;
-    }
-    let potato = Preset::Potato.values();
-    Values {
-        probe_refresh: potato.probe_refresh,
-        ..at_rest(s)
-    }
-    .as_shown()
-        == potato.as_shown()
-}
-
-/// The values as they rest: while draw steps run (an arrival stepping
-/// the distance up), the user's distance they will give back, as the
-/// settings save writes it -- unless Autotune holds the distance,
-/// whose shown value `Values::read` already has.
-fn at_rest(s: &Settings) -> Values {
-    let mut values = Values::read(s);
-    if s.autotune_hold.is_none()
-        && let Some(stepping) = s.draw_stepping
-    {
-        values.draw_distance = stepping.user;
-    }
-    values
-}
-
-/// Whether the profile rests exactly at Potato: its values at rest
-/// (`at_rest`), so draw steps on their way up do not unmake it.
-pub(crate) fn is_potato_at_rest(s: &Settings) -> bool {
-    at_rest(s).as_shown() == Preset::Potato.values().as_shown()
-}
-
-/// Whether the profile is Potato's: exactly [`Preset::Potato`], or
-/// that apart from the inherited probe-refresh default (a profile
-/// saved before the refresh was a setting). Used where Potato must
-/// win over a launch override (the probe level, app.rs).
-pub(crate) fn is_potato_profile(s: &Settings) -> bool {
-    is_potato_at_rest(s) || is_potato_apart_from_probe_refresh(s)
-}
-
 /// The probe level in force: a launch override over the setting,
-/// except on a Potato profile, which keeps its level (the safe
-/// graphics over a profiling launch). One selection for the frame
-/// loop and for the profile log that reports it.
+/// except on the Potato level, which keeps its level (a profiling
+/// launch cannot undo the safe graphics). One selection for the
+/// frame loop and for the profile log that reports it.
 pub(crate) fn effective_probe_level(s: &Settings, launch_override: Option<u8>) -> u8 {
-    if is_potato_profile(s) {
+    if Preset::matching(s) == Some(Preset::Potato) {
         s.reflection_probes
     } else {
         launch_override.unwrap_or(s.reflection_probes)
@@ -500,8 +444,6 @@ pub(crate) fn deluxe_v45() -> Values {
         ssr: false,
         reflection_probes: 3,
         probe_count: 256,
-        // (files of then hold no probe refresh: the default it reads as)
-        probe_refresh: crate::settings::PROBE_REFRESH_DEFAULT,
         antialiasing: 6,
         blend_order: 4,
         anisotropy: 16,
@@ -561,8 +503,6 @@ pub(crate) fn high_v20() -> Values {
     Values {
         gtao_quality: 1,
         effects: Effects::OFF,
-        // (files of then hold no probe refresh: the default it reads as)
-        probe_refresh: crate::settings::PROBE_REFRESH_DEFAULT,
         ..Preset::High.values()
     }
 }
@@ -573,8 +513,6 @@ pub(crate) fn medium_v20() -> Values {
         ssao: 0,
         ao_method: 0,
         gtao_quality: 2,
-        // (files of then hold no probe refresh: the default it reads as)
-        probe_refresh: crate::settings::PROBE_REFRESH_DEFAULT,
         ..Preset::Medium.values()
     }
 }
@@ -692,10 +630,6 @@ pub(crate) fn upgrade_physics_detail(s: &mut Settings) {
             max_texture_resolution: level.max_texture_resolution,
             tree_lod_factor: level.tree_lod_factor,
             local_light_count: level.local_light_count,
-            // (files of then hold no probe refresh: left aside, as the
-            // lights are below, so the default it reads as cannot keep a
-            // Potato or Low profile from matching its level)
-            probe_refresh: level.probe_refresh,
             ..Values::read(s)
         };
         if current.as_shown() == level.as_shown() {
@@ -718,7 +652,6 @@ pub(crate) fn upgrade_hdr_emissive(s: &mut Settings) {
             max_texture_resolution: level.max_texture_resolution,
             tree_lod_factor: level.tree_lod_factor,
             local_light_count: level.local_light_count,
-            probe_refresh: level.probe_refresh,
             ..Values::read(s)
         };
         if current.as_shown() == level.as_shown() {
@@ -739,7 +672,6 @@ pub(crate) fn upgrade_max_texture_resolution(s: &mut Settings) {
             max_texture_resolution: level.max_texture_resolution,
             tree_lod_factor: level.tree_lod_factor,
             local_light_count: level.local_light_count,
-            probe_refresh: level.probe_refresh,
             ..Values::read(s)
         };
         if current.as_shown() == level.as_shown() {
@@ -759,7 +691,6 @@ pub(crate) fn upgrade_tree_detail(s: &mut Settings) {
         let current = Values {
             tree_lod_factor: level.tree_lod_factor,
             local_light_count: level.local_light_count,
-            probe_refresh: level.probe_refresh,
             ..Values::read(s)
         };
         if current.as_shown() == level.as_shown() {
@@ -777,7 +708,6 @@ pub(crate) fn upgrade_local_light_count(s: &mut Settings) {
     let level = Preset::Potato.values();
     let current = Values {
         local_light_count: level.local_light_count,
-        probe_refresh: level.probe_refresh,
         ..Values::read(s)
     };
     if current.as_shown() == level.as_shown() {
@@ -794,7 +724,6 @@ pub(crate) fn upgrade_blend_order(s: &mut Settings) {
         let level = level.values();
         let current = Values {
             blend_order: level.blend_order,
-            probe_refresh: level.probe_refresh,
             ..Values::read(s)
         };
         current.as_shown() == level.as_shown()
@@ -895,11 +824,6 @@ pub struct Values {
     pub ssr: bool,
     pub reflection_probes: u8,
     pub probe_count: u32,
-    /// `Settings::probe_refresh`: 5 in Potato, 10 in Low, 20 in Medium, 30
-    /// in High, 60 in Deluxe (a backup or a saved preset written before it
-    /// holds none: 20, the default then).
-    #[serde(default = "probe_refresh_default")]
-    pub probe_refresh: u32,
     pub antialiasing: u8,
     /// `Settings::blend_order`: the sorted order in Potato and Low, the exact
     /// one at its finest above (a backup or a saved preset written before
@@ -947,10 +871,6 @@ pub(crate) const BLEND_ORDER_STOCHASTIC: u8 = 5;
 
 fn blend_order_full() -> u8 {
     BLEND_ORDER_FULL
-}
-
-fn probe_refresh_default() -> u32 {
-    crate::settings::PROBE_REFRESH_DEFAULT
 }
 
 /// The method behind a `Settings::blend_order`, as the preferences show it:
@@ -1093,7 +1013,6 @@ impl Values {
             ssr: s.ssr,
             reflection_probes: s.reflection_probes,
             probe_count: s.probe_count,
-            probe_refresh: s.probe_refresh,
             antialiasing: s.antialiasing,
             blend_order: s.blend_order,
             anisotropy: s.anisotropy,
@@ -1137,9 +1056,6 @@ impl Values {
         s.ssr = self.ssr;
         s.reflection_probes = self.reflection_probes;
         s.probe_count = self.probe_count;
-        s.probe_refresh = self
-            .probe_refresh
-            .clamp(crate::settings::PROBE_REFRESH_MIN, crate::settings::PROBE_REFRESH_MAX);
         s.antialiasing = self.antialiasing;
         s.blend_order = self.blend_order;
         s.anisotropy = self.anisotropy;
@@ -1268,48 +1184,17 @@ mod tests {
         assert_eq!(s.weather.quality, WeatherQuality::High);
     }
 
+    /// The launch probe-level override applies over the setting,
+    /// but Potato keeps its own level either way.
     #[test]
-    fn a_potato_profile_is_potato_with_or_without_the_inherited_refresh() {
+    fn a_launch_probe_level_override_loses_to_potato() {
         let mut s = Settings::default();
-        Preset::Potato.apply(&mut s);
-        assert!(is_potato_profile(&s));
-        // saved before the refresh was a setting: it reads as the default
-        s.probe_refresh = crate::settings::PROBE_REFRESH_DEFAULT;
-        assert!(is_potato_profile(&s));
-        // a refresh set since is an edit, and another level is not Potato
-        s.probe_refresh = 30;
-        assert!(!is_potato_profile(&s));
         Preset::Deluxe.apply(&mut s);
-        assert!(!is_potato_profile(&s));
-    }
-
-    #[test]
-    fn potato_keeps_its_probe_level_over_a_launch_override() {
-        let mut s = Settings::default();
-        Preset::Potato.apply(&mut s);
-        assert_eq!(effective_probe_level(&s, Some(3)), s.reflection_probes);
-        Preset::Deluxe.apply(&mut s);
-        assert_eq!(effective_probe_level(&s, Some(3)), 3);
+        assert_eq!(effective_probe_level(&s, Some(1)), 1);
         assert_eq!(effective_probe_level(&s, None), s.reflection_probes);
-    }
-
-    #[test]
-    fn draw_steps_do_not_unmake_a_potato_profile() {
-        let mut s = Settings::default();
         Preset::Potato.apply(&mut s);
-        // an arrival stepping the distance up from 32 to the user's 64
-        s.draw_distance = 32.0;
-        s.draw_stepping = Some(crate::settings::draw_stepping::Stepping {
-            user: 64.0,
-            step: 32.0,
-            next: std::time::Instant::now(),
-        });
-        assert!(is_potato_at_rest(&s));
-        assert!(is_potato_profile(&s));
         assert_eq!(effective_probe_level(&s, Some(3)), s.reflection_probes);
-        // the inherited refresh (saved before it was a setting) too
-        s.probe_refresh = crate::settings::PROBE_REFRESH_DEFAULT;
-        assert!(is_potato_profile(&s));
+        assert_eq!(effective_probe_level(&s, None), s.reflection_probes);
     }
 
     #[test]
@@ -1320,29 +1205,6 @@ mod tests {
             assert_eq!(Preset::matching(&s), Some(preset), "{preset:?}");
             assert_eq!(s.shadows, s.shadow_quality > 0);
         }
-    }
-
-    #[test]
-    fn each_level_sets_its_probe_refresh_rate() {
-        for (preset, rate) in [
-            (Preset::Potato, 5),
-            (Preset::Low, 10),
-            (Preset::Medium, 20),
-            (Preset::High, 30),
-            (Preset::Deluxe, 60),
-        ] {
-            let mut s = Settings::default();
-            preset.apply(&mut s);
-            assert_eq!(s.probe_refresh, rate, "{preset:?}");
-            assert_eq!(Preset::matching(&s), Some(preset), "{preset:?}");
-        }
-        // a saved preset written before the rate holds none: 20, the default
-        let mut v = Preset::High.values();
-        v.probe_refresh = crate::settings::PROBE_REFRESH_DEFAULT;
-        let json = serde_json::to_string(&v).expect("a values");
-        let json = json.replace(&format!("\"probe_refresh\":{},", crate::settings::PROBE_REFRESH_DEFAULT), "");
-        let back: Values = serde_json::from_str(&json).expect("the old values");
-        assert_eq!(back.probe_refresh, crate::settings::PROBE_REFRESH_DEFAULT);
     }
 
     #[test]
@@ -1625,41 +1487,6 @@ mod tests {
     }
 
     #[test]
-    fn an_older_file_without_the_probe_refresh_still_migrates() {
-        // a file written before the probe refresh was a setting holds
-        // none: it reads as the default (20), which is neither Potato's
-        // nor Low's. The historical upgrades leave the field aside, so
-        // the profile still matches its level; the loaded setting keeps
-        // the default (the upgrades never write it).
-        let fixture = |preset: Preset| {
-            let mut json = serde_json::to_value(preset.values()).expect("values serialize");
-            json.as_object_mut().expect("an object").remove("probe_refresh");
-            let read: Values = serde_json::from_value(json).expect("file without the field");
-            assert_eq!(read.probe_refresh, crate::settings::PROBE_REFRESH_DEFAULT);
-            let mut s = Settings::default();
-            read.write(&mut s);
-            s
-        };
-        // version 37 on Potato: every light, the blend order of now
-        let mut s = fixture(Preset::Potato);
-        assert_eq!(s.probe_refresh, crate::settings::PROBE_REFRESH_DEFAULT);
-        s.local_light_count = ALL_LIGHTS;
-        upgrade_local_light_count(&mut s);
-        assert_eq!(s.local_light_count, 8);
-        assert_eq!(s.probe_refresh, crate::settings::PROBE_REFRESH_DEFAULT);
-        let mut s = fixture(Preset::Potato);
-        upgrade_blend_order(&mut s);
-        assert_eq!(s.blend_order, 0);
-        assert_eq!(s.probe_refresh, crate::settings::PROBE_REFRESH_DEFAULT);
-        // and on Low, through the earlier upgrades
-        let mut s = fixture(Preset::Low);
-        s.avatar_physics_detail = 1.0;
-        upgrade_physics_detail(&mut s);
-        assert_eq!(s.avatar_physics_detail, Preset::Low.values().avatar_physics_detail);
-        assert_eq!(s.probe_refresh, crate::settings::PROBE_REFRESH_DEFAULT);
-    }
-
-    #[test]
     fn values_stay_inside_what_the_page_offers() {
         for preset in Preset::ALL {
             let v = preset.values();
@@ -1782,7 +1609,6 @@ mod tests {
             Values {
                 effects: Effects::DELUXE,
                 projector_shadows: true,
-                probe_refresh: 60,
                 ..Preset::High.values()
             }
         );
@@ -1853,7 +1679,6 @@ mod tests {
         s.ray_tracing = RayTracingSettings { enabled: false, ..all };
         assert_eq!(Preset::matching(&s), None);
         s.projector_shadows = false;
-        s.probe_refresh = Preset::High.values().probe_refresh;
         assert_eq!(Preset::matching(&s), Some(Preset::High));
         s.projector_shadows = true;
         for changed in [
@@ -1867,7 +1692,6 @@ mod tests {
             assert_eq!(Preset::matching(&s), None, "{changed:?}");
         }
         s.ray_tracing = all;
-        s.probe_refresh = Preset::Deluxe.values().probe_refresh;
         assert_eq!(Preset::matching(&s), Some(Preset::Deluxe));
         // a saved profile and the safe graphics' backup keep it, and one
         // written before it reads as off

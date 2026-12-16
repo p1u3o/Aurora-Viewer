@@ -263,7 +263,6 @@ impl Settings {
         self.interface_account = current.interface_account.clone();
         self.chat_log_account = current.chat_log_account.clone();
         self.photo_held = current.photo_held.clone();
-        self.safe_backup_pending = current.safe_backup_pending;
         self.draw_stepping = current.draw_stepping;
         // (Autotune's hold: without it, the tuned values would become the
         // user's and be saved)

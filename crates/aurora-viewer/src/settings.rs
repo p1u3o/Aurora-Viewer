@@ -1872,12 +1872,6 @@ pub struct Settings {
     /// written in their place.
     #[serde(skip)]
     pub photo_held: Option<crate::snapshot::quality::Held>,
-    /// A safe-graphics backup is being published after automatic
-    /// recovery already put Potato in memory (app/safe_graphics.rs):
-    /// saves wait until it lands (`save`), so Potato is never persisted
-    /// with nothing kept aside to restore from.
-    #[serde(skip)]
-    pub safe_backup_pending: bool,
     /// About Land as Firestorm's nine tabs (`ui/land`) instead of the
     /// overview and the settings grouped by intent (`ui/land/aurora`).
     pub classic_about_land: bool,
@@ -3335,7 +3329,6 @@ impl Default for Settings {
             world_map_style: WorldMapStyle::Aurora,
             photo_window: PhotoWindowStyle::Aurora,
             photo_held: None,
-            safe_backup_pending: false,
             classic_about_land: false,
             classic_search: false,
             classic_region_estate: false,
@@ -4687,11 +4680,6 @@ impl Settings {
     /// the frame thread does not wait for the disk, and a save not started
     /// yet is replaced by the newer one.
     pub fn save(&self) {
-        // a safe-graphics publication in flight (`safe_backup_pending`):
-        // the save at its finish writes the then-current settings
-        if self.safe_backup_pending {
-            return;
-        }
         self.save_autoresponse_account();
         self.save_interface_account();
         let copy = self.to_saved();
