@@ -13410,6 +13410,7 @@ impl Backend {
         let films = self.film_reads.answers();
         FrameResult {
             index,
+            generation: stats.generation,
             stats,
             hover: self.depth_pick.latest(),
             picks: self.depth_pick.take_click_answers(),
@@ -13730,6 +13731,7 @@ impl Backend {
         let mut other = FramePacket {
             output: None,
             index: packet.index,
+            generation: packet.generation,
             writes: Default::default(),
             uploads: packet.uploads.empty_sibling(),
             scene: packet.scene.clone(),
@@ -14215,6 +14217,7 @@ impl Backend {
         let FramePacket {
             output,
             index,
+            generation,
             mut writes,
             uploads: mut frame_uploads,
             scene,
@@ -21989,6 +21992,7 @@ impl Backend {
             });
         stats.gpu_elements = self.timer.as_ref().and_then(|t| t.last_elements);
         stats.frame_index = index;
+        stats.generation = generation;
         stats.render_started = Some(t_acquire);
         stats.gpu_frame_index = self.timer.as_ref().and_then(|t| t.last_elements.map(|_| t.last_frame));
         stats.gpu_spans = self.timer.as_ref().and_then(|t| t.last_spans);
