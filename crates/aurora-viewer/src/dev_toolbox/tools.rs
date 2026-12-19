@@ -123,6 +123,7 @@ const TOOLS: &[Tool] = &[
     t("P5", K::Toggle, "route", G::Network),
     t("P6", K::Toggle, "clock-filled", G::Network),
     t("P7", K::Toggle, "chart-area-line-filled", G::Network),
+    t("P8", K::Window, "chart-dots-filled", G::Network),
     t("M1", K::Toggle, "movie", G::Network),
 ];
 
@@ -200,6 +201,7 @@ pub fn label(id: &str) -> &'static str {
         "P5" => tr!("dev-toolbox-p5"),
         "P6" => tr!("dev-toolbox-p6"),
         "P7" => tr!("dev-toolbox-p7"),
+        "P8" => tr!("dev-toolbox-p8"),
         "M1" => tr!("dev-toolbox-m1"),
         "T1" => tr!("dev-toolbox-t1"),
         "T2" => tr!("dev-toolbox-t2"),
