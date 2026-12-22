@@ -966,7 +966,7 @@ fn paint_document_tab(
     w: f32,
     rect: egui::Rect,
     radius: egui::CornerRadius,
-    bar_bottom: f32,
+    attach_bottom: f32,
     sel: bool,
     hovered: bool,
     close_hovered: bool,
@@ -974,9 +974,10 @@ fn paint_document_tab(
     close: egui::Rect,
     ui: &mut egui::Ui,
 ) {
-    // Attached to the strip's bottom edge, rounded at the top only:
-    // selection reads as the raised face itself, no rule under it.
-    let fill_rect = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.top()), egui::pos2(rect.right(), bar_bottom));
+    // Attached to the source panel below, rounded at the top only:
+    // selection reads as the raised face itself, no rule under it,
+    // and the tab joins the panel it shows.
+    let fill_rect = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.top()), egui::pos2(rect.right(), attach_bottom));
     let mut top_radius = radius;
     top_radius.sw = 0;
     top_radius.se = 0;
@@ -1107,6 +1108,9 @@ pub(super) fn document_tabs(
     }
     // Tabs paint and take clicks only in the reserved viewport: the
     // chevrons at the bar's right end own the rest of the track.
+    // The selected tab's face runs from the strip down to the source
+    // panel's top edge (the layout gap below the bar), joining them.
+    let attach_bottom = bar.bottom() + ui.spacing().item_spacing.y;
     let view_rect = if chevrons {
         egui::Rect::from_min_max(
             bar.min,
@@ -1254,7 +1258,7 @@ pub(super) fn document_tabs(
             *w,
             tab,
             radius,
-            bar.bottom(),
+            attach_bottom,
             sel,
             hovered,
             close_hovered,
@@ -1327,7 +1331,7 @@ pub(super) fn document_tabs(
             w,
             rect,
             radius,
-            bar.bottom(),
+            attach_bottom,
             sel,
             hovered,
             false,
