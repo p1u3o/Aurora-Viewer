@@ -173,6 +173,10 @@ pub struct ScriptSettings {
 /// ExternalWebsocketSyncPort's default.
 pub const WEBSOCKET_PORT: u16 = 9020;
 
+/// Single window mode's default, shared by the settings and the
+/// editors' own mirror of it: scripts open as tabs in one window.
+pub(super) const SINGLE_WINDOW_DEFAULT: bool = true;
+
 impl Default for ScriptSettings {
     fn default() -> Self {
         Self {
@@ -187,7 +191,7 @@ impl Default for ScriptSettings {
             highlight_bracket: true,
             highlight_current_line: true,
             word_wrap: true,
-            single_window: true,
+            single_window: SINGLE_WINDOW_DEFAULT,
             param_pills: true,
             minimap: true,
             minimap_width: 60,

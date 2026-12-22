@@ -402,11 +402,7 @@ pub(super) fn body(
     actions: &mut Vec<Action>,
     tabs: &[TabInfo],
     selected: &Option<aurora_net::scripts::ScriptTarget>,
-    tab_scroll: &mut f32,
-    tab_rects: &mut std::collections::HashMap<aurora_net::scripts::ScriptTarget, egui::Rect>,
-    tab_close_rects: &mut std::collections::HashMap<aurora_net::scripts::ScriptTarget, egui::Rect>,
-    tab_bar_rect: &mut Option<egui::Rect>,
-    tab_drag: &mut Option<TabDrag>,
+    tabs_state: &mut TabBarState,
 ) -> Option<TabPick> {
     let ctx = ui.ctx().clone();
     e.tools.body_top = ui.cursor().top();
@@ -450,17 +446,7 @@ pub(super) fn body(
     let tab_pick = if tabs.is_empty() {
         None
     } else {
-        document_tabs(
-            ui,
-            p,
-            tabs,
-            selected,
-            tab_scroll,
-            tab_rects,
-            tab_close_rects,
-            tab_bar_rect,
-            tab_drag,
-        )
+        document_tabs(ui, p, tabs, selected, tabs_state)
     };
     // Measure the actual controls: the tabs and diagnostics.
     // Repaint after a width/status change, without replaying
@@ -849,6 +835,28 @@ pub(super) struct TabInfo {
     pub(super) dirty: bool,
 }
 
+/// Everything the document tab bar keeps between frames, owned by
+/// the editors: its scroll offset and the rects it last drew (for the
+/// tests and the demo pointer), the tab being dragged, whether the
+/// selected tab is to be revealed at the next drawing, and the
+/// measured tab widths (a rename, a dirty dot or a font change
+/// re-measures that tab, never the whole bar).
+#[derive(Default)]
+pub(super) struct TabBarState {
+    pub(super) scroll: f32,
+    pub(super) rects: std::collections::HashMap<aurora_net::scripts::ScriptTarget, egui::Rect>,
+    pub(super) close_rects: std::collections::HashMap<aurora_net::scripts::ScriptTarget, egui::Rect>,
+    pub(super) bar_rect: Option<egui::Rect>,
+    pub(super) scroll_left: Option<egui::Rect>,
+    pub(super) scroll_right: Option<egui::Rect>,
+    pub(super) drag: Option<TabDrag>,
+    /// Reveal the selected tab at the next drawing, once: set when
+    /// the selection changes, so chevron scrolling is not fought
+    /// back to the selected tab every frame.
+    pub(super) reveal: bool,
+    widths: std::collections::HashMap<aurora_net::scripts::ScriptTarget, (String, bool, egui::FontId, f32, f32)>,
+}
+
 /// What a click on the document tab bar asked for.
 pub(super) enum TabPick {
     Select(aurora_net::scripts::ScriptTarget),
@@ -951,43 +959,63 @@ fn paint_document_tab(
 /// The document tabs under the toolbar: one tab per open script, in the
 /// order they were opened, with the selected one lit like the shared tab
 /// strips (`widgets::tabs`) and a dot on an unsaved one. The bar scrolls
-/// sideways when the tabs overflow (the chevrons at its right end), and
-/// the offset always keeps the selected tab in view. The tab rects are
-/// handed back through `rects` and `close_rects` for the tests and the
-/// demo pointer. Only the click is reported: the caller owns selection.
-#[allow(clippy::too_many_arguments)]
+/// sideways when the tabs overflow (the chevrons at its right end); a
+/// selection change reveals its tab once, after which the offset is
+/// the user's own. The tab rects are handed back through `state` for
+/// the tests and the demo pointer. Only the click is reported: the
+/// caller owns selection.
 pub(super) fn document_tabs(
     ui: &mut egui::Ui,
     p: &Palette,
     tabs: &[TabInfo],
     selected: &Option<aurora_net::scripts::ScriptTarget>,
-    scroll: &mut f32,
-    rects: &mut std::collections::HashMap<aurora_net::scripts::ScriptTarget, egui::Rect>,
-    close_rects: &mut std::collections::HashMap<aurora_net::scripts::ScriptTarget, egui::Rect>,
-    bar_rect: &mut Option<egui::Rect>,
-    drag: &mut Option<TabDrag>,
+    state: &mut TabBarState,
 ) -> Option<TabPick> {
-    rects.clear();
-    close_rects.clear();
-    if drag.as_ref().is_some_and(|d| !tabs.iter().any(|t| t.target == d.target)) {
-        *drag = None;
+    state.rects.clear();
+    state.close_rects.clear();
+    state.scroll_left = None;
+    state.scroll_right = None;
+    // A tab reaped mid-drag (its save-close acknowledgement) must not
+    // leave the carried index pointing at another tab: re-derive it
+    // from the carried target, or drop the drag if it is gone.
+    if let Some(d) = state.drag.as_mut() {
+        match tabs.iter().position(|t| t.target == d.target) {
+            Some(i) => {
+                d.from = i;
+                d.insert_at = d.insert_at.min(tabs.len().saturating_sub(1));
+            }
+            None => state.drag = None,
+        }
     }
     let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), DOCUMENT_TAB_H), egui::Sense::hover());
     if ui.is_sizing_pass() {
         return None;
     }
-    *bar_rect = Some(bar);
+    state.bar_rect = Some(bar);
     let radius = ui.visuals().window_corner_radius;
     ui.painter().rect_filled(bar, radius, p.field);
     let font = crate::ui::widgets::control_font(ui, 12.0);
     let dot_w = 14.0;
+    state.widths.retain(|t, _| tabs.iter().any(|x| x.target == *t));
     let mut widths = Vec::with_capacity(tabs.len());
     let mut truncated = Vec::with_capacity(tabs.len());
     for e in tabs {
-        let full = ui.fonts_mut(|f| f.layout_no_wrap(e.name.clone(), font.clone(), egui::Color32::PLACEHOLDER).size().x);
+        let hit = state
+            .widths
+            .get(&e.target)
+            .filter(|(name, dirty, known_font, _, _)| name == &e.name && *dirty == e.dirty && known_font == &font)
+            .map(|(_, _, _, w, full)| (*w, *full));
+        let (tab_w, full) = match hit {
+            Some(hit) => hit,
+            None => {
+                let full = ui.fonts_mut(|f| f.layout_no_wrap(e.name.clone(), font.clone(), egui::Color32::PLACEHOLDER).size().x);
+                let tab_w = 10.0 + if e.dirty { dot_w } else { 0.0 } + full.min(DOCUMENT_TAB_NAME_MAX) + 6.0 + 18.0 + 8.0;
+                state.widths.insert(e.target, (e.name.clone(), e.dirty, font.clone(), tab_w, full));
+                (tab_w, full)
+            }
+        };
         truncated.push(full > DOCUMENT_TAB_NAME_MAX);
-        let name_w = full.min(DOCUMENT_TAB_NAME_MAX);
-        widths.push(10.0 + if e.dirty { dot_w } else { 0.0 } + name_w + 6.0 + 18.0 + 8.0);
+        widths.push(tab_w);
     }
     let pad = 3.0;
     let gaps = DOCUMENT_TAB_GAP * tabs.len().saturating_sub(1) as f32;
@@ -996,33 +1024,48 @@ pub(super) fn document_tabs(
     let chevrons = total > bar.width();
     let view_w = (bar.width() - pad * 2.0 - if chevrons { chevron_w * 2.0 + DOCUMENT_TAB_GAP } else { 0.0 }).max(40.0);
     let max_scroll = (total - pad * 2.0 - view_w).max(0.0);
-    *scroll = scroll.clamp(0.0, max_scroll);
-    if let Some(want) = selected {
+    state.scroll = state.scroll.clamp(0.0, max_scroll);
+    // Reveal the selected tab only when the selection just changed
+    // (the caller sets `reveal`): chevron scrolling is the user's
+    // own from then on, never fought back to the selected tab.
+    if std::mem::take(&mut state.reveal)
+        && let Some(want) = selected
+    {
         let mut at = pad;
         for (e, w) in tabs.iter().zip(&widths) {
             if e.target == *want {
-                if at < *scroll {
-                    *scroll = at;
-                } else if at + w > *scroll + view_w {
-                    *scroll = at + w - view_w;
+                if at < state.scroll {
+                    state.scroll = at;
+                } else if at + w > state.scroll + view_w {
+                    state.scroll = at + w - view_w;
                 }
                 break;
             }
             at += w + DOCUMENT_TAB_GAP;
         }
-        *scroll = scroll.clamp(0.0, max_scroll);
+        state.scroll = state.scroll.clamp(0.0, max_scroll);
     }
+    // Tabs paint and take clicks only in the reserved viewport: the
+    // chevrons at the bar's right end own the rest of the track.
+    let view_rect = if chevrons {
+        egui::Rect::from_min_max(
+            bar.min,
+            egui::pos2(bar.right() - pad - chevron_w * 2.0 - DOCUMENT_TAB_GAP, bar.bottom()),
+        )
+    } else {
+        bar
+    };
     // Where each tab stands in opening order, before any drag: the
     // place a carried tab would take is counted against these centres.
     let mut base_lefts = Vec::with_capacity(tabs.len());
     {
-        let mut at = bar.left() + pad - *scroll;
+        let mut at = bar.left() + pad - state.scroll;
         for w in &widths {
             base_lefts.push(at);
             at += w + DOCUMENT_TAB_GAP;
         }
     }
-    if let Some(d) = drag.as_mut()
+    if let Some(d) = state.drag.as_mut()
         && let Some(pointer) = ui.ctx().input(|i| i.pointer.interact_pos())
     {
         let centre = pointer.x - d.grab_dx + widths[d.from] / 2.0;
@@ -1036,13 +1079,13 @@ pub(super) fn document_tabs(
     }
     // While a tab is carried the others close ranks behind it (it is
     // painted last, under the pointer) and a line shows its place.
-    let drag_target = drag.as_ref().map(|d| d.target);
+    let drag_target = state.drag.as_ref().map(|d| d.target);
     let order: Vec<usize> = (0..tabs.len()).filter(|&i| Some(tabs[i].target) != drag_target).collect();
     let pointer_x = ui.ctx().input(|i| i.pointer.interact_pos()).map(|pos| pos.x);
-    let painter = ui.painter().with_clip_rect(bar);
+    let painter = ui.painter().with_clip_rect(view_rect);
     let mut pick = None;
-    let mut x = bar.left() + pad - *scroll;
-    let insert_at = drag.as_ref().map(|d| d.insert_at);
+    let mut x = bar.left() + pad - state.scroll;
+    let insert_at = state.drag.as_ref().map(|d| d.insert_at);
     let mut flow_count = 0;
     let mut line_x: Option<f32> = None;
     for &index in &order {
@@ -1052,9 +1095,9 @@ pub(super) fn document_tabs(
             line_x = Some(x - DOCUMENT_TAB_GAP / 2.0);
         }
         let tab = egui::Rect::from_min_size(egui::pos2(x, bar.top() + 3.0), Vec2::new(*w, DOCUMENT_TAB_H - 6.0));
-        rects.insert(e.target, tab);
+        state.rects.insert(e.target, tab);
         let sel = selected.as_ref() == Some(&e.target);
-        let visible = tab.intersect(bar);
+        let visible = tab.intersect(view_rect);
         let mut hovered = false;
         if visible.width() >= 8.0 {
             let mut resp = ui.interact(
@@ -1083,7 +1126,7 @@ pub(super) fn document_tabs(
                     .ctx()
                     .input(|i| i.pointer.interact_pos())
                     .map_or(0.0, |pos| (pos.x - base_lefts[index]).clamp(0.0, *w));
-                *drag = Some(TabDrag {
+                state.drag = Some(TabDrag {
                     target: e.target,
                     grab_dx,
                     from: index,
@@ -1093,7 +1136,7 @@ pub(super) fn document_tabs(
                     pick = Some(TabPick::Select(e.target));
                 }
             } else if resp.drag_stopped_by(egui::PointerButton::Primary) {
-                match drag.take() {
+                match state.drag.take() {
                     Some(d) if d.target == e.target => {
                         if d.insert_at != d.from && pick.is_none() {
                             pick = Some(TabPick::Reorder {
@@ -1102,7 +1145,7 @@ pub(super) fn document_tabs(
                             });
                         }
                     }
-                    other => *drag = other,
+                    other => state.drag = other,
                 }
             }
             if resp.clicked() && !sel && pick.is_none() {
@@ -1110,8 +1153,8 @@ pub(super) fn document_tabs(
             }
         }
         let close = egui::Rect::from_center_size(egui::pos2(tab.right() - 8.0 - 9.0, tab.center().y), Vec2::splat(18.0));
-        close_rects.insert(e.target, close);
-        let close_visible = close.intersect(bar);
+        state.close_rects.insert(e.target, close);
+        let close_visible = close.intersect(view_rect);
         let mut close_hovered = false;
         if close_visible.width() >= 8.0 {
             let resp = ui.interact(
@@ -1147,7 +1190,7 @@ pub(super) fn document_tabs(
     // The carried tab, last and under the pointer: the others have
     // closed ranks, the line marks the place it would take, clamped
     // to the bar so its own drag keeps reporting.
-    if let Some(d) = drag.as_ref().copied() {
+    if let Some(d) = state.drag.as_ref().copied() {
         let e = &tabs[d.from];
         let w = widths[d.from];
         if line_x.is_none() && insert_at == Some(flow_count) {
@@ -1164,12 +1207,12 @@ pub(super) fn document_tabs(
             .map(|px| (px - d.grab_dx).clamp(bar.left(), (bar.right() - w).max(bar.left())))
             .unwrap_or(base_lefts[d.from]);
         let rect = egui::Rect::from_min_size(egui::pos2(fx, bar.top() + 3.0), Vec2::new(w, DOCUMENT_TAB_H - 6.0));
-        rects.insert(e.target, rect);
+        state.rects.insert(e.target, rect);
         let close = egui::Rect::from_center_size(egui::pos2(rect.right() - 8.0 - 9.0, rect.center().y), Vec2::splat(18.0));
-        close_rects.insert(e.target, close);
+        state.close_rects.insert(e.target, close);
         let sel = selected.as_ref() == Some(&e.target);
         let mut hovered = false;
-        let visible = rect.intersect(bar);
+        let visible = rect.intersect(view_rect);
         if visible.width() >= 8.0 {
             let mut resp = ui.interact(
                 visible,
@@ -1182,7 +1225,7 @@ pub(super) fn document_tabs(
                 resp = resp.on_hover_text(e.name.clone());
             }
             if resp.drag_stopped_by(egui::PointerButton::Primary) {
-                *drag = None;
+                state.drag = None;
                 if d.insert_at != d.from && pick.is_none() {
                     pick = Some(TabPick::Reorder {
                         target: e.target,
@@ -1195,13 +1238,20 @@ pub(super) fn document_tabs(
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     }
     if chevrons {
+        // Outside the tabs' viewport clipping, over the track's end.
+        let painter = ui.painter();
         let mut at = bar.right() - pad - chevron_w * 2.0 - DOCUMENT_TAB_GAP;
         for (left_side, icon, fallback, tip) in [
             (true, "chevron-left", "‹", aurora_i18n::tr!("script-tabs-scroll-left")),
             (false, "chevron-right", "›", aurora_i18n::tr!("script-tabs-scroll-right")),
         ] {
             let rect = egui::Rect::from_min_size(egui::pos2(at, bar.top() + 3.0), Vec2::new(chevron_w, DOCUMENT_TAB_H - 6.0));
-            let enabled = if left_side { *scroll > 0.0 } else { *scroll < max_scroll };
+            if left_side {
+                state.scroll_left = Some(rect);
+            } else {
+                state.scroll_right = Some(rect);
+            }
+            let enabled = if left_side { state.scroll > 0.0 } else { state.scroll < max_scroll };
             let resp = ui.interact(
                 rect,
                 egui::Id::unique(if left_side { "script_tabs_left" } else { "script_tabs_right" }),
@@ -1211,7 +1261,7 @@ pub(super) fn document_tabs(
                 painter.rect_filled(rect, radius, p.raised);
             }
             tab_icon(
-                &painter,
+                painter,
                 icon,
                 fallback,
                 rect.center(),
@@ -1220,10 +1270,10 @@ pub(super) fn document_tabs(
             );
             let resp = resp.on_hover_text(tip);
             if enabled && resp.clicked() {
-                *scroll = if left_side {
-                    (*scroll - view_w).max(0.0)
+                state.scroll = if left_side {
+                    (state.scroll - view_w).max(0.0)
                 } else {
-                    (*scroll + view_w).min(max_scroll)
+                    (state.scroll + view_w).min(max_scroll)
                 };
             }
             at += chevron_w + DOCUMENT_TAB_GAP;
@@ -4163,27 +4213,8 @@ mod tests {
         actions: &mut Vec<Action>,
     ) {
         let selected = None;
-        let mut tab_scroll = 0.0;
-        let mut tab_rects = std::collections::HashMap::new();
-        let mut tab_close_rects = std::collections::HashMap::new();
-        let mut tab_bar_rect = None;
-        let mut tab_drag = None;
-        let _ = body(
-            ui,
-            p,
-            e,
-            id,
-            settings,
-            prefs,
-            actions,
-            &[],
-            &selected,
-            &mut tab_scroll,
-            &mut tab_rects,
-            &mut tab_close_rects,
-            &mut tab_bar_rect,
-            &mut tab_drag,
-        );
+        let mut tabs_state = TabBarState::default();
+        let _ = body(ui, p, e, id, settings, prefs, actions, &[], &selected, &mut tabs_state);
     }
 
     /// One toolbar frame over `controls`: the shapes it paints and the

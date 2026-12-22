@@ -405,6 +405,7 @@ impl App {
                     | "object-preprocessor"
                     | "object-running"
                     | "tabs"
+                    | "tabs-overflow"
             ) {
                 crate::world::inventory::demo::seed(&mut self.world.inventory, self.world.agent_id);
                 let item = Uuid::from_u128(8102);
@@ -518,10 +519,11 @@ impl App {
                     }
                 }
             }
-            if mode == "tabs" {
+            if matches!(mode.as_str(), "tabs" | "tabs-overflow") {
                 // An inventory script, then a script of the plaza torus
                 // and of another object: all three take tabs in the one
-                // editor window, the last opened on show.
+                // editor window, the last opened on show. The overflow
+                // mode opens six more objects' scripts, past the bar.
                 crate::world::inventory::demo::seed(&mut self.world.inventory, self.world.agent_id);
                 let inv = ScriptTarget {
                     object: Uuid::nil(),
@@ -542,41 +544,45 @@ impl App {
                     .filter(|(_, o)| o.key.local_id != 117 && Some(o.key.region) == self.world.main_region)
                     .min_by_key(|(_, o)| o.key.local_id)
                     .map(|(i, _)| i);
-                for (idx, source, rename) in [(torus, TABS_OBJECT_SOURCE, None), (other, TABS_SECOND_SOURCE, Some("Gate script"))] {
+                let mut picks: Vec<(Option<usize>, &str)> = vec![(torus, TABS_OBJECT_SOURCE), (other, TABS_SECOND_SOURCE)];
+                if mode == "tabs-overflow" {
+                    let taken: Vec<usize> = picks.iter().filter_map(|(i, _)| *i).collect();
+                    let mut extra: Vec<(u32, usize)> = self
+                        .world
+                        .objects
+                        .iter()
+                        .filter(|(i, o)| !taken.contains(i) && Some(o.key.region) == self.world.main_region)
+                        .map(|(i, o)| (o.key.local_id, i))
+                        .collect();
+                    extra.sort();
+                    for (_, idx) in extra.into_iter().take(6) {
+                        picks.push((Some(idx), TABS_OBJECT_SOURCE));
+                    }
+                }
+                for (idx, source) in picks {
                     let Some(idx) = idx else { continue };
                     self.build.click_select(&mut self.world, &self.settings.build, Some(idx), false);
                     self.build.open_build(crate::build::Tool::Edit);
                     self.build.tab = 4;
                     self.build.request_contents(&self.world, idx, true);
                     self.flush_build();
-                    if let Some(object) = self.world.objects.get(idx).map(|o| o.full_id) {
-                        if let Some(name) = rename
-                            && let Some(script) = self
-                                .build
-                                .contents
-                                .objects
-                                .get_mut(&object)
-                                .and_then(|inv| inv.items.iter_mut().find(|i| i.asset_type == 10))
-                        {
-                            script.name = name.into();
-                        }
-                        if let Some(item) = self
+                    if let Some(object) = self.world.objects.get(idx).map(|o| o.full_id)
+                        && let Some(item) = self
                             .build
                             .contents
                             .objects
                             .get(&object)
                             .and_then(|inv| inv.items.iter().find(|i| i.asset_type == 10))
                             .map(|it| it.item_id)
-                        {
-                            let target = ScriptTarget { object, item };
-                            self.demo_script_sources.insert(target, source.into());
-                            self.open_script(target);
-                        }
+                    {
+                        let target = ScriptTarget { object, item };
+                        self.demo_script_sources.insert(target, source.into());
+                        self.open_script(target);
                     }
                 }
             }
         }
-        if self.frame_count == 320 && mode == "tabs" {
+        if self.frame_count == 320 && matches!(mode.as_str(), "tabs" | "tabs-overflow") {
             // The inventory tab is left with an unsaved draft (its dot).
             let inv = ScriptTarget {
                 object: Uuid::nil(),
