@@ -446,7 +446,7 @@ pub(super) fn body(
     let tab_pick = if tabs.is_empty() {
         None
     } else {
-        document_tabs(ui, p, tabs, selected, tabs_state)
+        document_tabs(ui, p, tabs, selected, tabs_state, e.tools.source_rect.map(|r| r.top()))
     };
     // Measure the actual controls: the tabs and diagnostics.
     // Repaint after a width/status change, without replaying
@@ -1030,6 +1030,7 @@ pub(super) fn document_tabs(
     tabs: &[TabInfo],
     selected: &Option<aurora_net::scripts::ScriptTarget>,
     state: &mut TabBarState,
+    source_top: Option<f32>,
 ) -> Option<TabPick> {
     state.rects.clear();
     state.close_rects.clear();
@@ -1109,8 +1110,11 @@ pub(super) fn document_tabs(
     // Tabs paint and take clicks only in the reserved viewport: the
     // chevrons at the bar's right end own the rest of the track.
     // The selected tab's face runs from the strip down to the source
-    // panel's top edge (the layout gap below the bar), joining them.
-    let attach_bottom = bar.bottom() + ui.spacing().item_spacing.y;
+    // panel's top edge, joining them: last frame's measured top when
+    // the layout is steady, the layout gap below the bar before that.
+    let attach_bottom = source_top
+        .filter(|&t| t >= bar.bottom() && t < bar.bottom() + 64.0)
+        .unwrap_or_else(|| bar.bottom() + ui.spacing().item_spacing.y);
     let view_rect = if chevrons {
         egui::Rect::from_min_max(
             bar.min,
@@ -1146,7 +1150,10 @@ pub(super) fn document_tabs(
     let drag_target = state.drag.as_ref().map(|d| d.target);
     let order: Vec<usize> = (0..tabs.len()).filter(|&i| Some(tabs[i].target) != drag_target).collect();
     let pointer_x = ui.ctx().input(|i| i.pointer.interact_pos()).map(|pos| pos.x);
-    let painter = ui.painter().with_clip_rect(view_rect);
+    // The paint clip reaches the source panel's top: the selected
+    // tab's face attaches there, below the bar's own rect.
+    let paint_clip = egui::Rect::from_min_max(view_rect.min, egui::pos2(view_rect.right(), attach_bottom));
+    let painter = ui.painter().with_clip_rect(paint_clip);
     let mut pick = None;
     let mut x = bar.left() + pad - state.scroll;
     let insert_at = state.drag.as_ref().map(|d| d.insert_at);
