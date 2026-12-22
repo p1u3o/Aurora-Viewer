@@ -78,6 +78,47 @@ end)
 "#;
 
 /// A script long enough that the minimap compresses hundreds of lines.
+/// `AURORA_DEMO_SCRIPTS=tabs`: an inventory script and two object
+/// scripts sharing the one tabbed editor window (the inventory tab is
+/// left dirty at frame 320).
+const TABS_INV_SOURCE: &str = r#"// Inventory script
+integer touches = 0;
+
+default
+{
+    touch_start(integer total)
+    {
+        touches += total;
+        llSay(PUBLIC_CHANNEL, "inventory touches: " + (string)touches);
+    }
+}
+"#;
+
+const TABS_OBJECT_SOURCE: &str = r#"// Object script (first object)
+default
+{
+    state_entry()
+    {
+        llSetText("first object's script", <1.0, 1.0, 1.0>, 1.0);
+    }
+}
+"#;
+
+const TABS_SECOND_SOURCE: &str = r#"// Object script (second object)
+default
+{
+    state_entry()
+    {
+        llSetText("second object's script", <1.0, 1.0, 1.0>, 1.0);
+    }
+
+    touch_start(integer total)
+    {
+        llSay(PUBLIC_CHANNEL, "opened from a different object");
+    }
+}
+"#;
+
 fn long_script_source() -> String {
     let mut source = String::from("integer counter = 0;\n\ndefault {\n    state_entry() {\n        llSetTimerEvent(1.0);\n    }\n");
     for step in 0..80 {
@@ -363,6 +404,7 @@ impl App {
                     | "object-workbench"
                     | "object-preprocessor"
                     | "object-running"
+                    | "tabs"
             ) {
                 crate::world::inventory::demo::seed(&mut self.world.inventory, self.world.agent_id);
                 let item = Uuid::from_u128(8102);
@@ -476,6 +518,72 @@ impl App {
                     }
                 }
             }
+            if mode == "tabs" {
+                // An inventory script, then a script of the plaza torus
+                // and of another object: all three take tabs in the one
+                // editor window, the last opened on show.
+                crate::world::inventory::demo::seed(&mut self.world.inventory, self.world.agent_id);
+                let inv = ScriptTarget {
+                    object: Uuid::nil(),
+                    item: Uuid::from_u128(8102),
+                };
+                self.demo_script_sources.insert(inv, TABS_INV_SOURCE.into());
+                self.open_script(inv);
+                let torus = self
+                    .world
+                    .objects
+                    .iter()
+                    .find(|(_, o)| o.key.local_id == 117 && Some(o.key.region) == self.world.main_region)
+                    .map(|(i, _)| i);
+                let other = self
+                    .world
+                    .objects
+                    .iter()
+                    .filter(|(_, o)| o.key.local_id != 117 && Some(o.key.region) == self.world.main_region)
+                    .min_by_key(|(_, o)| o.key.local_id)
+                    .map(|(i, _)| i);
+                for (idx, source, rename) in [(torus, TABS_OBJECT_SOURCE, None), (other, TABS_SECOND_SOURCE, Some("Gate script"))] {
+                    let Some(idx) = idx else { continue };
+                    self.build.click_select(&mut self.world, &self.settings.build, Some(idx), false);
+                    self.build.open_build(crate::build::Tool::Edit);
+                    self.build.tab = 4;
+                    self.build.request_contents(&self.world, idx, true);
+                    self.flush_build();
+                    if let Some(object) = self.world.objects.get(idx).map(|o| o.full_id) {
+                        if let Some(name) = rename
+                            && let Some(script) = self
+                                .build
+                                .contents
+                                .objects
+                                .get_mut(&object)
+                                .and_then(|inv| inv.items.iter_mut().find(|i| i.asset_type == 10))
+                        {
+                            script.name = name.into();
+                        }
+                        if let Some(item) = self
+                            .build
+                            .contents
+                            .objects
+                            .get(&object)
+                            .and_then(|inv| inv.items.iter().find(|i| i.asset_type == 10))
+                            .map(|it| it.item_id)
+                        {
+                            let target = ScriptTarget { object, item };
+                            self.demo_script_sources.insert(target, source.into());
+                            self.open_script(target);
+                        }
+                    }
+                }
+            }
+        }
+        if self.frame_count == 320 && mode == "tabs" {
+            // The inventory tab is left with an unsaved draft (its dot).
+            let inv = ScriptTarget {
+                object: Uuid::nil(),
+                item: Uuid::from_u128(8102),
+            };
+            self.script_editors
+                .demo_edit(inv, format!("{TABS_INV_SOURCE}// unsaved draft\n"), false);
         }
         if self.frame_count == 320
             && matches!(

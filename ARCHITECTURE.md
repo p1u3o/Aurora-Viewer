@@ -3108,7 +3108,7 @@ keep their editor/draft.
 `ui/widgets/cascade.rs` ports Firestorm's inventory floater registry placement:
 same-type instances follow creation order, skipping hidden/minimized anchors,
 with a human-requested 32 px right/down offset (twice Firestorm's default) and fitting to the work area. Raising an existing
-item preserves its geometry. Inventory and object script editors share a group;
+item preserves its geometry. Inventory and object script editors share one window (below);
 textures and materials use separate groups and retain their size preferences.
 Notecard, script, animation, sound and gesture groups remember their primary
 window's geometry. `ui/inventory/document.rs` creates independent document states
@@ -3548,7 +3548,7 @@ source nor its undo history.
 Windows, with a system call limited to the SYSTEMTIME structure; UTC for the
 other platforms.
 
-Scripts use a shared editor (`ui/scripts.rs`, actions in `app/scripts.rs`) for inventory items and the contents of a prim. Each document keeps its source, its saved version and its pending requests. `aurora-net/src/session/scripts.rs` loads the sources with `TransferRequest` and the inventory's permission context, including when the asset UUID is hidden: the simulator resolves the source from the item and its owner / object. A null asset UUID does not mean a new script and does not trigger the local template. `aurora-net/src/scripts.rs` saves and compiles through `UpdateScriptAgent` / `UpdateScriptTask`, with separate returns for the saved asset and the compile diagnostics. No transfer blocks the frame loop.
+Scripts use a shared editor (`ui/scripts.rs`, actions in `app/scripts.rs`) for inventory items and the contents of a prim. All open scripts take document tabs in the one editor window (identity: object plus item): only the selected document renders, keeping its draft, caret, selection, scroll and Source/Preprocessed view, while loads, saves, preprocessing and file jobs keep running for the tabs behind it and land on their own document. Reopening a script shows its tab without reloading it or moving its caret; a tab closes through the same Save / Discard / Cancel prompt, its neighbour takes its place, and the window's close cross runs through the unsaved tabs one at a time (Cancel stops it). Each document keeps its source, its saved version and its pending requests. `aurora-net/src/session/scripts.rs` loads the sources with `TransferRequest` and the inventory's permission context, including when the asset UUID is hidden: the simulator resolves the source from the item and its owner / object. A null asset UUID does not mean a new script and does not trigger the local template. `aurora-net/src/scripts.rs` saves and compiles through `UpdateScriptAgent` / `UpdateScriptTask`, with separate returns for the saved asset and the compile diagnostics. No transfer blocks the frame loop.
 
 | Folder / file | Contents |
 |---|---|

@@ -13,7 +13,7 @@
 //! popups. LLFloaterSearchReplace::handleKeyHere routes through its editor
 //! and parent chain; the requested window-wide activation outlives field focus.
 
-use super::{Editor, dialogs::Search};
+use super::{Editors, WINDOW_ID};
 use egui::{Id, LayerId};
 
 #[derive(Clone)]
@@ -109,40 +109,39 @@ pub fn editor_focused(ctx: &egui::Context) -> bool {
     state.frame + 1 >= ctx.cumulative_frame_nr_for(egui::ViewportId::ROOT) && resolve(ctx, &state).is_some()
 }
 
-/// Run once after all editors handled clicks, before drawing the shared find.
-pub(super) fn find(ctx: &egui::Context, editors: &mut [Editor], search: &mut Search) {
+/// Run once after the selected editor handled clicks, before drawing
+/// the shared find. Every document keeps its own source field id, so a
+/// claim still names its document: Ctrl+F shows that document's tab
+/// (the one window expands) and binds Find to it there.
+pub(super) fn find(ctx: &egui::Context, editors: &mut Editors) {
     let frame = ctx.cumulative_frame_nr_for(egui::ViewportId::ROOT);
-    let windows: Vec<_> = editors
+    let owners: Vec<_> = editors
+        .documents
         .iter()
         .map(|e| {
-            let window = format!("script_editor_{}_{}", e.target.object, e.target.item);
-            let owner = Id::unique((&window, "source_text"));
-            (window, owner)
+            let key = format!("script_editor_{}_{}", e.target.object, e.target.item);
+            Id::unique((&key, "source_text"))
         })
         .collect();
     let mut state = ctx.data(|d| d.get_temp::<State>(state_id())).unwrap_or_default();
-    state
-        .claims
-        .retain(|c| c.frame + 1 >= frame && windows.iter().any(|(_, id)| *id == c.owner));
-    state.active = resolve(ctx, &state).filter(|id| windows.iter().any(|(_, live)| live == id));
+    state.claims.retain(|c| c.frame + 1 >= frame && owners.contains(&c.owner));
+    state.active = resolve(ctx, &state).filter(|id| owners.contains(id));
     state.keyboard = ctx.memory(|m| m.focused());
     state.frame = frame;
     let active = state.active;
     ctx.data_mut(|d| d.insert_temp(state_id(), state));
     if let Some(owner) = active
         && crate::ui::find_shortcut::consume_find(ctx)
-        && let Some(index) = windows.iter().position(|(_, id)| *id == owner)
-        && editors[index].loaded
+        && let Some(index) = owners.iter().position(|id| *id == owner)
+        && editors.documents[index].loaded
     {
         egui::Popup::close_all(ctx);
-        crate::ui::widgets::expand_floater(ctx, &windows[index].0);
-        let e = &editors[index];
+        crate::ui::widgets::expand_floater(ctx, WINDOW_ID);
+        let target = editors.documents[index].target;
+        editors.select_tab(target);
+        let e = &editors.documents[index];
         let id = if e.tools.processed { owner.with("processed") } else { owner };
-        search.begin(
-            ctx,
-            owner,
-            id,
-            if e.tools.processed { &e.tools.processed_source } else { &e.source },
-        );
+        let source: &str = if e.tools.processed { &e.tools.processed_source } else { &e.source };
+        editors.panels.search.begin(ctx, owner, id, source);
     }
 }

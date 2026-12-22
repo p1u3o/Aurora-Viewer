@@ -97,6 +97,16 @@ pub(super) struct Tools {
     doc_gen: u64,
     hover_decl: Option<(u64, std::ops::Range<usize>, Option<super::completion::Declaration>)>,
     pub revert: bool,
+    /// The source scroll offset last drawn, kept so the position comes
+    /// back with the tab even though only one document renders at a time.
+    pub(super) scroll_offset: Vec2,
+    /// The same for the Preprocessed view, whose scroll area differs.
+    pub(super) processed_scroll_offset: Vec2,
+    /// Restore the kept offset at the next drawing of this document:
+    /// set when its tab becomes the selected one again.
+    pub(super) restore_scroll: bool,
+    #[cfg(test)]
+    pub(super) scroll_id: Option<Id>,
     pub file_job: Option<files::Job>,
     pub file_snapshot: String,
     pub external: Option<files::Watch>,
@@ -797,6 +807,212 @@ fn tabs_row(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, settings: &ScriptSet
     });
 }
 
+/// Height of the document tab bar over the editor toolbar.
+const DOCUMENT_TAB_H: f32 = 30.0;
+const DOCUMENT_TAB_GAP: f32 = 4.0;
+/// The widest script name a tab measures whole; longer names truncate
+/// (the full name stays on the tab's hover text).
+const DOCUMENT_TAB_NAME_MAX: f32 = 160.0;
+
+/// What a click on the document tab bar asked for.
+pub(super) enum TabPick {
+    Select(aurora_net::scripts::ScriptTarget),
+    Close(aurora_net::scripts::ScriptTarget),
+}
+
+fn tab_icon(painter: &egui::Painter, name: &str, fallback: &str, center: egui::Pos2, size: f32, color: egui::Color32) {
+    if let Some(texture) = crate::ui::icons::global(name) {
+        painter.image(
+            texture.id(),
+            egui::Rect::from_center_size(center, Vec2::splat(size)),
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            color,
+        );
+    } else {
+        painter.text(
+            center,
+            egui::Align2::CENTER_CENTER,
+            fallback,
+            egui::FontId::proportional(size),
+            color,
+        );
+    }
+}
+
+/// The document tabs over the toolbar: one tab per open script, in the
+/// order they were opened, with the selected one lit like the shared tab
+/// strips (`widgets::tabs`) and a dot on an unsaved one. The bar scrolls
+/// sideways when the tabs overflow (the chevrons at its right end), and
+/// the offset always keeps the selected tab in view. The tab rects are
+/// handed back through `rects` and `close_rects` for the tests and the
+/// demo pointer. Only the click is reported: the caller owns selection.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn document_tabs(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    documents: &[Editor],
+    selected: &Option<aurora_net::scripts::ScriptTarget>,
+    scroll: &mut f32,
+    rects: &mut std::collections::HashMap<aurora_net::scripts::ScriptTarget, egui::Rect>,
+    close_rects: &mut std::collections::HashMap<aurora_net::scripts::ScriptTarget, egui::Rect>,
+    bar_rect: &mut Option<egui::Rect>,
+) -> Option<TabPick> {
+    rects.clear();
+    close_rects.clear();
+    let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), DOCUMENT_TAB_H), egui::Sense::hover());
+    if ui.is_sizing_pass() {
+        return None;
+    }
+    *bar_rect = Some(bar);
+    let radius = ui.visuals().window_corner_radius;
+    ui.painter().rect_filled(bar, radius, p.field);
+    let font = crate::ui::widgets::control_font(ui, 12.0);
+    let dot_w = 14.0;
+    let mut widths = Vec::with_capacity(documents.len());
+    let mut truncated = Vec::with_capacity(documents.len());
+    for e in documents {
+        let full = ui.fonts_mut(|f| f.layout_no_wrap(e.name.clone(), font.clone(), egui::Color32::PLACEHOLDER).size().x);
+        truncated.push(full > DOCUMENT_TAB_NAME_MAX);
+        let name_w = full.min(DOCUMENT_TAB_NAME_MAX);
+        widths.push(10.0 + if e.dirty() { dot_w } else { 0.0 } + name_w + 6.0 + 18.0 + 8.0);
+    }
+    let pad = 3.0;
+    let gaps = DOCUMENT_TAB_GAP * documents.len().saturating_sub(1) as f32;
+    let total: f32 = widths.iter().sum::<f32>() + gaps + pad * 2.0;
+    let chevron_w = 22.0;
+    let chevrons = total > bar.width();
+    let view_w = (bar.width() - pad * 2.0 - if chevrons { chevron_w * 2.0 + DOCUMENT_TAB_GAP } else { 0.0 }).max(40.0);
+    let max_scroll = (total - pad * 2.0 - view_w).max(0.0);
+    *scroll = scroll.clamp(0.0, max_scroll);
+    if let Some(want) = selected {
+        let mut at = pad;
+        for (e, w) in documents.iter().zip(&widths) {
+            if e.target == *want {
+                if at < *scroll {
+                    *scroll = at;
+                } else if at + w > *scroll + view_w {
+                    *scroll = at + w - view_w;
+                }
+                break;
+            }
+            at += w + DOCUMENT_TAB_GAP;
+        }
+        *scroll = scroll.clamp(0.0, max_scroll);
+    }
+    let painter = ui.painter().with_clip_rect(bar);
+    let mut pick = None;
+    let mut x = bar.left() + pad - *scroll;
+    for (index, (e, w)) in documents.iter().zip(&widths).enumerate() {
+        let tab = egui::Rect::from_min_size(egui::pos2(x, bar.top() + 3.0), Vec2::new(*w, DOCUMENT_TAB_H - 6.0));
+        rects.insert(e.target, tab);
+        let sel = selected.as_ref() == Some(&e.target);
+        let visible = tab.intersect(bar);
+        let mut hovered = false;
+        if visible.width() >= 8.0 {
+            let mut resp = ui.interact(
+                visible,
+                egui::Id::unique(("script_document_tab", e.target.object, e.target.item)),
+                egui::Sense::click(),
+            );
+            hovered = resp.hovered();
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, sel, e.name.clone()));
+            if truncated[index] {
+                resp = resp.on_hover_text(e.name.clone());
+            }
+            if resp.clicked() && !sel && pick.is_none() {
+                pick = Some(TabPick::Select(e.target));
+            }
+        }
+        if sel {
+            painter.rect_filled(tab, radius, p.violet.gamma_multiply(0.18));
+            painter.rect_filled(
+                egui::Rect::from_min_size(
+                    egui::pos2(tab.left() + 6.0, tab.bottom() - 2.0),
+                    Vec2::new((tab.width() - 12.0).max(1.0), 2.0),
+                ),
+                0.0,
+                p.violet,
+            );
+        } else if hovered {
+            painter.rect_filled(tab, radius, p.raised.gamma_multiply(0.25));
+        }
+        let ink = if sel || hovered { p.ink } else { p.muted };
+        let mut left = tab.left() + 10.0;
+        if e.dirty() {
+            painter.circle_filled(egui::pos2(left + 4.0, tab.center().y), 3.5, p.violet);
+            left += dot_w;
+        }
+        let name_w = (*w - 10.0 - if e.dirty() { dot_w } else { 0.0 } - 6.0 - 18.0 - 8.0).max(0.0);
+        let galley = egui::WidgetText::from(e.name.as_str()).into_galley(ui, Some(egui::TextWrapMode::Truncate), name_w, font.clone());
+        crate::ui::widgets::paint_row_text(&painter, galley, left, tab.center().y, ink);
+        let close = egui::Rect::from_center_size(egui::pos2(tab.right() - 8.0 - 9.0, tab.center().y), Vec2::splat(18.0));
+        close_rects.insert(e.target, close);
+        let close_visible = close.intersect(bar);
+        let mut close_hovered = false;
+        if close_visible.width() >= 8.0 {
+            let resp = ui.interact(
+                close_visible,
+                egui::Id::unique(("script_document_tab_close", e.target.object, e.target.item)),
+                egui::Sense::click(),
+            );
+            close_hovered = resp.hovered();
+            let resp = resp.on_hover_text(aurora_i18n::tr!("script-tab-close"));
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, aurora_i18n::tr!("script-tab-close")));
+            if resp.clicked() && pick.is_none() {
+                pick = Some(TabPick::Close(e.target));
+            }
+        }
+        if close_hovered {
+            painter.rect_filled(close, ui.visuals().widgets.inactive.corner_radius, p.raised);
+        }
+        tab_icon(
+            &painter,
+            "x",
+            "×",
+            close.center(),
+            11.0,
+            if close_hovered || sel { p.ink } else { p.muted },
+        );
+        x += w + DOCUMENT_TAB_GAP;
+    }
+    if chevrons {
+        let mut at = bar.right() - pad - chevron_w * 2.0 - DOCUMENT_TAB_GAP;
+        for (left_side, icon, fallback, tip) in [
+            (true, "chevron-left", "‹", aurora_i18n::tr!("script-tabs-scroll-left")),
+            (false, "chevron-right", "›", aurora_i18n::tr!("script-tabs-scroll-right")),
+        ] {
+            let rect = egui::Rect::from_min_size(egui::pos2(at, bar.top() + 3.0), Vec2::new(chevron_w, DOCUMENT_TAB_H - 6.0));
+            let enabled = if left_side { *scroll > 0.0 } else { *scroll < max_scroll };
+            let resp = ui.interact(
+                rect,
+                egui::Id::unique(if left_side { "script_tabs_left" } else { "script_tabs_right" }),
+                if enabled { egui::Sense::click() } else { egui::Sense::hover() },
+            );
+            if resp.hovered() && enabled {
+                painter.rect_filled(rect, radius, p.raised);
+            }
+            tab_icon(
+                &painter,
+                icon,
+                fallback,
+                rect.center(),
+                13.0,
+                if enabled { p.ink } else { p.muted_dim },
+            );
+            let resp = resp.on_hover_text(tip);
+            if enabled && resp.clicked() {
+                *scroll = if left_side {
+                    (*scroll - view_w).max(0.0)
+                } else {
+                    (*scroll + view_w).min(max_scroll)
+                };
+            }
+            at += chevron_w + DOCUMENT_TAB_GAP;
+        }
+    }
+    pick
+}
+
 /// What a row of the strip over the source reports.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StripRow {
@@ -1492,6 +1708,16 @@ fn source(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, id: Id, settings: &Scr
                     if settings.word_wrap {
                         scroll = scroll.horizontal_scroll_offset(0.0);
                     }
+                    // The tab brought back: its scroll position comes
+                    // with it, from the offset its last drawing kept.
+                    if !ui.is_sizing_pass() && std::mem::take(&mut e.tools.restore_scroll) {
+                        let kept = if e.tools.processed {
+                            e.tools.processed_scroll_offset
+                        } else {
+                            e.tools.scroll_offset
+                        };
+                        scroll = scroll.scroll_offset(kept);
+                    }
                     let scroll_output = ui
                         .allocate_ui_with_layout(Vec2::new(editor_width, height), egui::Layout::top_down(egui::Align::Min), |ui| {
                             scroll
@@ -2110,6 +2336,16 @@ fn source(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, id: Id, settings: &Scr
                         && let Some(galley) = galley
                     {
                         minimap(ui, p, e, id, settings, &galley, &scroll_output, map_width);
+                    }
+                    let drawn_offset = scroll_output.state.unclamped_offset();
+                    if id != base_id {
+                        e.tools.processed_scroll_offset = drawn_offset;
+                    } else {
+                        e.tools.scroll_offset = drawn_offset;
+                    }
+                    #[cfg(test)]
+                    {
+                        e.tools.scroll_id = Some(scroll_output.id);
                     }
                 });
             });
@@ -3218,7 +3454,7 @@ pub(super) fn search(
     e.tools.scroll_to_cursor |= cursor != editing::cursor(ctx, id);
 }
 
-fn poll_files(ctx: &egui::Context, e: &mut Editor, id: Id, settings: &ScriptSettings, actions: &mut Vec<Action>) {
+pub(super) fn poll_files(ctx: &egui::Context, e: &mut Editor, id: Id, settings: &ScriptSettings, actions: &mut Vec<Action>) {
     if let Some(done) = e.tools.file_job.as_ref().and_then(|j| j.0.try_recv().ok()) {
         e.tools.file_job = None;
         e.tools.external_starting = false;
