@@ -1270,6 +1270,15 @@ impl Editors {
                 )
             };
             focus::claim(ctx, egui::LayerId::new(egui::Order::Middle, egui::Id::unique(WINDOW_ID)), source_id);
+            let tabs: Vec<view::TabInfo> = self
+                .documents
+                .iter()
+                .map(|e| view::TabInfo {
+                    target: e.target,
+                    name: e.name.clone(),
+                    dirty: e.dirty(),
+                })
+                .collect();
             let mut open = true;
             let mut tab_pick = None;
             {
@@ -1290,8 +1299,21 @@ impl Editors {
                 .allow_partial_outside()
                 .rename_title(rename_name, can_rename)
                 .show(ctx, p, &mut open, |ui| {
-                    tab_pick = view::document_tabs(ui, p, documents, selected, tab_scroll, tab_rects, tab_close_rects, tab_bar_rect);
-                    view::body(ui, p, &mut documents[index], source_id, settings, panels, &mut actions);
+                    tab_pick = view::body(
+                        ui,
+                        p,
+                        &mut documents[index],
+                        source_id,
+                        settings,
+                        panels,
+                        &mut actions,
+                        &tabs,
+                        selected,
+                        tab_scroll,
+                        tab_rects,
+                        tab_close_rects,
+                        tab_bar_rect,
+                    );
                 });
             }
             if let Some(name) = super::widgets::take_title_rename(ctx, WINDOW_ID) {

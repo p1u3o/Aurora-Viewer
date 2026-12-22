@@ -391,6 +391,7 @@ fn run(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn body(
     ui: &mut egui::Ui,
     p: &Palette,
@@ -399,7 +400,13 @@ pub(super) fn body(
     settings: &mut ScriptSettings,
     prefs: &mut Panels,
     actions: &mut Vec<Action>,
-) {
+    tabs: &[TabInfo],
+    selected: &Option<aurora_net::scripts::ScriptTarget>,
+    tab_scroll: &mut f32,
+    tab_rects: &mut std::collections::HashMap<aurora_net::scripts::ScriptTarget, egui::Rect>,
+    tab_close_rects: &mut std::collections::HashMap<aurora_net::scripts::ScriptTarget, egui::Rect>,
+    tab_bar_rect: &mut Option<egui::Rect>,
+) -> Option<TabPick> {
     let ctx = ui.ctx().clone();
     e.tools.body_top = ui.cursor().top();
     e.tools.search_slot = None;
@@ -436,6 +443,9 @@ pub(super) fn body(
         let header = ui.scope(|ui| header(ui, p, e, id, &mut *settings, prefs, actions));
         e.tools.header_height = header.response.rect.height();
     }
+    // The document tabs under the toolbar, over the source: the room
+    // they take comes out of the source height measured below.
+    let tab_pick = document_tabs(ui, p, tabs, selected, tab_scroll, tab_rects, tab_close_rects, tab_bar_rect);
     // Measure the actual controls: the tabs and diagnostics.
     // Repaint after a width/status change, without replaying
     // asynchronous actions.
@@ -459,6 +469,7 @@ pub(super) fn body(
         e.tools.footer_height = footer.response.rect.height();
         ctx.request_repaint();
     }
+    tab_pick
 }
 
 fn header(
@@ -814,6 +825,14 @@ const DOCUMENT_TAB_GAP: f32 = 4.0;
 /// (the full name stays on the tab's hover text).
 const DOCUMENT_TAB_NAME_MAX: f32 = 160.0;
 
+/// One open script as its tab shows it, taken before the selected
+/// document renders mutably (the caller owns the documents).
+pub(super) struct TabInfo {
+    pub(super) target: aurora_net::scripts::ScriptTarget,
+    pub(super) name: String,
+    pub(super) dirty: bool,
+}
+
 /// What a click on the document tab bar asked for.
 pub(super) enum TabPick {
     Select(aurora_net::scripts::ScriptTarget),
@@ -839,7 +858,7 @@ fn tab_icon(painter: &egui::Painter, name: &str, fallback: &str, center: egui::P
     }
 }
 
-/// The document tabs over the toolbar: one tab per open script, in the
+/// The document tabs under the toolbar: one tab per open script, in the
 /// order they were opened, with the selected one lit like the shared tab
 /// strips (`widgets::tabs`) and a dot on an unsaved one. The bar scrolls
 /// sideways when the tabs overflow (the chevrons at its right end), and
@@ -850,7 +869,7 @@ fn tab_icon(painter: &egui::Painter, name: &str, fallback: &str, center: egui::P
 pub(super) fn document_tabs(
     ui: &mut egui::Ui,
     p: &Palette,
-    documents: &[Editor],
+    tabs: &[TabInfo],
     selected: &Option<aurora_net::scripts::ScriptTarget>,
     scroll: &mut f32,
     rects: &mut std::collections::HashMap<aurora_net::scripts::ScriptTarget, egui::Rect>,
@@ -868,16 +887,16 @@ pub(super) fn document_tabs(
     ui.painter().rect_filled(bar, radius, p.field);
     let font = crate::ui::widgets::control_font(ui, 12.0);
     let dot_w = 14.0;
-    let mut widths = Vec::with_capacity(documents.len());
-    let mut truncated = Vec::with_capacity(documents.len());
-    for e in documents {
+    let mut widths = Vec::with_capacity(tabs.len());
+    let mut truncated = Vec::with_capacity(tabs.len());
+    for e in tabs {
         let full = ui.fonts_mut(|f| f.layout_no_wrap(e.name.clone(), font.clone(), egui::Color32::PLACEHOLDER).size().x);
         truncated.push(full > DOCUMENT_TAB_NAME_MAX);
         let name_w = full.min(DOCUMENT_TAB_NAME_MAX);
-        widths.push(10.0 + if e.dirty() { dot_w } else { 0.0 } + name_w + 6.0 + 18.0 + 8.0);
+        widths.push(10.0 + if e.dirty { dot_w } else { 0.0 } + name_w + 6.0 + 18.0 + 8.0);
     }
     let pad = 3.0;
-    let gaps = DOCUMENT_TAB_GAP * documents.len().saturating_sub(1) as f32;
+    let gaps = DOCUMENT_TAB_GAP * tabs.len().saturating_sub(1) as f32;
     let total: f32 = widths.iter().sum::<f32>() + gaps + pad * 2.0;
     let chevron_w = 22.0;
     let chevrons = total > bar.width();
@@ -886,7 +905,7 @@ pub(super) fn document_tabs(
     *scroll = scroll.clamp(0.0, max_scroll);
     if let Some(want) = selected {
         let mut at = pad;
-        for (e, w) in documents.iter().zip(&widths) {
+        for (e, w) in tabs.iter().zip(&widths) {
             if e.target == *want {
                 if at < *scroll {
                     *scroll = at;
@@ -902,7 +921,7 @@ pub(super) fn document_tabs(
     let painter = ui.painter().with_clip_rect(bar);
     let mut pick = None;
     let mut x = bar.left() + pad - *scroll;
-    for (index, (e, w)) in documents.iter().zip(&widths).enumerate() {
+    for (index, (e, w)) in tabs.iter().zip(&widths).enumerate() {
         let tab = egui::Rect::from_min_size(egui::pos2(x, bar.top() + 3.0), Vec2::new(*w, DOCUMENT_TAB_H - 6.0));
         rects.insert(e.target, tab);
         let sel = selected.as_ref() == Some(&e.target);
@@ -938,11 +957,11 @@ pub(super) fn document_tabs(
         }
         let ink = if sel || hovered { p.ink } else { p.muted };
         let mut left = tab.left() + 10.0;
-        if e.dirty() {
+        if e.dirty {
             painter.circle_filled(egui::pos2(left + 4.0, tab.center().y), 3.5, p.violet);
             left += dot_w;
         }
-        let name_w = (*w - 10.0 - if e.dirty() { dot_w } else { 0.0 } - 6.0 - 18.0 - 8.0).max(0.0);
+        let name_w = (*w - 10.0 - if e.dirty { dot_w } else { 0.0 } - 6.0 - 18.0 - 8.0).max(0.0);
         let galley = egui::WidgetText::from(e.name.as_str()).into_galley(ui, Some(egui::TextWrapMode::Truncate), name_w, font.clone());
         crate::ui::widgets::paint_row_text(&painter, galley, left, tab.center().y, ink);
         let close = egui::Rect::from_center_size(egui::pos2(tab.right() - 8.0 - 9.0, tab.center().y), Vec2::splat(18.0));
@@ -3843,7 +3862,7 @@ mod tests {
                     focused: true,
                     ..Default::default()
                 },
-                |ui| body(ui, &p, e, id, &mut settings, &mut prefs, &mut actions),
+                |ui| run_body(ui, &p, e, id, &mut settings, &mut prefs, &mut actions),
             );
             output.textures_delta.clear();
             output
@@ -3887,6 +3906,40 @@ mod tests {
         assert!(
             (tooltip.x - pointer.x).abs() < 60.0,
             "tooltip at {tooltip:?} should start at the pointer {pointer:?}"
+        );
+    }
+
+    /// `body` with no document tabs of its own: these tests drive one
+    /// editor's internals, the tab bar's own state is covered through
+    /// `Editors::show` (ui/scripts.rs tests).
+    fn run_body(
+        ui: &mut egui::Ui,
+        p: &Palette,
+        e: &mut Editor,
+        id: Id,
+        settings: &mut ScriptSettings,
+        prefs: &mut Panels,
+        actions: &mut Vec<Action>,
+    ) {
+        let selected = None;
+        let mut tab_scroll = 0.0;
+        let mut tab_rects = std::collections::HashMap::new();
+        let mut tab_close_rects = std::collections::HashMap::new();
+        let mut tab_bar_rect = None;
+        let _ = body(
+            ui,
+            p,
+            e,
+            id,
+            settings,
+            prefs,
+            actions,
+            &[],
+            &selected,
+            &mut tab_scroll,
+            &mut tab_rects,
+            &mut tab_close_rects,
+            &mut tab_bar_rect,
         );
     }
 
@@ -4056,7 +4109,7 @@ mod tests {
                             },
                             |ui| {
                                 bounds = ui.available_rect_before_wrap();
-                                body(ui, &p, e, Id::unique("resize_source"), &mut settings, &mut prefs, &mut vec![]);
+                                run_body(ui, &p, e, Id::unique("resize_source"), &mut settings, &mut prefs, &mut vec![]);
                                 bottom = ui.min_rect().bottom();
                             },
                         )
@@ -4275,7 +4328,7 @@ mod tests {
                     focused: true,
                     ..Default::default()
                 },
-                |ui| body(ui, &p, e, id, &mut settings, &mut prefs, &mut actions),
+                |ui| run_body(ui, &p, e, id, &mut settings, &mut prefs, &mut actions),
             );
             output.textures_delta.clear();
             output
@@ -4345,7 +4398,7 @@ mod tests {
                     focused: true,
                     ..Default::default()
                 },
-                |ui| body(ui, &p, e, id, &mut settings, &mut prefs, &mut actions),
+                |ui| run_body(ui, &p, e, id, &mut settings, &mut prefs, &mut actions),
             );
             output.textures_delta.clear();
             output
@@ -4419,7 +4472,7 @@ mod tests {
                     focused: true,
                     ..Default::default()
                 },
-                |ui| body(ui, &p, e, id, &mut settings, &mut prefs, &mut actions),
+                |ui| run_body(ui, &p, e, id, &mut settings, &mut prefs, &mut actions),
             );
             output.textures_delta.clear();
             output
@@ -4480,7 +4533,7 @@ mod tests {
                     focused: true,
                     ..Default::default()
                 },
-                |ui| body(ui, &p, e, id, &mut settings, &mut prefs, &mut actions),
+                |ui| run_body(ui, &p, e, id, &mut settings, &mut prefs, &mut actions),
             );
             output.textures_delta.clear();
             output
@@ -4501,7 +4554,7 @@ mod tests {
             },
             |ui| {
                 ui.ctx().data_mut(|d| d.insert_temp(Id::unique((id, "command")), Command::Undo));
-                body(ui, &p, e, id, &mut settings, &mut prefs, &mut actions);
+                run_body(ui, &p, e, id, &mut settings, &mut prefs, &mut actions);
                 dialogs(ui.ctx(), &p, e, id, &mut settings, &mut prefs, &mut actions);
             },
         );
@@ -4551,7 +4604,7 @@ mod tests {
                     focused: true,
                     ..Default::default()
                 },
-                |ui| body(ui, &p, e, id, &mut settings, &mut prefs, &mut actions),
+                |ui| run_body(ui, &p, e, id, &mut settings, &mut prefs, &mut actions),
             );
             output.textures_delta.clear();
             output
@@ -4630,7 +4683,7 @@ mod tests {
                     focused: true,
                     ..Default::default()
                 },
-                |ui| body(ui, &p, e, id, &mut settings, &mut prefs, &mut actions),
+                |ui| run_body(ui, &p, e, id, &mut settings, &mut prefs, &mut actions),
             );
             output.textures_delta.clear();
             output
@@ -4684,7 +4737,7 @@ mod tests {
                     focused: true,
                     ..Default::default()
                 },
-                |ui| body(ui, &p, e, id, &mut settings, &mut prefs, &mut actions),
+                |ui| run_body(ui, &p, e, id, &mut settings, &mut prefs, &mut actions),
             );
             output.textures_delta.clear();
             output
@@ -4761,7 +4814,7 @@ mod tests {
                     focused: true,
                     ..Default::default()
                 },
-                |ui| body(ui, &p, e, id, &mut settings, &mut prefs, &mut actions),
+                |ui| run_body(ui, &p, e, id, &mut settings, &mut prefs, &mut actions),
             );
             output.textures_delta.clear();
             output
@@ -4851,7 +4904,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    body(ui, &p, e, id, &mut settings, &mut prefs, &mut actions);
+                    run_body(ui, &p, e, id, &mut settings, &mut prefs, &mut actions);
                     dialogs(ui.ctx(), &p, e, id, &mut settings, &mut prefs, &mut actions);
                 },
             );
@@ -5152,7 +5205,7 @@ mod tests {
                     focused: true,
                     ..Default::default()
                 },
-                |ui| body(ui, &p, e, id, &mut settings, &mut prefs, &mut Vec::new()),
+                |ui| run_body(ui, &p, e, id, &mut settings, &mut prefs, &mut Vec::new()),
             );
             output.textures_delta.clear();
             let mut output = ctx.run_ui(
@@ -5162,7 +5215,7 @@ mod tests {
                     focused: true,
                     ..Default::default()
                 },
-                |ui| body(ui, &p, e, id, &mut settings, &mut prefs, &mut Vec::new()),
+                |ui| run_body(ui, &p, e, id, &mut settings, &mut prefs, &mut Vec::new()),
             );
             output.textures_delta.clear();
             let space = ctx.fonts_mut(|f| f.layout_no_wrap(" ".to_owned(), font.clone(), egui::Color32::PLACEHOLDER).size().x);
@@ -5228,7 +5281,7 @@ mod tests {
                         focused: true,
                         ..Default::default()
                     },
-                    |ui| body(ui, &p, e, id, &mut settings, &mut prefs, &mut actions),
+                    |ui| run_body(ui, &p, e, id, &mut settings, &mut prefs, &mut actions),
                 );
                 output.textures_delta.clear();
                 output
@@ -5287,7 +5340,7 @@ mod tests {
                         focused: true,
                         ..Default::default()
                     },
-                    |ui| body(ui, &p, e, id, &mut settings, &mut prefs, &mut actions),
+                    |ui| run_body(ui, &p, e, id, &mut settings, &mut prefs, &mut actions),
                 );
                 output.textures_delta.clear();
                 output
@@ -5352,7 +5405,7 @@ mod tests {
                         focused: true,
                         ..Default::default()
                     },
-                    |ui| body(ui, &p, e, id, &mut settings, &mut prefs, &mut actions),
+                    |ui| run_body(ui, &p, e, id, &mut settings, &mut prefs, &mut actions),
                 );
                 output.textures_delta.clear();
                 output
@@ -5427,7 +5480,7 @@ mod tests {
                     focused: true,
                     ..Default::default()
                 },
-                |ui| body(ui, &p, e, id, &mut settings, &mut prefs, &mut actions),
+                |ui| run_body(ui, &p, e, id, &mut settings, &mut prefs, &mut actions),
             );
             output.textures_delta.clear();
             output
@@ -5501,7 +5554,7 @@ mod tests {
                     focused: true,
                     ..Default::default()
                 },
-                |ui| body(ui, &p, e, id, &mut settings, &mut prefs, &mut actions),
+                |ui| run_body(ui, &p, e, id, &mut settings, &mut prefs, &mut actions),
             );
             output.textures_delta.clear();
             output
