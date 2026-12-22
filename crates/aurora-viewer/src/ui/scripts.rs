@@ -420,6 +420,9 @@ impl Editors {
             && let Some(e) = self.documents.iter_mut().find(|e| e.target == outgoing)
         {
             e.colors.cancel(&mut e.source);
+            // Leaving a tab that asked to close cancels its prompt;
+            // the prompt belongs to the tab on show.
+            e.close_prompt = false;
         }
         self.selected = Some(target);
         self.panels.search.open = false;
