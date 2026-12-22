@@ -443,10 +443,13 @@ pub(super) fn body(
     // The document tabs under the toolbar, over the source: the room
     // they take comes out of the source height measured below. No
     // tabs are passed with separate windows (single window mode off).
+    // The selected tab takes the source panel's own fill, so the
+    // panel's border shows on it and the two read as one surface.
+    let panel_fill = settings.color(ColorRole::Background, p);
     let tab_pick = if tabs.is_empty() {
         None
     } else {
-        document_tabs(ui, p, tabs, selected, tabs_state, e.tools.source_rect.map(|r| r.top()))
+        document_tabs(ui, p, tabs, selected, tabs_state, e.tools.source_rect.map(|r| r.top()), panel_fill)
     };
     // Measure the actual controls: the tabs and diagnostics.
     // Repaint after a width/status change, without replaying
@@ -462,7 +465,7 @@ pub(super) fn body(
     // tab's fill takes the place of the panel's top border segment
     // beneath it, so tab and panel share one outline.
     if let Some(source_rect) = e.tools.source_rect {
-        paint_selected_tab_join(ui, p, selected, tabs_state, source_rect);
+        paint_selected_tab_join(ui, p, selected, tabs_state, source_rect, panel_fill);
     }
     // Over the source's top, below the toolbar: painting it last over the
     // source frame leaves its layout, scroll and caret where they were.
@@ -959,10 +962,6 @@ fn tab_icon(painter: &egui::Painter, name: &str, fallback: &str, center: egui::P
     }
 }
 
-/// Paint one document tab at `rect`: the selected one's raised fill
-/// attached to the strip's bottom edge, the kind glyph, the dirty
-/// dot in the warning colour, the truncated name, and — only on the
-/// hovered or selected tab — the close cross.
 /// Painted over the source panel after it draws: the panel's top
 /// border would cross under the selected tab and cut it off from the
 /// panel it shows, so the tab's fill covers that segment (tab width,
@@ -975,6 +974,7 @@ fn paint_selected_tab_join(
     selected: &Option<aurora_net::scripts::ScriptTarget>,
     state: &TabBarState,
     source_rect: egui::Rect,
+    panel_fill: egui::Color32,
 ) {
     if ui.is_sizing_pass() || state.drag.is_some() {
         return;
@@ -987,9 +987,13 @@ fn paint_selected_tab_join(
         egui::pos2(rect.left().max(source_rect.left()), source_rect.top() - 0.5),
         egui::pos2(rect.right().min(source_rect.right()), source_rect.top() + stroke_w + 0.5),
     );
-    ui.painter().rect_filled(band, 0.0, p.raised);
+    ui.painter().rect_filled(band, 0.0, panel_fill);
 }
 
+/// Paint one document tab at `rect`: the selected one's panel fill
+/// joined to the source panel below, the kind glyph, the dirty dot in
+/// the warning colour, the truncated name, and — only on the hovered
+/// or selected tab — the close cross.
 #[allow(clippy::too_many_arguments)]
 fn paint_document_tab(
     painter: &egui::Painter,
@@ -999,6 +1003,7 @@ fn paint_document_tab(
     w: f32,
     rect: egui::Rect,
     radius: egui::CornerRadius,
+    panel_fill: egui::Color32,
     sel: bool,
     hovered: bool,
     close_hovered: bool,
@@ -1008,22 +1013,23 @@ fn paint_document_tab(
 ) {
     // The tab rect already runs down to the source panel below, so
     // the content centres on the whole joined face. Rounded at the
-    // top only: selection reads as the raised face itself, no rule
-    // under it, and the tab joins the panel it shows.
+    // top only: the selected tab carries the panel's own fill, no
+    // rule under it, and joins the panel it shows.
     let fill_rect = rect;
     let mut top_radius = radius;
     top_radius.sw = 0;
     top_radius.se = 0;
     if sel {
-        painter.rect_filled(fill_rect, top_radius, p.raised);
+        painter.rect_filled(fill_rect, top_radius, panel_fill);
         // The source panel's own border up the tab's sides and across
         // its top, open at the bottom where the tab joins the panel:
-        // one shared outline around tab and panel. The stroke's
-        // bottom segment is covered back over with the fill.
+        // one shared outline around tab and panel, visible against
+        // the panel fill inside it. The stroke's bottom segment is
+        // covered back over with the fill.
         let stroke = surface_stroke(p);
         painter.rect_stroke(fill_rect, top_radius, stroke, egui::StrokeKind::Inside);
         let cover = egui::Rect::from_min_max(egui::pos2(fill_rect.left(), fill_rect.bottom() - stroke.width), fill_rect.max);
-        painter.rect_filled(cover, 0.0, p.raised);
+        painter.rect_filled(cover, 0.0, panel_fill);
     } else if hovered {
         painter.rect_filled(fill_rect, top_radius, p.raised.gamma_multiply(0.25));
     }
@@ -1072,6 +1078,7 @@ pub(super) fn document_tabs(
     selected: &Option<aurora_net::scripts::ScriptTarget>,
     state: &mut TabBarState,
     source_top: Option<f32>,
+    panel_fill: egui::Color32,
 ) -> Option<TabPick> {
     state.rects.clear();
     state.close_rects.clear();
@@ -1309,6 +1316,7 @@ pub(super) fn document_tabs(
             *w,
             tab,
             radius,
+            panel_fill,
             sel,
             hovered,
             close_hovered,
@@ -1373,7 +1381,9 @@ pub(super) fn document_tabs(
                 }
             }
         }
-        paint_document_tab(&painter, p, &font, e, w, rect, radius, sel, hovered, false, true, close, ui);
+        paint_document_tab(
+            &painter, p, &font, e, w, rect, radius, panel_fill, sel, hovered, false, true, close, ui,
+        );
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     }
     if chevrons {
