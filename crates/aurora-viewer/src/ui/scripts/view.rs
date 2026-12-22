@@ -1751,6 +1751,9 @@ fn status_bar(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, settings: &mut Scr
                     // Hairlines between the groups; one size and one
                     // colour for everything the bar says.
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // Whether a running state (or its Retry) is drawn:
+                        // its hairlines against the toggles and the picker.
+                        let has_state = e.running.is_some() || (!e.target.object.is_nil() && e.loaded && e.can_read);
                         if crate::ui::widgets::icon_toggle_sized(
                             ui,
                             p,
@@ -1773,6 +1776,9 @@ fn status_bar(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, settings: &mut Scr
                             settings.word_wrap = !settings.word_wrap;
                             actions.push(Action::SettingsChanged);
                         }
+                        if has_state {
+                            bar_separator(ui, p);
+                        }
                         // Whether it runs, right of the runtime picker:
                         // placed before it here (right to left), with a
                         // hairline between them when either is drawn.
@@ -1781,11 +1787,25 @@ fn status_bar(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, settings: &mut Scr
                             Some(false) => Some((p.muted, aurora_i18n::tr!("script-state-stopped"))),
                             None => None,
                         };
-                        let mut drew_state = false;
                         if let Some((color, state)) = state {
-                            ui.label(RichText::new(state).small().color(p.muted));
-                            crate::ui::widgets::status_dot(ui, color);
-                            drew_state = true;
+                            // Dot and word from one centre: a small label
+                            // and the shared dot centre differently in
+                            // this row, so the word sat below its dot.
+                            let font = egui::TextStyle::Small.resolve(ui.style());
+                            let galley = ui.fonts_mut(|f| f.layout_no_wrap(state.to_owned(), font, p.muted));
+                            let spacing = ui.spacing().item_spacing.x;
+                            let (rect, _) = ui.allocate_exact_size(
+                                Vec2::new(12.0 + spacing + galley.size().x, ui.spacing().interact_size.y),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter()
+                                .circle_filled(egui::pos2(rect.left() + 6.0, rect.center().y), 3.5, color);
+                            crate::ui::widgets::paint_ink_left(
+                                ui.painter(),
+                                galley,
+                                egui::pos2(rect.left() + 12.0 + spacing, rect.center().y),
+                                p.muted,
+                            );
                         } else if !e.target.object.is_nil() && e.loaded && e.can_read {
                             // The running state is still unknown: ask again
                             // from here too, so putting the strip over the
@@ -1801,9 +1821,8 @@ fn status_bar(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, settings: &mut Scr
                             if clicked {
                                 actions.push(Action::QueryRunning(e.target));
                             }
-                            drew_state = true;
                         }
-                        if drew_state {
+                        if has_state {
                             bar_separator(ui, p);
                         }
                         ui.add_enabled_ui(
