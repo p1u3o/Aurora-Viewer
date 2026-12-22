@@ -458,6 +458,12 @@ pub(super) fn body(
     };
     let height = (ui.available_height() - footer_height - ui.spacing().item_spacing.y - 8.0).max(120.0);
     source(ui, p, e, id, settings, height, &prefs.search);
+    // Over the panel's top edge, under the selected tab: the joined
+    // tab's fill takes the place of the panel's top border segment
+    // beneath it, so tab and panel share one outline.
+    if let Some(source_rect) = e.tools.source_rect {
+        paint_selected_tab_join(ui, p, selected, tabs_state, source_rect);
+    }
     // Over the source's top, below the toolbar: painting it last over the
     // source frame leaves its layout, scroll and caret where they were.
     top_strip(ui, p, e, id, actions);
@@ -957,6 +963,33 @@ fn tab_icon(painter: &egui::Painter, name: &str, fallback: &str, center: egui::P
 /// attached to the strip's bottom edge, the kind glyph, the dirty
 /// dot in the warning colour, the truncated name, and — only on the
 /// hovered or selected tab — the close cross.
+/// Painted over the source panel after it draws: the panel's top
+/// border would cross under the selected tab and cut it off from the
+/// panel it shows, so the tab's fill covers that segment (tab width,
+/// the stroke's height) and tab and panel read as one surface with
+/// one outline. Skipped while a tab is carried (its place is not the
+/// selected tab's) and clamped to the panel's own width.
+fn paint_selected_tab_join(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    selected: &Option<aurora_net::scripts::ScriptTarget>,
+    state: &TabBarState,
+    source_rect: egui::Rect,
+) {
+    if ui.is_sizing_pass() || state.drag.is_some() {
+        return;
+    }
+    let Some(rect) = selected.as_ref().and_then(|t| state.rects.get(t)) else {
+        return;
+    };
+    let stroke_w = surface_stroke(p).width;
+    let band = egui::Rect::from_min_max(
+        egui::pos2(rect.left().max(source_rect.left()), source_rect.top() - 0.5),
+        egui::pos2(rect.right().min(source_rect.right()), source_rect.top() + stroke_w + 0.5),
+    );
+    ui.painter().rect_filled(band, 0.0, p.raised);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_document_tab(
     painter: &egui::Painter,
@@ -966,7 +999,6 @@ fn paint_document_tab(
     w: f32,
     rect: egui::Rect,
     radius: egui::CornerRadius,
-    attach_bottom: f32,
     sel: bool,
     hovered: bool,
     close_hovered: bool,
@@ -974,15 +1006,24 @@ fn paint_document_tab(
     close: egui::Rect,
     ui: &mut egui::Ui,
 ) {
-    // Attached to the source panel below, rounded at the top only:
-    // selection reads as the raised face itself, no rule under it,
-    // and the tab joins the panel it shows.
-    let fill_rect = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.top()), egui::pos2(rect.right(), attach_bottom));
+    // The tab rect already runs down to the source panel below, so
+    // the content centres on the whole joined face. Rounded at the
+    // top only: selection reads as the raised face itself, no rule
+    // under it, and the tab joins the panel it shows.
+    let fill_rect = rect;
     let mut top_radius = radius;
     top_radius.sw = 0;
     top_radius.se = 0;
     if sel {
         painter.rect_filled(fill_rect, top_radius, p.raised);
+        // The source panel's own border up the tab's sides and across
+        // its top, open at the bottom where the tab joins the panel:
+        // one shared outline around tab and panel. The stroke's
+        // bottom segment is covered back over with the fill.
+        let stroke = surface_stroke(p);
+        painter.rect_stroke(fill_rect, top_radius, stroke, egui::StrokeKind::Inside);
+        let cover = egui::Rect::from_min_max(egui::pos2(fill_rect.left(), fill_rect.bottom() - stroke.width), fill_rect.max);
+        painter.rect_filled(cover, 0.0, p.raised);
     } else if hovered {
         painter.rect_filled(fill_rect, top_radius, p.raised.gamma_multiply(0.25));
     }
@@ -1165,7 +1206,10 @@ pub(super) fn document_tabs(
         if line_x.is_none() && insert_at == Some(flow_count) {
             line_x = Some(x - DOCUMENT_TAB_GAP / 2.0);
         }
-        let tab = egui::Rect::from_min_size(egui::pos2(x, bar.top() + 3.0), Vec2::new(*w, DOCUMENT_TAB_H - 6.0));
+        // Down to the source panel's top: the face the content
+        // centres on is the joined tab, not the strip alone (the
+        // hit test still clips to the bar's viewport below).
+        let tab = egui::Rect::from_min_size(egui::pos2(x, bar.top() + 3.0), Vec2::new(*w, attach_bottom - bar.top() - 3.0));
         state.rects.insert(e.target, tab);
         let sel = selected.as_ref() == Some(&e.target);
         let visible = tab.intersect(view_rect);
@@ -1265,7 +1309,6 @@ pub(super) fn document_tabs(
             *w,
             tab,
             radius,
-            attach_bottom,
             sel,
             hovered,
             close_hovered,
@@ -1295,7 +1338,7 @@ pub(super) fn document_tabs(
         let fx = pointer_x
             .map(|px| (px - d.grab_dx).clamp(bar.left(), (bar.right() - w).max(bar.left())))
             .unwrap_or(base_lefts[d.from]);
-        let rect = egui::Rect::from_min_size(egui::pos2(fx, bar.top() + 3.0), Vec2::new(w, DOCUMENT_TAB_H - 6.0));
+        let rect = egui::Rect::from_min_size(egui::pos2(fx, bar.top() + 3.0), Vec2::new(w, attach_bottom - bar.top() - 3.0));
         state.rects.insert(e.target, rect);
         let close = egui::Rect::from_center_size(egui::pos2(rect.right() - 8.0 - 9.0, rect.center().y), Vec2::splat(18.0));
         state.close_rects.insert(e.target, close);
@@ -1330,22 +1373,7 @@ pub(super) fn document_tabs(
                 }
             }
         }
-        paint_document_tab(
-            &painter,
-            p,
-            &font,
-            e,
-            w,
-            rect,
-            radius,
-            attach_bottom,
-            sel,
-            hovered,
-            false,
-            true,
-            close,
-            ui,
-        );
+        paint_document_tab(&painter, p, &font, e, w, rect, radius, sel, hovered, false, true, close, ui);
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     }
     if chevrons {
