@@ -1330,6 +1330,11 @@ impl Editors {
             self.closing_window = false;
             self.close_keep = None;
             self.tabs_state = view::TabBarState::default();
+            // Coming back to single window mode, the kept selection
+            // may sit past the bar's right edge at scroll zero:
+            // reveal it (without the keyboard grab a tab switch
+            // takes — toggling the mode must not steal it).
+            self.tabs_state.reveal = self.single_window;
             self.focus_selected = false;
             // The selected tab is kept as the way back into single
             // window mode; with separate windows it has no meaning.
@@ -3863,6 +3868,46 @@ print(\"bye\")"
         click_at(&ctx, &mut editors, &mut settings, visible.center());
         settle_settings(&ctx, &mut editors, &mut settings);
         assert_eq!(editors.selected, Some(targets[8]));
+    }
+
+    #[test]
+    fn returning_to_single_window_mode_reveals_the_selected_tab() {
+        let ctx = egui::Context::default();
+        let mut editors = Editors::default();
+        let mut settings = settings::ScriptSettings::default();
+        let mut targets = Vec::new();
+        for n in 0..12 {
+            let target = ScriptTarget {
+                object: Uuid::from_u128(20 + n),
+                item: Uuid::from_u128(100 + n),
+            };
+            targets.push(target);
+            open_loaded(&mut editors, target, &format!("A very long script name {n}"), "default {}\n");
+        }
+        settle_settings(&ctx, &mut editors, &mut settings);
+        // Reveal the last tab, then leave and re-enter single window
+        // mode: the mode reset must not strand the selection
+        // off-screen at scroll zero.
+        assert!(
+            editors
+                .open(targets[11], "A very long script name 11".into(), true, true, 0)
+                .is_none()
+        );
+        settle_settings(&ctx, &mut editors, &mut settings);
+        let bar = editors.tabs_state.bar_rect.expect("tab bar");
+        let tab = editors.tabs_state.rects[&targets[11]];
+        assert!(tab.intersect(bar).width() > 20.0, "the last tab is in view: {tab:?} in {bar:?}");
+        settings.single_window = false;
+        settle_settings(&ctx, &mut editors, &mut settings);
+        settings.single_window = true;
+        settle_settings(&ctx, &mut editors, &mut settings);
+        assert_eq!(editors.selected, Some(targets[11]), "the selection survives the toggles");
+        let bar = editors.tabs_state.bar_rect.expect("tab bar");
+        let tab = editors.tabs_state.rects[&targets[11]];
+        assert!(
+            tab.intersect(bar).width() > 20.0,
+            "the selected tab is revealed again: {tab:?} in {bar:?}"
+        );
     }
 
     #[test]
