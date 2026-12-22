@@ -24,7 +24,7 @@ use crate::{
     theme::Palette,
     ui::{
         menu,
-        widgets::{Floater, flat_button, icon_button_sized, overlay, overlay_opaque},
+        widgets::{Floater, flat_button, overlay, overlay_opaque},
     },
 };
 use egui::{Id, RichText, Vec2};
@@ -543,7 +543,7 @@ fn header(
             (Command::Find, "search-filled", aurora_i18n::tr!("script-search-title")),
             (Command::Preferences, "settings-filled", aurora_i18n::tr!("script-menu-preferences")),
         ] {
-            if icon_button_sized(ui, p, icon, label, enabled(command, e, &ctx, id), TOOLBAR_BUTTON) {
+            if bare_icon_button(ui, p, icon, label, enabled(command, e, &ctx, id), false, TOOLBAR_BUTTON) {
                 chosen = Some(command);
             }
         }
@@ -593,6 +593,53 @@ fn compile_target(ui: &mut egui::Ui, p: &Palette, e: &mut Editor) {
     });
 }
 
+/// A bare icon button: no tile at rest, a raised face under the
+/// pointer, and a pressed state (a status toggle on, a running
+/// script's pause) as a raised face with the glyph in violet. The
+/// header and status bar icons share it, so neither reads as a row
+/// of dark squares.
+fn bare_icon_button(ui: &mut egui::Ui, p: &Palette, icon: &str, tip: &str, enabled: bool, pressed: bool, side: f32) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), if enabled { egui::Sense::click() } else { egui::Sense::hover() });
+    let hot = enabled && resp.hovered();
+    let radius = ui.visuals().widgets.inactive.corner_radius;
+    if pressed {
+        ui.painter().rect_filled(rect, radius, p.raised);
+    } else if hot {
+        ui.painter().rect_filled(rect, radius, p.raised.gamma_multiply(0.45));
+    }
+    let col = if pressed {
+        p.violet_light
+    } else if !enabled {
+        p.muted_dim
+    } else if hot {
+        p.ink
+    } else {
+        p.muted
+    };
+    match crate::ui::icons::global(icon) {
+        Some(texture) => {
+            ui.painter().image(
+                texture.id(),
+                egui::Rect::from_center_size(rect.center(), Vec2::splat(side * 0.7)),
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                col,
+            );
+        }
+        None => {
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                icon,
+                egui::FontId::proportional(10.0),
+                col,
+            );
+        }
+    }
+    let clicked = enabled && resp.clicked();
+    resp.on_hover_text(tip);
+    clicked
+}
+
 /// Save as a compact flat button: the shared face at 12pt with the
 /// picker's tight padding (6 points a side). It stays local because the
 /// shared button keeps 12.5pt and a 24pt pad for the whole viewer. While
@@ -606,7 +653,9 @@ fn save_button(ui: &mut egui::Ui, p: &Palette, label: &str, saving: bool) -> egu
     let clickable = enabled && !saving;
     let fade = if clickable || saving { 1.0 } else { 0.45 };
     let font = crate::ui::widgets::control_font(ui, 12.0);
-    let ink = p.ink.gamma_multiply(fade);
+    // The primary action when it can save: solid violet, on-accent
+    // text, like the shared primary buttons; muted flat otherwise.
+    let ink = if clickable { p.on_accent } else { p.ink.gamma_multiply(fade) };
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, ink);
     let width = SIDE + ICON + GAP + galley.size().x + SIDE;
     // the toolbar height, unless enlarged text needs more room (the
@@ -616,8 +665,8 @@ fn save_button(ui: &mut egui::Ui, p: &Palette, label: &str, saving: bool) -> egu
         Vec2::new(width, height),
         if clickable { egui::Sense::click() } else { egui::Sense::hover() },
     );
-    let fill = if clickable && response.hovered() {
-        p.raised.lerp_to_gamma(p.ink, 0.16)
+    let fill = if clickable {
+        if response.hovered() { p.violet_light } else { p.violet }
     } else {
         p.raised
     };
@@ -682,12 +731,12 @@ fn controls(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, actions: &mut Vec<Ac
             return;
         }
         let resettable = e.can_reset && e.saving.is_none();
-        if icon_button_sized(ui, p, "reload", aurora_i18n::tr!("script-reset"), resettable, TOOLBAR_BUTTON) && resettable {
+        if bare_icon_button(ui, p, "reload", aurora_i18n::tr!("script-reset"), resettable, false, TOOLBAR_BUTTON) && resettable {
             actions.push(Action::Reset(e.target));
         }
         let pausing = e.running.unwrap_or(false);
         let switchable = e.can_edit && e.running.is_some() && e.saving.is_none();
-        if icon_button_sized(
+        if bare_icon_button(
             ui,
             p,
             if pausing { "player-pause-filled" } else { "player-play-filled" },
@@ -697,6 +746,7 @@ fn controls(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, actions: &mut Vec<Ac
                 aurora_i18n::tr!("script-resume")
             },
             switchable,
+            pausing,
             TOOLBAR_BUTTON,
         ) && switchable
         {
@@ -1184,7 +1234,10 @@ pub(super) fn document_tabs(
         // geometric, not the tab response's: over the cross itself
         // egui reports the tab unhovered (the cross is on top), which
         // would take the cross away from under the pointer.
-        let pointer_in_tab = ui.ctx().input(|i| i.pointer.interact_pos()).is_some_and(|pos| visible.contains(pos));
+        let pointer_in_tab = ui
+            .ctx()
+            .input(|i| i.pointer.interact_pos())
+            .is_some_and(|pos| visible.contains(pos));
         let hovered = hovered || pointer_in_tab;
         if (sel || hovered) && close_visible.width() >= 8.0 {
             let resp = ui.interact(
@@ -1767,14 +1820,14 @@ fn zoom_unit(ui: &mut egui::Ui, p: &Palette, settings: &mut ScriptSettings, acti
     // leftmost, so the unit reads minus, number, plus. Tight spacing
     // inside the unit, restored for whatever follows it on the bar.
     let spacing = ui.spacing().item_spacing.x;
-    ui.spacing_mut().item_spacing.x = 2.0;
+    ui.spacing_mut().item_spacing.x = 1.0;
     let mut points = (settings.font_size.round() as i32).clamp(8, 32);
     if crate::ui::widgets::icon_button_sized(ui, p, "plus", aurora_i18n::tr!("script-status-larger-text"), points < 32, 20.0) {
         points = super::completion::zoomed(points as f32, 1) as i32;
         settings.font_size = points as f32;
         actions.push(Action::SettingsChanged);
     }
-    // A fixed 52x20 slot like the steppers, so the number stays centred
+    // A fixed 44x20 slot like the steppers, so the number stays centred
     // on the bar whatever its digits, with the compile-target picker's
     // own flat, borderless face.
     let response = ui
@@ -1786,7 +1839,7 @@ fn zoom_unit(ui: &mut egui::Ui, p: &Palette, settings: &mut ScriptSettings, acti
                 egui::DragValue::new(&mut points)
                     .range(8..=32)
                     .suffix(" pt")
-                    .min_size(Vec2::new(52.0, 20.0)),
+                    .min_size(Vec2::new(44.0, 20.0)),
             )
         })
         .inner
@@ -1828,11 +1881,12 @@ fn status_bar(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, settings: &mut Scr
                 |ui| {
                     // Far left: the single window mode toggle (tabs, or
                     // one window per script), also in the preferences.
-                    if crate::ui::widgets::icon_toggle_sized(
+                    if bare_icon_button(
                         ui,
                         p,
                         "app-window-filled",
                         aurora_i18n::tr!("script-single-window-mode"),
+                        true,
                         settings.single_window,
                         20.0,
                     ) {
@@ -1847,7 +1901,7 @@ fn status_bar(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, settings: &mut Scr
                             column = (e.tools.position.1 + e.first_line()) as i64
                         ))
                         .small()
-                        .color(p.muted),
+                        .color(p.muted.lerp_to_gamma(p.ink, 0.5)),
                     );
                     // Right to left, so the first widget lands far right:
                     // the minimap and word-wrap toggles at the far end,
@@ -1859,22 +1913,24 @@ fn status_bar(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, settings: &mut Scr
                         // Whether a running state (or its Retry) is drawn:
                         // its hairlines against the toggles and the picker.
                         let has_state = e.running.is_some() || (!e.target.object.is_nil() && e.loaded && e.can_read);
-                        if crate::ui::widgets::icon_toggle_sized(
+                        if bare_icon_button(
                             ui,
                             p,
                             "map",
                             aurora_i18n::tr!("script-status-minimap"),
+                            true,
                             settings.minimap,
                             20.0,
                         ) {
                             settings.minimap = !settings.minimap;
                             actions.push(Action::SettingsChanged);
                         }
-                        if crate::ui::widgets::icon_toggle_sized(
+                        if bare_icon_button(
                             ui,
                             p,
                             "arrow-autofit-width-filled",
                             aurora_i18n::tr!("script-preferences-word-wrap"),
+                            true,
                             settings.word_wrap,
                             20.0,
                         ) {
@@ -2058,7 +2114,16 @@ fn source(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, id: Id, settings: &Scr
                 let editable = color_editable && !e.colors.active();
                 ui.horizontal_top(|ui| {
                     let map_width = if settings.minimap && ui.available_width() > 180.0 {
-                        f32::from(settings.minimap_width.clamp(40, 100))
+                        let want = f32::from(settings.minimap_width.clamp(40, 100));
+                        // A script that fits the viewport needs no map:
+                        // its column stays with the text.
+                        let text = if e.tools.processed { &e.tools.processed_source } else { &e.source };
+                        let avail = ui.available_width() - want - ui.spacing().item_spacing.x;
+                        if text_fits_height(text, avail, settings.font_size, settings.word_wrap, height) {
+                            0.0
+                        } else {
+                            want
+                        }
                     } else {
                         0.0
                     };
@@ -2812,7 +2877,7 @@ fn paint_job_backgrounds(
     // by priority: 1 current line, 2 occurrences, 3 brackets
     let colors = [
         p.raised.gamma_multiply(0.38),
-        p.raised.gamma_multiply(0.38),
+        p.raised.gamma_multiply(0.13),
         p.raised.gamma_multiply(0.30),
         p.raised.gamma_multiply(0.55),
     ];
@@ -3035,7 +3100,7 @@ fn paint_aids(
             let band = egui::Rect::from_min_max(egui::pos2(row_end.max(clip.left()), y), egui::pos2(clip.right(), y + rect.height()))
                 .intersect(clip);
             if band.width() > 0.0 && band.height() >= 1.0 {
-                painter.rect_filled(band, 0.0, p.raised.gamma_multiply(0.38));
+                painter.rect_filled(band, 0.0, p.raised.gamma_multiply(0.13));
             }
         }
     }
@@ -3188,6 +3253,21 @@ fn completion_popup(
     clicked.and_then(|index| tools.popup.as_ref().and_then(|popup| popup.items.get(index)).cloned())
 }
 
+/// Whether `text` laid out `width` wide fits `height` tall, so the
+/// minimap yields its column: display rows counted per logical line,
+/// wrapped at the monospace advance the editor font lays out with.
+fn text_fits_height(text: &str, width: f32, font_size: f32, wrap: bool, height: f32) -> bool {
+    let rows = if wrap {
+        let per_row = (width / (font_size * 0.6)).max(1.0);
+        text.split('\n')
+            .map(|line| ((line.chars().count() as f32 / per_row).ceil() as usize).max(1))
+            .sum::<usize>()
+    } else {
+        text.split('\n').count()
+    };
+    rows as f32 * font_size * 1.4 <= height
+}
+
 fn minimap<R>(
     ui: &mut egui::Ui,
     p: &Palette,
@@ -3215,11 +3295,18 @@ fn minimap<R>(
     let Some((_, _, _, _, lines)) = &e.tools.minimap_cache else {
         return;
     };
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, scroll.inner_rect.height()), egui::Sense::click_and_drag());
+    let (allocated, response) = ui.allocate_exact_size(Vec2::new(width, scroll.inner_rect.height()), egui::Sense::click_and_drag());
     #[cfg(test)]
     {
-        e.tools.overview_rect = Some(rect);
+        e.tools.overview_rect = Some(allocated);
     }
+    // Inset from the frame's right edge, on the source background
+    // instead of clipped at the border.
+    let inset = ui.spacing().item_spacing.x * 0.5;
+    let rect = egui::Rect::from_min_max(
+        allocated.min,
+        egui::pos2((allocated.right() - inset).max(allocated.left()), allocated.bottom()),
+    );
     let painter = ui.painter().with_clip_rect(rect);
     // A faint panel instead of a separator line, square where it meets
     // the code and rounded at the frame's right edge, like the gutter.
@@ -3304,7 +3391,7 @@ fn minimap<R>(
             // A bar starting at or past the edge (deep indent) keeps a
             // minimum visible width at the edge instead of vanishing.
             let (x, right) = if x < right { (x, right) } else { (edge - 2.0, edge) };
-            span = Some((x, right, settings.color(*role, p).gamma_multiply(0.92 * opacity)));
+            span = Some((x, right, settings.color(*role, p).gamma_multiply(0.46 * opacity)));
         }
         let error = errors.contains(&line_index);
         let changed_tick = e.tools.changed_now.as_ref().is_some_and(|region| region.contains(&line_index));
@@ -5298,7 +5385,7 @@ mod tests {
         let backed = backgrounds(&job);
         assert_eq!(
             backed,
-            vec![(0..6, p.raised.gamma_multiply(0.38)), (6..11, p.raised.gamma_multiply(0.30))],
+            vec![(0..6, p.raised.gamma_multiply(0.13)), (6..11, p.raised.gamma_multiply(0.30))],
             "the caret's line is backed, its other occurrence stronger"
         );
         // brackets outrank both
@@ -5397,7 +5484,7 @@ mod tests {
         let zoom_box = shapes
             .iter()
             .find_map(|s| match &s.shape {
-                egui::Shape::Rect(rect) if rect.rect.width() == 52.0 && rect.rect.height() == 20.0 => Some(rect.rect),
+                egui::Shape::Rect(rect) if rect.rect.width() == 44.0 && rect.rect.height() == 20.0 => Some(rect.rect),
                 _ => None,
             })
             .expect("the zoom number has its fixed slot");

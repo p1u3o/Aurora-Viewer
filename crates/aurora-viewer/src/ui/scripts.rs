@@ -1952,7 +1952,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut editors = Editors::default();
         let target = target(33);
-        let source = format!("llSay(0, \"{}\");\n", "word ".repeat(150));
+        let source = format!("llSay(0, \"{}\");\n", "word ".repeat(1500));
         let request = editors.open(target, "Wrapped".into(), true, true, 0).unwrap();
         editors.loaded(request, target, Ok(source));
         let mut settings = settings::ScriptSettings::default();
@@ -3796,6 +3796,26 @@ print(\"bye\")"
             "exactly one tab renders"
         );
         assert_eq!(editors.selected, Some(second), "the tab selected for single mode is shown");
+    }
+
+    #[test]
+    fn minimap_yields_its_column_when_the_script_fits() {
+        let ctx = egui::Context::default();
+        let mut editors = Editors::default();
+        let mut settings = settings::ScriptSettings::default();
+        assert!(settings.minimap);
+        let short = target(131);
+        open_loaded(&mut editors, short, "Short", "default {}\n");
+        settle_settings(&ctx, &mut editors, &mut settings);
+        assert!(
+            doc(&editors, short).tools.overview_rect.is_none(),
+            "a fitting script needs no minimap"
+        );
+        let long = target(132);
+        let source = (0..200).map(|n| format!("    llSay(0, \"line {n}\");\n")).collect::<String>();
+        open_loaded(&mut editors, long, "Long", &source);
+        settle_settings(&ctx, &mut editors, &mut settings);
+        assert!(doc(&editors, long).tools.overview_rect.is_some(), "a long script keeps its minimap");
     }
 
     #[test]

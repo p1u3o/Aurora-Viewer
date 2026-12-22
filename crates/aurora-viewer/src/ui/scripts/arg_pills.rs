@@ -970,7 +970,7 @@ pub(super) fn paint_tags(
     let small = pill_font(editor_font);
     let painter = ui.painter().with_clip_rect(output.text_clip_rect);
     let radius = ui.visuals().widgets.inactive.corner_radius;
-    let fill = p.raised.gamma_multiply(0.45);
+    let fill = p.raised.gamma_multiply(0.22);
     let starts = row_starts(&output.galley);
     let mut swatches: Vec<usize> = colors.iter().map(|literal| literal.bytes.start).collect();
     swatches.sort_unstable();
@@ -1008,7 +1008,11 @@ pub(super) fn paint_tags(
         }
         painter.rect_filled(rect, radius, fill);
         let glyph = painter.layout_no_wrap(tag.name.clone(), small.clone(), p.muted);
-        painter.galley(rect.center() - glyph.size() * 0.5, glyph, p.muted);
+        // Centred by its ink on the pill's centre, which is the code
+        // row's centre: the pill text rides the same baseline metric
+        // as the code around it instead of the galley's box.
+        let glyph_w = glyph.size().x;
+        crate::ui::widgets::paint_row_text(&painter, glyph, rect.center().x - glyph_w / 2.0, rect.center().y, p.muted);
     }
 }
 
