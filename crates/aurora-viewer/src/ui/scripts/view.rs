@@ -1128,9 +1128,15 @@ pub(super) fn document_tabs(
     // The selected tab's face runs from the strip down to the source
     // panel's top edge, joining them: last frame's measured top when
     // the layout is steady, the layout gap below the bar before that.
+    // One stroke width past the panel's top edge: the tab's border
+    // is stroked inside its rect, so ending the rect on that edge
+    // leaves the side borders a hair above the panel's top line.
+    // The panel paints over the extra width (same fill, its own top
+    // line across), leaving the sides meeting the line cleanly.
     let attach_bottom = source_top
         .filter(|&t| t >= bar.bottom() && t < bar.bottom() + 64.0)
-        .unwrap_or_else(|| bar.bottom() + ui.spacing().item_spacing.y);
+        .unwrap_or_else(|| bar.bottom() + ui.spacing().item_spacing.y)
+        + surface_stroke(p).width;
     let view_rect = if chevrons {
         egui::Rect::from_min_max(
             bar.min,
