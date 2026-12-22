@@ -996,7 +996,13 @@ fn paint_document_tab(
         // tab crosses into the panel.
         let stroke = surface_stroke(p);
         painter.rect_stroke(fill_rect, top_radius, stroke, egui::StrokeKind::Inside);
-        let cover = egui::Rect::from_min_max(egui::pos2(fill_rect.left(), fill_rect.bottom() - stroke.width), fill_rect.max);
+        // Between the side strokes only: covering the full width
+        // would take the side borders' bottom tips with it, leaving
+        // them a hair above the panel's top line.
+        let cover = egui::Rect::from_min_max(
+            egui::pos2(fill_rect.left() + stroke.width, fill_rect.bottom() - stroke.width),
+            egui::pos2(fill_rect.right() - stroke.width, fill_rect.bottom()),
+        );
         painter.rect_filled(cover, 0.0, panel_fill);
     } else if hovered {
         painter.rect_filled(fill_rect, top_radius, p.raised.gamma_multiply(0.25));
