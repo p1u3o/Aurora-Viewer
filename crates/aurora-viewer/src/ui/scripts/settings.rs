@@ -118,6 +118,9 @@ pub struct ScriptSettings {
     pub highlight_bracket: bool,
     pub highlight_current_line: bool,
     pub word_wrap: bool,
+    /// Single window mode: every open script shares one editor window
+    /// as document tabs; off, each script keeps its own window.
+    pub single_window: bool,
     pub param_pills: bool,
     pub minimap: bool,
     pub minimap_width: u16,
@@ -184,6 +187,7 @@ impl Default for ScriptSettings {
             highlight_bracket: true,
             highlight_current_line: true,
             word_wrap: true,
+            single_window: true,
             param_pills: true,
             minimap: true,
             minimap_width: 60,

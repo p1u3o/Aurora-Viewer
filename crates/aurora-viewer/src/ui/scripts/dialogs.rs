@@ -584,6 +584,7 @@ impl Preferences {
 
     fn editing_page(&mut self, ui: &mut egui::Ui, p: &Palette, settings: &mut ScriptSettings) {
         section_header(ui, p, PrefsPage::Editing.icon(), PrefsPage::Editing.title());
+        crate::ui::widgets::switch_labeled(ui, p, &mut settings.single_window, aurora_i18n::tr!("script-single-window-mode"));
         crate::ui::widgets::switch_labeled(ui, p, &mut settings.minimap, aurora_i18n::tr!("script-preferences-minimap"));
         ui.add_enabled_ui(settings.minimap, |ui| {
             ui.horizontal(|ui| {

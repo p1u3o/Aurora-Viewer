@@ -445,18 +445,23 @@ pub(super) fn body(
         e.tools.header_height = header.response.rect.height();
     }
     // The document tabs under the toolbar, over the source: the room
-    // they take comes out of the source height measured below.
-    let tab_pick = document_tabs(
-        ui,
-        p,
-        tabs,
-        selected,
-        tab_scroll,
-        tab_rects,
-        tab_close_rects,
-        tab_bar_rect,
-        tab_drag,
-    );
+    // they take comes out of the source height measured below. No
+    // tabs are passed with separate windows (single window mode off).
+    let tab_pick = if tabs.is_empty() {
+        None
+    } else {
+        document_tabs(
+            ui,
+            p,
+            tabs,
+            selected,
+            tab_scroll,
+            tab_rects,
+            tab_close_rects,
+            tab_bar_rect,
+            tab_drag,
+        )
+    };
     // Measure the actual controls: the tabs and diagnostics.
     // Repaint after a width/status change, without replaying
     // asynchronous actions.
@@ -860,6 +865,7 @@ pub(super) enum TabPick {
 /// A tab being dragged to a new place: where it was picked up, how far
 /// into it the pointer grabbed, and the place it would take now among
 /// the tabs without it.
+#[derive(Clone, Copy)]
 pub(super) struct TabDrag {
     target: aurora_net::scripts::ScriptTarget,
     grab_dx: f32,
@@ -884,6 +890,62 @@ fn tab_icon(painter: &egui::Painter, name: &str, fallback: &str, center: egui::P
             color,
         );
     }
+}
+
+/// Paint one document tab at `rect`: the selected one's violet fill
+/// and rule, the dirty dot, the truncated name and the close cross.
+#[allow(clippy::too_many_arguments)]
+fn paint_document_tab(
+    painter: &egui::Painter,
+    p: &Palette,
+    font: &egui::FontId,
+    e: &TabInfo,
+    w: f32,
+    rect: egui::Rect,
+    radius: egui::CornerRadius,
+    sel: bool,
+    hovered: bool,
+    close_hovered: bool,
+    is_dragged: bool,
+    close: egui::Rect,
+    ui: &mut egui::Ui,
+) {
+    if sel {
+        painter.rect_filled(rect, radius, p.violet.gamma_multiply(0.18));
+        painter.rect_filled(
+            egui::Rect::from_min_size(
+                egui::pos2(rect.left() + 6.0, rect.bottom() - 2.0),
+                Vec2::new((rect.width() - 12.0).max(1.0), 2.0),
+            ),
+            0.0,
+            p.violet,
+        );
+    } else if hovered {
+        painter.rect_filled(rect, radius, p.raised.gamma_multiply(0.25));
+    }
+    if is_dragged {
+        painter.rect_stroke(rect, radius, egui::Stroke::new(1.0, p.violet), egui::StrokeKind::Inside);
+    }
+    let ink = if sel || hovered { p.ink } else { p.muted };
+    let mut left = rect.left() + 10.0;
+    if e.dirty {
+        painter.circle_filled(egui::pos2(left + 4.0, rect.center().y), 3.5, p.violet);
+        left += 14.0;
+    }
+    let name_w = (w - 10.0 - if e.dirty { 14.0 } else { 0.0 } - 6.0 - 18.0 - 8.0).max(0.0);
+    let galley = egui::WidgetText::from(e.name.as_str()).into_galley(ui, Some(egui::TextWrapMode::Truncate), name_w, font.clone());
+    crate::ui::widgets::paint_row_text(painter, galley, left, rect.center().y, ink);
+    if close_hovered {
+        painter.rect_filled(close, ui.visuals().widgets.inactive.corner_radius, p.raised);
+    }
+    tab_icon(
+        painter,
+        "x",
+        "×",
+        close.center(),
+        11.0,
+        if close_hovered || sel { p.ink } else { p.muted },
+    );
 }
 
 /// The document tabs under the toolbar: one tab per open script, in the
@@ -972,26 +1034,26 @@ pub(super) fn document_tabs(
         }
         d.insert_at = before;
     }
-    // While a tab is carried the others take the places of the order
-    // it would leave: the carried tab stands at its new place, ringed.
-    let order: Vec<usize> = match drag.as_ref() {
-        Some(d) => {
-            let mut order: Vec<usize> = (0..tabs.len()).filter(|&i| tabs[i].target != d.target).collect();
-            order.insert(d.insert_at.min(order.len()), d.from);
-            order
-        }
-        None => (0..tabs.len()).collect(),
-    };
+    // While a tab is carried the others close ranks behind it (it is
+    // painted last, under the pointer) and a line shows its place.
+    let drag_target = drag.as_ref().map(|d| d.target);
+    let order: Vec<usize> = (0..tabs.len()).filter(|&i| Some(tabs[i].target) != drag_target).collect();
+    let pointer_x = ui.ctx().input(|i| i.pointer.interact_pos()).map(|pos| pos.x);
     let painter = ui.painter().with_clip_rect(bar);
     let mut pick = None;
     let mut x = bar.left() + pad - *scroll;
+    let insert_at = drag.as_ref().map(|d| d.insert_at);
+    let mut flow_count = 0;
+    let mut line_x: Option<f32> = None;
     for &index in &order {
         let e = &tabs[index];
         let w = &widths[index];
+        if line_x.is_none() && insert_at == Some(flow_count) {
+            line_x = Some(x - DOCUMENT_TAB_GAP / 2.0);
+        }
         let tab = egui::Rect::from_min_size(egui::pos2(x, bar.top() + 3.0), Vec2::new(*w, DOCUMENT_TAB_H - 6.0));
         rects.insert(e.target, tab);
         let sel = selected.as_ref() == Some(&e.target);
-        let is_dragged = drag.as_ref().is_some_and(|d| d.target == e.target);
         let visible = tab.intersect(bar);
         let mut hovered = false;
         if visible.width() >= 8.0 {
@@ -1047,31 +1109,6 @@ pub(super) fn document_tabs(
                 pick = Some(TabPick::Select(e.target));
             }
         }
-        if sel {
-            painter.rect_filled(tab, radius, p.violet.gamma_multiply(0.18));
-            painter.rect_filled(
-                egui::Rect::from_min_size(
-                    egui::pos2(tab.left() + 6.0, tab.bottom() - 2.0),
-                    Vec2::new((tab.width() - 12.0).max(1.0), 2.0),
-                ),
-                0.0,
-                p.violet,
-            );
-        } else if hovered {
-            painter.rect_filled(tab, radius, p.raised.gamma_multiply(0.25));
-        }
-        if is_dragged {
-            painter.rect_stroke(tab, radius, egui::Stroke::new(1.0, p.violet), egui::StrokeKind::Inside);
-        }
-        let ink = if sel || hovered { p.ink } else { p.muted };
-        let mut left = tab.left() + 10.0;
-        if e.dirty {
-            painter.circle_filled(egui::pos2(left + 4.0, tab.center().y), 3.5, p.violet);
-            left += dot_w;
-        }
-        let name_w = (*w - 10.0 - if e.dirty { dot_w } else { 0.0 } - 6.0 - 18.0 - 8.0).max(0.0);
-        let galley = egui::WidgetText::from(e.name.as_str()).into_galley(ui, Some(egui::TextWrapMode::Truncate), name_w, font.clone());
-        crate::ui::widgets::paint_row_text(&painter, galley, left, tab.center().y, ink);
         let close = egui::Rect::from_center_size(egui::pos2(tab.right() - 8.0 - 9.0, tab.center().y), Vec2::splat(18.0));
         close_rects.insert(e.target, close);
         let close_visible = close.intersect(bar);
@@ -1089,18 +1126,73 @@ pub(super) fn document_tabs(
                 pick = Some(TabPick::Close(e.target));
             }
         }
-        if close_hovered {
-            painter.rect_filled(close, ui.visuals().widgets.inactive.corner_radius, p.raised);
-        }
-        tab_icon(
+        paint_document_tab(
             &painter,
-            "x",
-            "×",
-            close.center(),
-            11.0,
-            if close_hovered || sel { p.ink } else { p.muted },
+            p,
+            &font,
+            e,
+            *w,
+            tab,
+            radius,
+            sel,
+            hovered,
+            close_hovered,
+            false,
+            close,
+            ui,
         );
         x += w + DOCUMENT_TAB_GAP;
+        flow_count += 1;
+    }
+    // The carried tab, last and under the pointer: the others have
+    // closed ranks, the line marks the place it would take, clamped
+    // to the bar so its own drag keeps reporting.
+    if let Some(d) = drag.as_ref().copied() {
+        let e = &tabs[d.from];
+        let w = widths[d.from];
+        if line_x.is_none() && insert_at == Some(flow_count) {
+            line_x = Some(x - DOCUMENT_TAB_GAP / 2.0);
+        }
+        if let Some(line) = line_x {
+            painter.rect_filled(
+                egui::Rect::from_min_size(egui::pos2(line - 1.0, bar.top() + 3.0), Vec2::new(2.0, DOCUMENT_TAB_H - 6.0)),
+                0.0,
+                p.violet,
+            );
+        }
+        let fx = pointer_x
+            .map(|px| (px - d.grab_dx).clamp(bar.left(), (bar.right() - w).max(bar.left())))
+            .unwrap_or(base_lefts[d.from]);
+        let rect = egui::Rect::from_min_size(egui::pos2(fx, bar.top() + 3.0), Vec2::new(w, DOCUMENT_TAB_H - 6.0));
+        rects.insert(e.target, rect);
+        let close = egui::Rect::from_center_size(egui::pos2(rect.right() - 8.0 - 9.0, rect.center().y), Vec2::splat(18.0));
+        close_rects.insert(e.target, close);
+        let sel = selected.as_ref() == Some(&e.target);
+        let mut hovered = false;
+        let visible = rect.intersect(bar);
+        if visible.width() >= 8.0 {
+            let mut resp = ui.interact(
+                visible,
+                egui::Id::unique(("script_document_tab", e.target.object, e.target.item)),
+                egui::Sense::click_and_drag(),
+            );
+            hovered = resp.hovered();
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, sel, e.name.clone()));
+            if truncated[d.from] {
+                resp = resp.on_hover_text(e.name.clone());
+            }
+            if resp.drag_stopped_by(egui::PointerButton::Primary) {
+                *drag = None;
+                if d.insert_at != d.from && pick.is_none() {
+                    pick = Some(TabPick::Reorder {
+                        target: e.target,
+                        to: d.insert_at,
+                    });
+                }
+            }
+        }
+        paint_document_tab(&painter, p, &font, e, w, rect, radius, sel, hovered, false, true, close, ui);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     }
     if chevrons {
         let mut at = bar.right() - pad - chevron_w * 2.0 - DOCUMENT_TAB_GAP;
@@ -1611,9 +1703,10 @@ fn zoom_unit(ui: &mut egui::Ui, p: &Palette, settings: &mut ScriptSettings, acti
     ui.spacing_mut().item_spacing.x = spacing;
 }
 
-/// The strip pinned to the editor's bottom: the caret's place on the left,
-/// and on the right the zoom unit, the wrap and minimap toggles, the
-/// running state and the runtime picker, in fixed slots.
+/// The strip pinned to the editor's bottom: the single window mode
+/// toggle and the caret's place on the left, and on the right the zoom
+/// unit, the runtime picker, the running state and the wrap and
+/// minimap toggles, in fixed slots.
 /// Status words and diagnostics ride over the source (`top_strip`).
 fn status_bar(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, settings: &mut ScriptSettings, actions: &mut Vec<Action>) {
     egui::Frame::new()
@@ -1628,6 +1721,20 @@ fn status_bar(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, settings: &mut Scr
                 Vec2::new(ui.available_width(), (STATUS_BAR - 4.0).max(20.0)),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
+                    // Far left: the single window mode toggle (tabs, or
+                    // one window per script), also in the preferences.
+                    if crate::ui::widgets::icon_toggle_sized(
+                        ui,
+                        p,
+                        "app-window",
+                        aurora_i18n::tr!("script-single-window-mode"),
+                        settings.single_window,
+                        20.0,
+                    ) {
+                        settings.single_window = !settings.single_window;
+                        actions.push(Action::SettingsChanged);
+                    }
+                    bar_separator(ui, p);
                     ui.label(
                         RichText::new(aurora_i18n::tr!(
                             "script-position",
@@ -1639,10 +1746,10 @@ fn status_bar(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, settings: &mut Scr
                     );
                     // Right to left, so the first widget lands far right:
                     // the minimap and word-wrap toggles at the far end,
-                    // right of the runtime picker, then whether it runs
-                    // with its dot, then the zoom unit. Hairlines between
-                    // the groups; one size and one colour for everything
-                    // the bar says.
+                    // right of whether it runs with its dot, then the
+                    // runtime picker to its left, then the zoom unit.
+                    // Hairlines between the groups; one size and one
+                    // colour for everything the bar says.
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if crate::ui::widgets::icon_toggle_sized(
                             ui,
@@ -1666,29 +1773,24 @@ fn status_bar(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, settings: &mut Scr
                             settings.word_wrap = !settings.word_wrap;
                             actions.push(Action::SettingsChanged);
                         }
-                        ui.add_enabled_ui(
-                            e.can_edit && e.loaded && e.saving.is_none() && (e.target.object.is_nil() || e.running.is_some()),
-                            |ui| {
-                                compile_target(ui, p, e);
-                            },
-                        )
-                        .response
-                        .on_hover_text(aurora_i18n::tr!("script-target-hint"));
+                        // Whether it runs, right of the runtime picker:
+                        // placed before it here (right to left), with a
+                        // hairline between them when either is drawn.
                         let state = match e.running {
                             Some(true) => Some((p.success, aurora_i18n::tr!("script-state-running"))),
                             Some(false) => Some((p.muted, aurora_i18n::tr!("script-state-stopped"))),
                             None => None,
                         };
+                        let mut drew_state = false;
                         if let Some((color, state)) = state {
-                            bar_separator(ui, p);
                             ui.label(RichText::new(state).small().color(p.muted));
                             crate::ui::widgets::status_dot(ui, color);
+                            drew_state = true;
                         } else if !e.target.object.is_nil() && e.loaded && e.can_read {
                             // The running state is still unknown: ask again
                             // from here too, so putting the strip over the
                             // source away never strands the save (it needs
                             // the reply) without a way to retry.
-                            bar_separator(ui, p);
                             let clicked = ui
                                 .scope(|ui| {
                                     plain_face(ui, p);
@@ -1699,7 +1801,19 @@ fn status_bar(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, settings: &mut Scr
                             if clicked {
                                 actions.push(Action::QueryRunning(e.target));
                             }
+                            drew_state = true;
                         }
+                        if drew_state {
+                            bar_separator(ui, p);
+                        }
+                        ui.add_enabled_ui(
+                            e.can_edit && e.loaded && e.saving.is_none() && (e.target.object.is_nil() || e.running.is_some()),
+                            |ui| {
+                                compile_target(ui, p, e);
+                            },
+                        )
+                        .response
+                        .on_hover_text(aurora_i18n::tr!("script-target-hint"));
                         bar_separator(ui, p);
                         zoom_unit(ui, p, settings, actions);
                     });
@@ -5154,8 +5268,11 @@ mod tests {
             run_bar(ctx, p, e, settings, vec![egui::Event::PointerMoved(pos), press(true)]);
             run_bar(ctx, p, e, settings, vec![press(false)])
         };
+        e.running = Some(true);
         let (shapes, _) = run_bar(&ctx, &p, e, &mut settings, Vec::new());
-        // the four 20pt button faces, left to right: minus, plus, wrap, minimap
+        // the five 20pt button faces, left to right: single window
+        // mode, minus, plus, wrap, minimap (the last two far right,
+        // right of the running state)
         let mut buttons: Vec<egui::Rect> = shapes
             .iter()
             .filter_map(|s| match &s.shape {
@@ -5164,9 +5281,10 @@ mod tests {
             })
             .collect();
         buttons.sort_by(|a, b| a.left().total_cmp(&b.left()));
-        assert!(buttons.len() >= 4, "zoom and toggle buttons painted: {buttons:?}");
-        let minus = buttons[0].center();
-        let plus = buttons[1].center();
+        assert!(buttons.len() >= 5, "zoom and toggle buttons painted: {buttons:?}");
+        let single_window = buttons[0].center();
+        let minus = buttons[1].center();
+        let plus = buttons[2].center();
         let zoom_box = shapes
             .iter()
             .find_map(|s| match &s.shape {
@@ -5179,8 +5297,26 @@ mod tests {
             "the zoom number centres on the steppers: {} vs {minus:?}",
             zoom_box.center().y
         );
-        let wrap_icon = buttons[2].center();
-        let minimap_icon = buttons[3].center();
+        let wrap_icon = buttons[3].center();
+        let minimap_icon = buttons[4].center();
+        // The runtime picker stands left of the running word, and the
+        // two toggles right of both, at the far end.
+        let word_x = |text: &str| {
+            shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == text => Some(t.pos.x + t.galley.size().x / 2.0),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing bar word {text:?}"))
+        };
+        let runtime_x = word_x(aurora_i18n::tr!("script-target-mono"));
+        let running_x = word_x(aurora_i18n::tr!("script-state-running"));
+        assert!(runtime_x < running_x, "runtime {runtime_x} left of running {running_x}");
+        assert!(
+            wrap_icon.x > running_x && minimap_icon.x > wrap_icon.x,
+            "toggles far right: {wrap_icon:?} {minimap_icon:?}"
+        );
         let drag_center = shapes
             .iter()
             .find_map(|s| match &s.shape {
@@ -5189,7 +5325,7 @@ mod tests {
             })
             .expect("the zoom number is painted");
         assert_eq!(settings.font_size, 13.0);
-        // images left to right: minus, plus, wrap, minimap
+        // buttons left to right: single window, minus, plus, wrap, minimap
         click(&ctx, &p, e, &mut settings, plus);
         assert_eq!(settings.font_size, 14.0, "plus steps by one point");
         click(&ctx, &p, e, &mut settings, minus);
@@ -5248,6 +5384,9 @@ mod tests {
         assert!(actions.iter().any(|a| matches!(a, Action::SettingsChanged)));
         let _ = click(&ctx, &p, e, &mut settings, minimap_icon);
         assert!(!settings.minimap, "the minimap toggle flips the shared setting");
+        let (_, actions) = click(&ctx, &p, e, &mut settings, single_window);
+        assert!(!settings.single_window, "the far-left toggle flips single window mode");
+        assert!(actions.iter().any(|a| matches!(a, Action::SettingsChanged)));
     }
 
     #[test]

@@ -10907,6 +10907,7 @@ script-tab-processed = プリプロセス済み
 script-tab-close = タブを閉じる
 script-tab-close-others = 他のタブを閉じる
 script-tab-close-all = すべてのタブを閉じる
+script-single-window-mode = 単一ウィンドウモード
 script-tabs-scroll-left = タブを左にスクロール
 script-tabs-scroll-right = タブを右にスクロール
 script-revert-question = 最後に保存したバージョンに戻しますか？この操作は元に戻せます。

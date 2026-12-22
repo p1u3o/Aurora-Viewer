@@ -136,9 +136,15 @@ pub(super) fn find(ctx: &egui::Context, editors: &mut Editors) {
         && editors.documents[index].loaded
     {
         egui::Popup::close_all(ctx);
-        crate::ui::widgets::expand_floater(ctx, WINDOW_ID);
         let target = editors.documents[index].target;
-        editors.select_tab(target);
+        if editors.single_window {
+            crate::ui::widgets::expand_floater(ctx, WINDOW_ID);
+            editors.select_tab(target);
+        } else {
+            let key = format!("script_editor_{}_{}", target.object, target.item);
+            crate::ui::widgets::expand_floater(ctx, &key);
+            editors.documents[index].raise = true;
+        }
         let e = &editors.documents[index];
         let id = if e.tools.processed { owner.with("processed") } else { owner };
         let source: &str = if e.tools.processed { &e.tools.processed_source } else { &e.source };

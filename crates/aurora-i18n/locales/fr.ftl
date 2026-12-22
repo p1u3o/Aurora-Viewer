@@ -11038,6 +11038,7 @@ script-tab-processed = Prétraité
 script-tab-close = Fermer l’onglet
 script-tab-close-others = Fermer les autres onglets
 script-tab-close-all = Fermer tous les onglets
+script-single-window-mode = Mode fenêtre unique
 script-tabs-scroll-left = Faire défiler les onglets vers la gauche
 script-tabs-scroll-right = Faire défiler les onglets vers la droite
 script-revert-question = Revenir à la dernière version enregistrée ? Cette action peut être annulée.

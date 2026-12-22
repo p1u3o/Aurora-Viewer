@@ -11033,6 +11033,7 @@ script-tab-processed = Preprocessed
 script-tab-close = Close tab
 script-tab-close-others = Close other tabs
 script-tab-close-all = Close all tabs
+script-single-window-mode = Single window mode
 script-tabs-scroll-left = Scroll tabs left
 script-tabs-scroll-right = Scroll tabs right
 script-revert-question = Revert to the last saved version? You can undo this action.
