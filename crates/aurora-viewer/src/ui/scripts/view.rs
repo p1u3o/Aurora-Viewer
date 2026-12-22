@@ -833,6 +833,9 @@ pub(super) struct TabInfo {
     pub(super) target: aurora_net::scripts::ScriptTarget,
     pub(super) name: String,
     pub(super) dirty: bool,
+    /// An object's script (its tab carries the cube glyph; an
+    /// inventory script carries the folder's).
+    pub(super) object: bool,
 }
 
 /// Everything the document tab bar keeps between frames, owned by
@@ -854,7 +857,7 @@ pub(super) struct TabBarState {
     /// the selection changes, so chevron scrolling is not fought
     /// back to the selected tab every frame.
     pub(super) reveal: bool,
-    widths: std::collections::HashMap<aurora_net::scripts::ScriptTarget, (String, bool, egui::FontId, f32, f32)>,
+    widths: std::collections::HashMap<aurora_net::scripts::ScriptTarget, (String, bool, egui::FontId, f32)>,
 }
 
 /// What a click on the document tab bar asked for.
@@ -900,8 +903,10 @@ fn tab_icon(painter: &egui::Painter, name: &str, fallback: &str, center: egui::P
     }
 }
 
-/// Paint one document tab at `rect`: the selected one's violet fill
-/// and rule, the dirty dot, the truncated name and the close cross.
+/// Paint one document tab at `rect`: the selected one's raised fill
+/// attached to the strip's bottom edge, the kind glyph, the dirty
+/// dot in the warning colour, the truncated name, and — only on the
+/// hovered or selected tab — the close cross.
 #[allow(clippy::too_many_arguments)]
 fn paint_document_tab(
     painter: &egui::Painter,
@@ -911,6 +916,8 @@ fn paint_document_tab(
     w: f32,
     rect: egui::Rect,
     radius: egui::CornerRadius,
+    bar_bottom: f32,
+    first: bool,
     sel: bool,
     hovered: bool,
     close_hovered: bool,
@@ -918,42 +925,47 @@ fn paint_document_tab(
     close: egui::Rect,
     ui: &mut egui::Ui,
 ) {
+    // Attached to the strip's bottom edge, rounded at the top only:
+    // selection reads as the raised face itself, no rule under it.
+    let fill_rect = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.top()), egui::pos2(rect.right(), bar_bottom));
+    let mut top_radius = radius;
+    top_radius.sw = 0;
+    top_radius.se = 0;
     if sel {
-        painter.rect_filled(rect, radius, p.violet.gamma_multiply(0.18));
-        painter.rect_filled(
-            egui::Rect::from_min_size(
-                egui::pos2(rect.left() + 6.0, rect.bottom() - 2.0),
-                Vec2::new((rect.width() - 12.0).max(1.0), 2.0),
-            ),
-            0.0,
-            p.violet,
-        );
+        painter.rect_filled(fill_rect, top_radius, p.raised);
     } else if hovered {
-        painter.rect_filled(rect, radius, p.raised.gamma_multiply(0.25));
+        painter.rect_filled(fill_rect, top_radius, p.raised.gamma_multiply(0.25));
     }
     if is_dragged {
-        painter.rect_stroke(rect, radius, egui::Stroke::new(1.0, p.violet), egui::StrokeKind::Inside);
+        painter.rect_stroke(fill_rect, top_radius, egui::Stroke::new(1.0, p.ink), egui::StrokeKind::Inside);
     }
     let ink = if sel || hovered { p.ink } else { p.muted };
-    let mut left = rect.left() + 10.0;
+    // The first tab's content starts at the strip's inset, the same
+    // guide as the source panel's inner margin below.
+    let pad_in = if first { 0.0 } else { 10.0 };
+    let mut left = rect.left() + pad_in;
     if e.dirty {
-        painter.circle_filled(egui::pos2(left + 4.0, rect.center().y), 3.5, p.violet);
+        painter.circle_filled(egui::pos2(left + 4.0, rect.center().y), 3.5, p.warn);
         left += 14.0;
-    }
-    let name_w = (w - 10.0 - if e.dirty { 14.0 } else { 0.0 } - 6.0 - 18.0 - 8.0).max(0.0);
-    let galley = egui::WidgetText::from(e.name.as_str()).into_galley(ui, Some(egui::TextWrapMode::Truncate), name_w, font.clone());
-    crate::ui::widgets::paint_row_text(painter, galley, left, rect.center().y, ink);
-    if close_hovered {
-        painter.rect_filled(close, ui.visuals().widgets.inactive.corner_radius, p.raised);
     }
     tab_icon(
         painter,
-        "x",
-        "×",
-        close.center(),
-        11.0,
-        if close_hovered || sel { p.ink } else { p.muted },
+        if e.object { "cube" } else { "folder-filled" },
+        if e.object { "▦" } else { "▤" },
+        egui::pos2(left + 6.0, rect.center().y),
+        12.0,
+        p.muted,
     );
+    left += 18.0;
+    let name_w = (w - pad_in - if e.dirty { 14.0 } else { 0.0 } - 18.0 - 6.0 - 18.0 - 8.0).max(0.0);
+    let galley = egui::WidgetText::from(e.name.as_str()).into_galley(ui, Some(egui::TextWrapMode::Truncate), name_w, font.clone());
+    crate::ui::widgets::paint_row_text(painter, galley, left, rect.center().y, ink);
+    if sel || hovered {
+        if close_hovered {
+            painter.rect_filled(close, ui.visuals().widgets.inactive.corner_radius, p.raised);
+        }
+        tab_icon(painter, "x", "×", close.center(), 11.0, if close_hovered { p.ink } else { p.muted });
+    }
 }
 
 /// The document tabs under the toolbar: one tab per open script, in the
@@ -993,30 +1005,34 @@ pub(super) fn document_tabs(
     }
     state.bar_rect = Some(bar);
     let radius = ui.visuals().window_corner_radius;
-    ui.painter().rect_filled(bar, radius, p.field);
+    // No band of its own: the strip sits on the window face, grounded
+    // by the selected tab's fill against the source panel below.
     let font = crate::ui::widgets::control_font(ui, 12.0);
     let dot_w = 14.0;
     state.widths.retain(|t, _| tabs.iter().any(|x| x.target == *t));
     let mut widths = Vec::with_capacity(tabs.len());
     let mut truncated = Vec::with_capacity(tabs.len());
-    for e in tabs {
-        let hit = state
+    for (index, e) in tabs.iter().enumerate() {
+        let full = match state
             .widths
             .get(&e.target)
-            .filter(|(name, dirty, known_font, _, _)| name == &e.name && *dirty == e.dirty && known_font == &font)
-            .map(|(_, _, _, w, full)| (*w, *full));
-        let (tab_w, full) = match hit {
-            Some(hit) => hit,
+            .filter(|(name, dirty, known_font, _)| name == &e.name && *dirty == e.dirty && known_font == &font)
+            .map(|(_, _, _, full)| *full)
+        {
+            Some(full) => full,
             None => {
                 let full = ui.fonts_mut(|f| f.layout_no_wrap(e.name.clone(), font.clone(), egui::Color32::PLACEHOLDER).size().x);
-                let tab_w = 10.0 + if e.dirty { dot_w } else { 0.0 } + full.min(DOCUMENT_TAB_NAME_MAX) + 6.0 + 18.0 + 8.0;
-                state.widths.insert(e.target, (e.name.clone(), e.dirty, font.clone(), tab_w, full));
-                (tab_w, full)
+                state.widths.insert(e.target, (e.name.clone(), e.dirty, font.clone(), full));
+                full
             }
         };
         truncated.push(full > DOCUMENT_TAB_NAME_MAX);
-        widths.push(tab_w);
+        // The first tab starts flush at the strip's inset (the source
+        // panel's inner margin); the rest keep their left padding.
+        let pad_in = if index == 0 { 0.0 } else { 10.0 };
+        widths.push(pad_in + if e.dirty { dot_w } else { 0.0 } + 18.0 + full.min(DOCUMENT_TAB_NAME_MAX) + 6.0 + 18.0 + 8.0);
     }
+    let collides: Vec<bool> = tabs.iter().map(|t| tabs.iter().filter(|o| o.name == t.name).count() > 1).collect();
     let pad = 3.0;
     let gaps = DOCUMENT_TAB_GAP * tabs.len().saturating_sub(1) as f32;
     let total: f32 = widths.iter().sum::<f32>() + gaps + pad * 2.0;
@@ -1107,7 +1123,14 @@ pub(super) fn document_tabs(
             );
             hovered = resp.hovered();
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, sel, e.name.clone()));
-            if truncated[index] {
+            if collides[index] {
+                let kind: &str = if e.object {
+                    aurora_i18n::tr!("script-tab-kind-object")
+                } else {
+                    aurora_i18n::tr!("script-tab-kind-inventory")
+                };
+                resp = resp.on_hover_text(aurora_i18n::tr!("script-tab-kind-name", name = e.name.as_str(), kind = kind));
+            } else if truncated[index] {
                 resp = resp.on_hover_text(e.name.clone());
             }
             menu::context_menu(&resp, p, |ui| {
@@ -1156,7 +1179,14 @@ pub(super) fn document_tabs(
         state.close_rects.insert(e.target, close);
         let close_visible = close.intersect(view_rect);
         let mut close_hovered = false;
-        if close_visible.width() >= 8.0 {
+        // The cross exists only on the hovered or selected tab: no
+        // invisible hit target sits on an inactive one. Hover here is
+        // geometric, not the tab response's: over the cross itself
+        // egui reports the tab unhovered (the cross is on top), which
+        // would take the cross away from under the pointer.
+        let pointer_in_tab = ui.ctx().input(|i| i.pointer.interact_pos()).is_some_and(|pos| visible.contains(pos));
+        let hovered = hovered || pointer_in_tab;
+        if (sel || hovered) && close_visible.width() >= 8.0 {
             let resp = ui.interact(
                 close_visible,
                 egui::Id::unique(("script_document_tab_close", e.target.object, e.target.item)),
@@ -1177,6 +1207,8 @@ pub(super) fn document_tabs(
             *w,
             tab,
             radius,
+            bar.bottom(),
+            index == 0,
             sel,
             hovered,
             close_hovered,
@@ -1200,7 +1232,7 @@ pub(super) fn document_tabs(
             painter.rect_filled(
                 egui::Rect::from_min_size(egui::pos2(line - 1.0, bar.top() + 3.0), Vec2::new(2.0, DOCUMENT_TAB_H - 6.0)),
                 0.0,
-                p.violet,
+                p.ink,
             );
         }
         let fx = pointer_x
@@ -1221,7 +1253,14 @@ pub(super) fn document_tabs(
             );
             hovered = resp.hovered();
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, sel, e.name.clone()));
-            if truncated[d.from] {
+            if collides[d.from] {
+                let kind: &str = if e.object {
+                    aurora_i18n::tr!("script-tab-kind-object")
+                } else {
+                    aurora_i18n::tr!("script-tab-kind-inventory")
+                };
+                resp = resp.on_hover_text(aurora_i18n::tr!("script-tab-kind-name", name = e.name.as_str(), kind = kind));
+            } else if truncated[d.from] {
                 resp = resp.on_hover_text(e.name.clone());
             }
             if resp.drag_stopped_by(egui::PointerButton::Primary) {
@@ -1234,7 +1273,23 @@ pub(super) fn document_tabs(
                 }
             }
         }
-        paint_document_tab(&painter, p, &font, e, w, rect, radius, sel, hovered, false, true, close, ui);
+        paint_document_tab(
+            &painter,
+            p,
+            &font,
+            e,
+            w,
+            rect,
+            radius,
+            bar.bottom(),
+            d.from == 0,
+            sel,
+            hovered,
+            false,
+            true,
+            close,
+            ui,
+        );
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     }
     if chevrons {

@@ -594,6 +594,7 @@ impl Editors {
                     target: e.target,
                     name: e.name.clone(),
                     dirty: e.dirty(),
+                    object: !e.target.object.is_nil(),
                 })
                 .collect();
         }
@@ -1818,6 +1819,12 @@ mod tests {
             .iter()
             .find_map(|s| find(&s.shape, label))
             .unwrap_or_else(|| panic!("missing text {label:?}"))
+    }
+
+    /// Rest the pointer on `pos` for a frame (a tab's close cross
+    /// only exists while its tab is hovered or selected).
+    fn hover_at(ctx: &egui::Context, editors: &mut Editors, settings: &mut settings::ScriptSettings, pos: egui::Pos2) {
+        frame_settings(ctx, editors, settings, vec![egui::Event::PointerMoved(pos)]);
     }
 
     fn click_at(ctx: &egui::Context, editors: &mut Editors, settings: &mut settings::ScriptSettings, pos: egui::Pos2) {
@@ -3450,13 +3457,18 @@ print(\"bye\")"
         assert_eq!(editors.selected, Some(gamma));
         // A clean background tab closes at once, selection unmoved.
         let beta_close = editors.tabs_state.close_rects[&beta].center();
+        let beta_tab = editors.tabs_state.rects[&beta].center();
+        hover_at(&ctx, &mut editors, &mut settings, beta_tab);
         click_at(&ctx, &mut editors, &mut settings, beta_close);
         settle_settings(&ctx, &mut editors, &mut settings);
         assert_eq!(editors.documents.len(), 2);
         assert_eq!(editors.selected, Some(gamma));
         // A dirty tab's close button shows it and prompts; Cancel keeps it.
         doc_mut(&mut editors, alpha).source.push_str("// unsaved\n");
+        settle_settings(&ctx, &mut editors, &mut settings);
         let alpha_close = editors.tabs_state.close_rects[&alpha].center();
+        let alpha_tab = editors.tabs_state.rects[&alpha].center();
+        hover_at(&ctx, &mut editors, &mut settings, alpha_tab);
         click_at(&ctx, &mut editors, &mut settings, alpha_close);
         settle_settings(&ctx, &mut editors, &mut settings);
         assert_eq!(editors.selected, Some(alpha));
@@ -3473,6 +3485,8 @@ print(\"bye\")"
         assert_eq!(editors.documents.len(), 2);
         // Discard closes it and shows its neighbour.
         let alpha_close = editors.tabs_state.close_rects[&alpha].center();
+        let alpha_tab = editors.tabs_state.rects[&alpha].center();
+        hover_at(&ctx, &mut editors, &mut settings, alpha_tab);
         click_at(&ctx, &mut editors, &mut settings, alpha_close);
         settle_settings(&ctx, &mut editors, &mut settings);
         assert!(doc(&editors, alpha).close_prompt);
