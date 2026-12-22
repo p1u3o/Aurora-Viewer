@@ -1638,46 +1638,12 @@ fn status_bar(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, settings: &mut Scr
                         .color(p.muted),
                     );
                     // Right to left, so the first widget lands far right:
-                    // the runtime picker, then a middot, then whether it
-                    // runs with its dot, then the hairlines around the
-                    // minimap and wrap toggles and the zoom unit. One size
-                    // and one colour for everything the bar says.
+                    // the minimap and word-wrap toggles at the far end,
+                    // right of the runtime picker, then whether it runs
+                    // with its dot, then the zoom unit. Hairlines between
+                    // the groups; one size and one colour for everything
+                    // the bar says.
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add_enabled_ui(
-                            e.can_edit && e.loaded && e.saving.is_none() && (e.target.object.is_nil() || e.running.is_some()),
-                            |ui| {
-                                compile_target(ui, p, e);
-                            },
-                        )
-                        .response
-                        .on_hover_text(aurora_i18n::tr!("script-target-hint"));
-                        let state = match e.running {
-                            Some(true) => Some((p.success, aurora_i18n::tr!("script-state-running"))),
-                            Some(false) => Some((p.muted, aurora_i18n::tr!("script-state-stopped"))),
-                            None => None,
-                        };
-                        if let Some((color, state)) = state {
-                            ui.label(RichText::new("·").small().color(p.muted));
-                            ui.label(RichText::new(state).small().color(p.muted));
-                            crate::ui::widgets::status_dot(ui, color);
-                        } else if !e.target.object.is_nil() && e.loaded && e.can_read {
-                            // The running state is still unknown: ask again
-                            // from here too, so putting the strip over the
-                            // source away never strands the save (it needs
-                            // the reply) without a way to retry.
-                            ui.label(RichText::new("·").small().color(p.muted));
-                            let clicked = ui
-                                .scope(|ui| {
-                                    plain_face(ui, p);
-                                    ui.add(egui::Button::new(RichText::new(aurora_i18n::tr!("script-retry")).small()).frame(false))
-                                })
-                                .inner
-                                .clicked();
-                            if clicked {
-                                actions.push(Action::QueryRunning(e.target));
-                            }
-                        }
-                        bar_separator(ui, p);
                         if crate::ui::widgets::icon_toggle_sized(
                             ui,
                             p,
@@ -1699,6 +1665,40 @@ fn status_bar(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, settings: &mut Scr
                         ) {
                             settings.word_wrap = !settings.word_wrap;
                             actions.push(Action::SettingsChanged);
+                        }
+                        ui.add_enabled_ui(
+                            e.can_edit && e.loaded && e.saving.is_none() && (e.target.object.is_nil() || e.running.is_some()),
+                            |ui| {
+                                compile_target(ui, p, e);
+                            },
+                        )
+                        .response
+                        .on_hover_text(aurora_i18n::tr!("script-target-hint"));
+                        let state = match e.running {
+                            Some(true) => Some((p.success, aurora_i18n::tr!("script-state-running"))),
+                            Some(false) => Some((p.muted, aurora_i18n::tr!("script-state-stopped"))),
+                            None => None,
+                        };
+                        if let Some((color, state)) = state {
+                            bar_separator(ui, p);
+                            ui.label(RichText::new(state).small().color(p.muted));
+                            crate::ui::widgets::status_dot(ui, color);
+                        } else if !e.target.object.is_nil() && e.loaded && e.can_read {
+                            // The running state is still unknown: ask again
+                            // from here too, so putting the strip over the
+                            // source away never strands the save (it needs
+                            // the reply) without a way to retry.
+                            bar_separator(ui, p);
+                            let clicked = ui
+                                .scope(|ui| {
+                                    plain_face(ui, p);
+                                    ui.add(egui::Button::new(RichText::new(aurora_i18n::tr!("script-retry")).small()).frame(false))
+                                })
+                                .inner
+                                .clicked();
+                            if clicked {
+                                actions.push(Action::QueryRunning(e.target));
+                            }
                         }
                         bar_separator(ui, p);
                         zoom_unit(ui, p, settings, actions);
