@@ -276,6 +276,12 @@ pub struct Editors {
     /// unsaved: they are asked to save, discard or cancel one at a
     /// time, and Cancel stops the whole operation.
     closing_window: bool,
+    /// The tab a close operation keeps ("Close other tabs"): it is
+    /// neither prompted nor closed with the rest, and Cancel gives
+    /// it the selection back.
+    close_keep: Option<ScriptTarget>,
+    /// The tab being dragged to a new place, if any.
+    tab_drag: Option<view::TabDrag>,
     /// Horizontal offset of the document tab bar, kept so the selected
     /// tab stays in view when the bar overflows.
     tab_scroll: f32,
@@ -454,6 +460,39 @@ impl Editors {
         }
     }
 
+    /// "Close other tabs": the clean ones close at once, the unsaved
+    /// ones are prompted in turn (the window-close machinery, keeping
+    /// this tab), and Cancel stops it with this tab shown again.
+    fn request_close_others(&mut self, keep: ScriptTarget) {
+        for e in &mut self.documents {
+            if e.target != keep && !e.dirty() && e.saving.is_none() {
+                e.closed = true;
+            }
+        }
+        self.closing_window = true;
+        self.close_keep = Some(keep);
+        self.advance_window_close();
+    }
+
+    /// "Close all tabs": the same turn-by-turn prompt over every tab.
+    fn request_close_all(&mut self) {
+        self.closing_window = true;
+        self.close_keep = None;
+        self.advance_window_close();
+    }
+
+    /// A tab dragged to `to` among the tabs without it takes that
+    /// place in tab order. Selection is by identity, so it already
+    /// follows the tab.
+    fn move_tab(&mut self, target: ScriptTarget, to: usize) {
+        let Some(from) = self.documents.iter().position(|e| e.target == target) else {
+            return;
+        };
+        let e = self.documents.remove(from);
+        let to = to.min(self.documents.len());
+        self.documents.insert(to, e);
+    }
+
     /// The tab that takes the place of the document at `index` once it
     /// is gone: its right neighbour, else its left one.
     fn neighbor_of(&self, index: usize) -> Option<ScriptTarget> {
@@ -521,11 +560,19 @@ impl Editors {
         if !self.closing_window || self.documents.iter().any(|e| e.close_prompt && !e.closed) {
             return;
         }
-        let Some(e) = self.documents.iter().find(|e| !e.closed && (e.dirty() || e.saving.is_some())) else {
+        let keep = self.close_keep;
+        let Some(e) = self
+            .documents
+            .iter()
+            .find(|e| !e.closed && Some(e.target) != keep && (e.dirty() || e.saving.is_some()))
+        else {
             for e in &mut self.documents {
-                e.closed = true;
+                if Some(e.target) != keep {
+                    e.closed = true;
+                }
             }
             self.closing_window = false;
+            self.close_keep = None;
             return;
         };
         let target = e.target;
@@ -545,6 +592,8 @@ impl Editors {
         self.includes.clear();
         self.documents.retain(|e| e.dirty() || e.saving.is_some());
         self.closing_window = false;
+        self.close_keep = None;
+        self.tab_drag = None;
         self.repair_selection();
         for e in &mut self.documents {
             e.colors.cancel(&mut e.source);
@@ -1224,6 +1273,7 @@ impl Editors {
             // stays open with its error, and a window close in
             // progress stops there instead of closing over it.
             self.closing_window = false;
+            self.close_keep = None;
         }
         if raised {
             super::widgets::expand_floater(ctx, WINDOW_ID);
@@ -1288,6 +1338,7 @@ impl Editors {
                 let tab_rects = &mut self.tab_rects;
                 let tab_close_rects = &mut self.tab_close_rects;
                 let tab_bar_rect = &mut self.tab_bar_rect;
+                let tab_drag = &mut self.tab_drag;
                 let panels = &mut self.panels;
                 Floater::new(
                     WINDOW_ID,
@@ -1313,6 +1364,7 @@ impl Editors {
                         tab_rects,
                         tab_close_rects,
                         tab_bar_rect,
+                        tab_drag,
                     );
                 });
             }
@@ -1325,6 +1377,9 @@ impl Editors {
             match tab_pick {
                 Some(view::TabPick::Select(picked)) => self.select_tab(picked),
                 Some(view::TabPick::Close(picked)) => self.request_close(picked),
+                Some(view::TabPick::CloseOthers(picked)) => self.request_close_others(picked),
+                Some(view::TabPick::CloseAll) => self.request_close_all(),
+                Some(view::TabPick::Reorder { target, to }) => self.move_tab(target, to),
                 None => {}
             }
             if !open {
@@ -1334,6 +1389,7 @@ impl Editors {
                 let e = &mut self.documents[index];
                 e.colors.cancel(&mut e.source);
                 self.closing_window = true;
+                self.close_keep = None;
                 self.advance_window_close();
             }
             // The selected document's own dialogs and colour picker:
@@ -1413,6 +1469,9 @@ impl Editors {
         }
         if stop_close {
             self.closing_window = false;
+            if let Some(keep) = self.close_keep.take() {
+                self.select_tab(keep);
+            }
         }
         self.reap_closed(ctx);
         self.advance_window_close();
@@ -3274,6 +3333,180 @@ print(\"bye\")"
         );
         settle_settings(&ctx, &mut editors, &mut settings);
         assert!(editors.documents.is_empty(), "the window closed over its last tab");
+    }
+
+    fn right_click_at(ctx: &egui::Context, editors: &mut Editors, settings: &mut settings::ScriptSettings, pos: egui::Pos2) {
+        for pressed in [true, false] {
+            frame_settings(
+                ctx,
+                editors,
+                settings,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn dragging_a_tab_reorders_it_and_selects_it() {
+        let ctx = egui::Context::default();
+        let mut editors = Editors::default();
+        let mut settings = settings::ScriptSettings::default();
+        let alpha = target(81);
+        let beta = ScriptTarget {
+            object: Uuid::from_u128(8),
+            item: Uuid::from_u128(82),
+        };
+        let gamma = ScriptTarget {
+            object: Uuid::from_u128(9),
+            item: Uuid::from_u128(83),
+        };
+        for (target, name) in [(alpha, "Alpha"), (beta, "Beta"), (gamma, "Gamma")] {
+            open_loaded(&mut editors, target, name, "default {}\n");
+        }
+        settle_settings(&ctx, &mut editors, &mut settings);
+        let order = |editors: &Editors| editors.documents.iter().map(|e| e.target).collect::<Vec<_>>();
+        // Carry Beta past Gamma and let go: it lands last, selected.
+        let start = editors.tab_rects[&beta].center();
+        let past_gamma = editors.tab_rects[&gamma].right() + 20.0;
+        for events in [
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            vec![egui::Event::PointerMoved(start + egui::vec2(40.0, 0.0))],
+            vec![egui::Event::PointerMoved(egui::pos2(past_gamma, start.y))],
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(past_gamma, start.y),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        ] {
+            frame_settings(&ctx, &mut editors, &mut settings, events);
+        }
+        settle_settings(&ctx, &mut editors, &mut settings);
+        assert_eq!(order(&editors), [alpha, gamma, beta]);
+        assert_eq!(editors.selected, Some(beta), "the carried tab is shown");
+        // And back to the front.
+        let start = editors.tab_rects[&beta].center();
+        let before_alpha = editors.tab_rects[&alpha].left() - 10.0;
+        for events in [
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            vec![egui::Event::PointerMoved(egui::pos2(start.x - 60.0, start.y))],
+            vec![egui::Event::PointerMoved(egui::pos2(before_alpha, start.y))],
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(before_alpha, start.y),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        ] {
+            frame_settings(&ctx, &mut editors, &mut settings, events);
+        }
+        settle_settings(&ctx, &mut editors, &mut settings);
+        assert_eq!(order(&editors), [beta, alpha, gamma]);
+        assert_eq!(editors.selected, Some(beta));
+    }
+
+    #[test]
+    fn tab_context_menu_closes_others_then_all_through_the_prompts() {
+        let ctx = egui::Context::default();
+        let mut editors = Editors::default();
+        let mut settings = settings::ScriptSettings::default();
+        let alpha = target(91);
+        let beta = ScriptTarget {
+            object: Uuid::from_u128(8),
+            item: Uuid::from_u128(92),
+        };
+        let gamma = ScriptTarget {
+            object: Uuid::from_u128(9),
+            item: Uuid::from_u128(93),
+        };
+        for (target, name) in [(alpha, "Alpha"), (beta, "Beta"), (gamma, "Gamma")] {
+            open_loaded(&mut editors, target, name, "default {}\n");
+        }
+        doc_mut(&mut editors, beta).source.push_str("// beta draft\n");
+        doc_mut(&mut editors, gamma).source.push_str("// gamma draft\n");
+        settle_settings(&ctx, &mut editors, &mut settings);
+        // Close the others from Beta's menu: Alpha (clean) goes at
+        // once, Gamma (dirty) is prompted, Beta stays throughout.
+        let beta_tab = editors.tab_rects[&beta].center();
+        right_click_at(&ctx, &mut editors, &mut settings, beta_tab);
+        let out = frame_settings(&ctx, &mut editors, &mut settings, vec![]);
+        click_at(
+            &ctx,
+            &mut editors,
+            &mut settings,
+            text_center(&out, aurora_i18n::tr!("script-tab-close-others")),
+        );
+        settle_settings(&ctx, &mut editors, &mut settings);
+        assert_eq!(editors.documents.iter().map(|e| e.target).collect::<Vec<_>>(), [beta, gamma]);
+        assert_eq!(editors.selected, Some(gamma));
+        assert!(doc(&editors, gamma).close_prompt);
+        // Cancel stops it and shows the tab that was kept.
+        let out = frame_settings(&ctx, &mut editors, &mut settings, vec![]);
+        click_at(
+            &ctx,
+            &mut editors,
+            &mut settings,
+            text_center(&out, aurora_i18n::tr!("common-cancel")),
+        );
+        settle_settings(&ctx, &mut editors, &mut settings);
+        assert!(!editors.closing_window);
+        assert_eq!(editors.selected, Some(beta));
+        assert_eq!(editors.documents.len(), 2);
+        // Close all from Beta's menu prompts each unsaved tab in turn.
+        let beta_tab = editors.tab_rects[&beta].center();
+        right_click_at(&ctx, &mut editors, &mut settings, beta_tab);
+        let out = frame_settings(&ctx, &mut editors, &mut settings, vec![]);
+        click_at(
+            &ctx,
+            &mut editors,
+            &mut settings,
+            text_center(&out, aurora_i18n::tr!("script-tab-close-all")),
+        );
+        settle_settings(&ctx, &mut editors, &mut settings);
+        assert!(doc(&editors, beta).close_prompt);
+        let out = frame_settings(&ctx, &mut editors, &mut settings, vec![]);
+        click_at(
+            &ctx,
+            &mut editors,
+            &mut settings,
+            text_center(&out, aurora_i18n::tr!("script-discard")),
+        );
+        settle_settings(&ctx, &mut editors, &mut settings);
+        assert_eq!(editors.documents.len(), 1);
+        assert!(doc(&editors, gamma).close_prompt);
+        let out = frame_settings(&ctx, &mut editors, &mut settings, vec![]);
+        click_at(
+            &ctx,
+            &mut editors,
+            &mut settings,
+            text_center(&out, aurora_i18n::tr!("script-discard")),
+        );
+        settle_settings(&ctx, &mut editors, &mut settings);
+        assert!(editors.documents.is_empty(), "Close all left no tabs");
     }
 
     #[test]

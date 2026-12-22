@@ -406,6 +406,7 @@ pub(super) fn body(
     tab_rects: &mut std::collections::HashMap<aurora_net::scripts::ScriptTarget, egui::Rect>,
     tab_close_rects: &mut std::collections::HashMap<aurora_net::scripts::ScriptTarget, egui::Rect>,
     tab_bar_rect: &mut Option<egui::Rect>,
+    tab_drag: &mut Option<TabDrag>,
 ) -> Option<TabPick> {
     let ctx = ui.ctx().clone();
     e.tools.body_top = ui.cursor().top();
@@ -445,7 +446,17 @@ pub(super) fn body(
     }
     // The document tabs under the toolbar, over the source: the room
     // they take comes out of the source height measured below.
-    let tab_pick = document_tabs(ui, p, tabs, selected, tab_scroll, tab_rects, tab_close_rects, tab_bar_rect);
+    let tab_pick = document_tabs(
+        ui,
+        p,
+        tabs,
+        selected,
+        tab_scroll,
+        tab_rects,
+        tab_close_rects,
+        tab_bar_rect,
+        tab_drag,
+    );
     // Measure the actual controls: the tabs and diagnostics.
     // Repaint after a width/status change, without replaying
     // asynchronous actions.
@@ -837,6 +848,23 @@ pub(super) struct TabInfo {
 pub(super) enum TabPick {
     Select(aurora_net::scripts::ScriptTarget),
     Close(aurora_net::scripts::ScriptTarget),
+    CloseOthers(aurora_net::scripts::ScriptTarget),
+    CloseAll,
+    /// A tab dragged to a new place: its index among the tabs without it.
+    Reorder {
+        target: aurora_net::scripts::ScriptTarget,
+        to: usize,
+    },
+}
+
+/// A tab being dragged to a new place: where it was picked up, how far
+/// into it the pointer grabbed, and the place it would take now among
+/// the tabs without it.
+pub(super) struct TabDrag {
+    target: aurora_net::scripts::ScriptTarget,
+    grab_dx: f32,
+    from: usize,
+    insert_at: usize,
 }
 
 fn tab_icon(painter: &egui::Painter, name: &str, fallback: &str, center: egui::Pos2, size: f32, color: egui::Color32) {
@@ -875,9 +903,13 @@ pub(super) fn document_tabs(
     rects: &mut std::collections::HashMap<aurora_net::scripts::ScriptTarget, egui::Rect>,
     close_rects: &mut std::collections::HashMap<aurora_net::scripts::ScriptTarget, egui::Rect>,
     bar_rect: &mut Option<egui::Rect>,
+    drag: &mut Option<TabDrag>,
 ) -> Option<TabPick> {
     rects.clear();
     close_rects.clear();
+    if drag.as_ref().is_some_and(|d| !tabs.iter().any(|t| t.target == d.target)) {
+        *drag = None;
+    }
     let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), DOCUMENT_TAB_H), egui::Sense::hover());
     if ui.is_sizing_pass() {
         return None;
@@ -918,25 +950,98 @@ pub(super) fn document_tabs(
         }
         *scroll = scroll.clamp(0.0, max_scroll);
     }
+    // Where each tab stands in opening order, before any drag: the
+    // place a carried tab would take is counted against these centres.
+    let mut base_lefts = Vec::with_capacity(tabs.len());
+    {
+        let mut at = bar.left() + pad - *scroll;
+        for w in &widths {
+            base_lefts.push(at);
+            at += w + DOCUMENT_TAB_GAP;
+        }
+    }
+    if let Some(d) = drag.as_mut()
+        && let Some(pointer) = ui.ctx().input(|i| i.pointer.interact_pos())
+    {
+        let centre = pointer.x - d.grab_dx + widths[d.from] / 2.0;
+        let mut before = 0;
+        for (i, t) in tabs.iter().enumerate() {
+            if t.target != d.target && base_lefts[i] + widths[i] / 2.0 < centre {
+                before += 1;
+            }
+        }
+        d.insert_at = before;
+    }
+    // While a tab is carried the others take the places of the order
+    // it would leave: the carried tab stands at its new place, ringed.
+    let order: Vec<usize> = match drag.as_ref() {
+        Some(d) => {
+            let mut order: Vec<usize> = (0..tabs.len()).filter(|&i| tabs[i].target != d.target).collect();
+            order.insert(d.insert_at.min(order.len()), d.from);
+            order
+        }
+        None => (0..tabs.len()).collect(),
+    };
     let painter = ui.painter().with_clip_rect(bar);
     let mut pick = None;
     let mut x = bar.left() + pad - *scroll;
-    for (index, (e, w)) in tabs.iter().zip(&widths).enumerate() {
+    for &index in &order {
+        let e = &tabs[index];
+        let w = &widths[index];
         let tab = egui::Rect::from_min_size(egui::pos2(x, bar.top() + 3.0), Vec2::new(*w, DOCUMENT_TAB_H - 6.0));
         rects.insert(e.target, tab);
         let sel = selected.as_ref() == Some(&e.target);
+        let is_dragged = drag.as_ref().is_some_and(|d| d.target == e.target);
         let visible = tab.intersect(bar);
         let mut hovered = false;
         if visible.width() >= 8.0 {
             let mut resp = ui.interact(
                 visible,
                 egui::Id::unique(("script_document_tab", e.target.object, e.target.item)),
-                egui::Sense::click(),
+                egui::Sense::click_and_drag(),
             );
             hovered = resp.hovered();
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, sel, e.name.clone()));
             if truncated[index] {
                 resp = resp.on_hover_text(e.name.clone());
+            }
+            menu::context_menu(&resp, p, |ui| {
+                if menu::item(ui, p, "x", aurora_i18n::tr!("script-tab-close")) && pick.is_none() {
+                    pick = Some(TabPick::Close(e.target));
+                }
+                if menu::item_if(ui, p, "files", aurora_i18n::tr!("script-tab-close-others"), tabs.len() > 1) && pick.is_none() {
+                    pick = Some(TabPick::CloseOthers(e.target));
+                }
+                if menu::item(ui, p, "stack-2", aurora_i18n::tr!("script-tab-close-all")) && pick.is_none() {
+                    pick = Some(TabPick::CloseAll);
+                }
+            });
+            if resp.drag_started_by(egui::PointerButton::Primary) {
+                let grab_dx = ui
+                    .ctx()
+                    .input(|i| i.pointer.interact_pos())
+                    .map_or(0.0, |pos| (pos.x - base_lefts[index]).clamp(0.0, *w));
+                *drag = Some(TabDrag {
+                    target: e.target,
+                    grab_dx,
+                    from: index,
+                    insert_at: index,
+                });
+                if !sel && pick.is_none() {
+                    pick = Some(TabPick::Select(e.target));
+                }
+            } else if resp.drag_stopped_by(egui::PointerButton::Primary) {
+                match drag.take() {
+                    Some(d) if d.target == e.target => {
+                        if d.insert_at != d.from && pick.is_none() {
+                            pick = Some(TabPick::Reorder {
+                                target: e.target,
+                                to: d.insert_at,
+                            });
+                        }
+                    }
+                    other => *drag = other,
+                }
             }
             if resp.clicked() && !sel && pick.is_none() {
                 pick = Some(TabPick::Select(e.target));
@@ -954,6 +1059,9 @@ pub(super) fn document_tabs(
             );
         } else if hovered {
             painter.rect_filled(tab, radius, p.raised.gamma_multiply(0.25));
+        }
+        if is_dragged {
+            painter.rect_stroke(tab, radius, egui::Stroke::new(1.0, p.violet), egui::StrokeKind::Inside);
         }
         let ink = if sel || hovered { p.ink } else { p.muted };
         let mut left = tab.left() + 10.0;
@@ -3926,6 +4034,7 @@ mod tests {
         let mut tab_rects = std::collections::HashMap::new();
         let mut tab_close_rects = std::collections::HashMap::new();
         let mut tab_bar_rect = None;
+        let mut tab_drag = None;
         let _ = body(
             ui,
             p,
@@ -3940,6 +4049,7 @@ mod tests {
             &mut tab_rects,
             &mut tab_close_rects,
             &mut tab_bar_rect,
+            &mut tab_drag,
         );
     }
 
