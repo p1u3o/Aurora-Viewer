@@ -967,7 +967,6 @@ fn paint_document_tab(
     rect: egui::Rect,
     radius: egui::CornerRadius,
     bar_bottom: f32,
-    first: bool,
     sel: bool,
     hovered: bool,
     close_hovered: bool,
@@ -990,9 +989,7 @@ fn paint_document_tab(
         painter.rect_stroke(fill_rect, top_radius, egui::Stroke::new(1.0, p.ink), egui::StrokeKind::Inside);
     }
     let ink = if sel || hovered { p.ink } else { p.muted };
-    // The first tab's content starts at the strip's inset, the same
-    // guide as the source panel's inner margin below.
-    let pad_in = if first { 0.0 } else { 10.0 };
+    let pad_in = 10.0;
     let mut left = rect.left() + pad_in;
     if e.dirty {
         painter.circle_filled(egui::pos2(left + 4.0, rect.center().y), 3.5, p.warn);
@@ -1062,7 +1059,7 @@ pub(super) fn document_tabs(
     state.widths.retain(|t, _| tabs.iter().any(|x| x.target == *t));
     let mut widths = Vec::with_capacity(tabs.len());
     let mut truncated = Vec::with_capacity(tabs.len());
-    for (index, e) in tabs.iter().enumerate() {
+    for e in tabs {
         let full = match state
             .widths
             .get(&e.target)
@@ -1077,10 +1074,7 @@ pub(super) fn document_tabs(
             }
         };
         truncated.push(full > DOCUMENT_TAB_NAME_MAX);
-        // The first tab starts flush at the strip's inset (the source
-        // panel's inner margin); the rest keep their left padding.
-        let pad_in = if index == 0 { 0.0 } else { 10.0 };
-        widths.push(pad_in + if e.dirty { dot_w } else { 0.0 } + 18.0 + full.min(DOCUMENT_TAB_NAME_MAX) + 6.0 + 18.0 + 8.0);
+        widths.push(10.0 + if e.dirty { dot_w } else { 0.0 } + 18.0 + full.min(DOCUMENT_TAB_NAME_MAX) + 6.0 + 18.0 + 8.0);
     }
     let collides: Vec<bool> = tabs.iter().map(|t| tabs.iter().filter(|o| o.name == t.name).count() > 1).collect();
     let pad = 3.0;
@@ -1261,7 +1255,6 @@ pub(super) fn document_tabs(
             tab,
             radius,
             bar.bottom(),
-            index == 0,
             sel,
             hovered,
             close_hovered,
@@ -1335,7 +1328,6 @@ pub(super) fn document_tabs(
             rect,
             radius,
             bar.bottom(),
-            d.from == 0,
             sel,
             hovered,
             false,
