@@ -965,9 +965,11 @@ fn tab_icon(painter: &egui::Painter, name: &str, fallback: &str, center: egui::P
 /// Painted over the source panel after it draws: the panel's top
 /// border would cross under the selected tab and cut it off from the
 /// panel it shows, so the tab's fill covers that segment (tab width,
-/// the stroke's height) and tab and panel read as one surface with
-/// one outline. Skipped while a tab is carried (its place is not the
-/// selected tab's) and clamped to the panel's own width.
+/// the stroke's height); then the tab's side borders continue a notch
+/// into the panel and close with its bottom line there, so tab and
+/// panel share one outline and the tab still has its own bottom edge.
+/// Skipped while a tab is carried (its place is not the selected
+/// tab's) and clamped to the panel's own width.
 fn paint_selected_tab_join(
     ui: &mut egui::Ui,
     p: &Palette,
@@ -982,12 +984,37 @@ fn paint_selected_tab_join(
     let Some(rect) = selected.as_ref().and_then(|t| state.rects.get(t)) else {
         return;
     };
-    let stroke_w = surface_stroke(p).width;
+    let stroke = surface_stroke(p);
+    let stroke_w = stroke.width;
+    let x0 = rect.left().max(source_rect.left());
+    let x1 = rect.right().min(source_rect.right());
     let band = egui::Rect::from_min_max(
-        egui::pos2(rect.left().max(source_rect.left()), source_rect.top() - 0.5),
-        egui::pos2(rect.right().min(source_rect.right()), source_rect.top() + stroke_w + 0.5),
+        egui::pos2(x0, source_rect.top() - 0.5),
+        egui::pos2(x1, source_rect.top() + stroke_w + 0.5),
     );
-    ui.painter().rect_filled(band, 0.0, panel_fill);
+    let painter = ui.painter();
+    painter.rect_filled(band, 0.0, panel_fill);
+    // The tab's bottom line, a notch into the panel: its side borders
+    // continue past the panel's top edge and close across the tab, so
+    // the selected tab has a visible bottom edge of its own.
+    let notch = 4.0;
+    let y0 = source_rect.top();
+    let y1 = (source_rect.top() + notch).min(source_rect.bottom());
+    painter.rect_filled(
+        egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x0 + stroke_w, y1)),
+        0.0,
+        stroke.color,
+    );
+    painter.rect_filled(
+        egui::Rect::from_min_max(egui::pos2(x1 - stroke_w, y0), egui::pos2(x1, y1)),
+        0.0,
+        stroke.color,
+    );
+    painter.rect_filled(
+        egui::Rect::from_min_max(egui::pos2(x0, y1 - stroke_w), egui::pos2(x1, y1)),
+        0.0,
+        stroke.color,
+    );
 }
 
 /// Paint one document tab at `rect`: the selected one's panel fill
