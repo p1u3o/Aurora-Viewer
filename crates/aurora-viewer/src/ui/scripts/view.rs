@@ -1726,7 +1726,7 @@ fn status_bar(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, settings: &mut Scr
                     if crate::ui::widgets::icon_toggle_sized(
                         ui,
                         p,
-                        "app-window",
+                        "app-window-filled",
                         aurora_i18n::tr!("script-single-window-mode"),
                         settings.single_window,
                         20.0,
@@ -5233,6 +5233,10 @@ mod tests {
             item: Uuid::from_u128(13),
         };
         let _icons = crate::ui::icons::Icons::load(&ctx, None);
+        assert!(
+            crate::ui::icons::global("app-window-filled").is_some(),
+            "the single window glyph loads"
+        );
         let mut editors = super::super::Editors::default();
         let request = editors.open(target, "Script".into(), true, true, 0).expect("load");
         editors.loaded(request, target, Ok("default {}\n".into()));
