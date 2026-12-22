@@ -461,12 +461,6 @@ pub(super) fn body(
     };
     let height = (ui.available_height() - footer_height - ui.spacing().item_spacing.y - 8.0).max(120.0);
     source(ui, p, e, id, settings, height, &prefs.search);
-    // Over the panel's top edge, under the selected tab: the joined
-    // tab's fill takes the place of the panel's top border segment
-    // beneath it, so tab and panel share one outline.
-    if let Some(source_rect) = e.tools.source_rect {
-        paint_selected_tab_join(ui, p, selected, tabs_state, source_rect, panel_fill);
-    }
     // Over the source's top, below the toolbar: painting it last over the
     // source frame leaves its layout, scroll and caret where they were.
     top_strip(ui, p, e, id, actions);
@@ -962,61 +956,6 @@ fn tab_icon(painter: &egui::Painter, name: &str, fallback: &str, center: egui::P
     }
 }
 
-/// Painted over the source panel after it draws: the panel's top
-/// border would cross under the selected tab and cut it off from the
-/// panel it shows, so the tab's fill covers that segment (tab width,
-/// the stroke's height); then the tab's side borders continue a notch
-/// into the panel and close with its bottom line there, so tab and
-/// panel share one outline and the tab still has its own bottom edge.
-/// Skipped while a tab is carried (its place is not the selected
-/// tab's) and clamped to the panel's own width.
-fn paint_selected_tab_join(
-    ui: &mut egui::Ui,
-    p: &Palette,
-    selected: &Option<aurora_net::scripts::ScriptTarget>,
-    state: &TabBarState,
-    source_rect: egui::Rect,
-    panel_fill: egui::Color32,
-) {
-    if ui.is_sizing_pass() || state.drag.is_some() {
-        return;
-    }
-    let Some(rect) = selected.as_ref().and_then(|t| state.rects.get(t)) else {
-        return;
-    };
-    let stroke = surface_stroke(p);
-    let stroke_w = stroke.width;
-    let x0 = rect.left().max(source_rect.left());
-    let x1 = rect.right().min(source_rect.right());
-    let band = egui::Rect::from_min_max(
-        egui::pos2(x0, source_rect.top() - 0.5),
-        egui::pos2(x1, source_rect.top() + stroke_w + 0.5),
-    );
-    let painter = ui.painter();
-    painter.rect_filled(band, 0.0, panel_fill);
-    // The tab's bottom line, a notch into the panel: its side borders
-    // continue past the panel's top edge and close across the tab, so
-    // the selected tab has a visible bottom edge of its own.
-    let notch = 4.0;
-    let y0 = source_rect.top();
-    let y1 = (source_rect.top() + notch).min(source_rect.bottom());
-    painter.rect_filled(
-        egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x0 + stroke_w, y1)),
-        0.0,
-        stroke.color,
-    );
-    painter.rect_filled(
-        egui::Rect::from_min_max(egui::pos2(x1 - stroke_w, y0), egui::pos2(x1, y1)),
-        0.0,
-        stroke.color,
-    );
-    painter.rect_filled(
-        egui::Rect::from_min_max(egui::pos2(x0, y1 - stroke_w), egui::pos2(x1, y1)),
-        0.0,
-        stroke.color,
-    );
-}
-
 /// Paint one document tab at `rect`: the selected one's panel fill
 /// joined to the source panel below, the kind glyph, the dirty dot in
 /// the warning colour, the truncated name, and — only on the hovered
@@ -1049,10 +988,12 @@ fn paint_document_tab(
     if sel {
         painter.rect_filled(fill_rect, top_radius, panel_fill);
         // The source panel's own border up the tab's sides and across
-        // its top, open at the bottom where the tab joins the panel:
-        // one shared outline around tab and panel, visible against
-        // the panel fill inside it. The stroke's bottom segment is
-        // covered back over with the fill.
+        // its top, ending at the panel's top edge: one shared outline
+        // around tab and panel, visible against the panel fill inside
+        // it. The stroke's bottom segment is covered back over with
+        // the fill, so the panel's own top border (the same stroke,
+        // on that edge line) closes the tab there — nothing of the
+        // tab crosses into the panel.
         let stroke = surface_stroke(p);
         painter.rect_stroke(fill_rect, top_radius, stroke, egui::StrokeKind::Inside);
         let cover = egui::Rect::from_min_max(egui::pos2(fill_rect.left(), fill_rect.bottom() - stroke.width), fill_rect.max);
