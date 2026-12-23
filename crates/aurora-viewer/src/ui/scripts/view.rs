@@ -403,7 +403,9 @@ pub(super) fn body(
     tabs: &[TabInfo],
     selected: &Option<aurora_net::scripts::ScriptTarget>,
     tabs_state: &mut TabBarState,
-) -> Option<TabPick> {
+    console: &mut ConsolePanelState,
+    console_lines: &std::collections::VecDeque<super::ConsoleEntry>,
+) -> (Option<TabPick>, Option<ConsolePick>) {
     let ctx = ui.ctx().clone();
     e.tools.body_top = ui.cursor().top();
     e.tools.search_slot = None;
@@ -459,22 +461,37 @@ pub(super) fn body(
     } else {
         155.0
     };
-    let height = (ui.available_height() - footer_height - ui.spacing().item_spacing.y - 8.0).max(120.0);
+    // The output console, when open, takes its height (and its drag
+    // handle's) out of the source, like the footer does.
+    let console_reserved = if console.open {
+        settings.console_height_px() + CONSOLE_HANDLE_H + ui.spacing().item_spacing.y
+    } else {
+        0.0
+    };
+    let height = (ui.available_height() - footer_height - console_reserved - ui.spacing().item_spacing.y - 8.0).max(if console.open {
+        72.0
+    } else {
+        120.0
+    });
     source(ui, p, e, id, settings, height, &prefs.search);
     // Over the source's top, below the toolbar: painting it last over the
     // source frame leaves its layout, scroll and caret where they were.
     top_strip(ui, p, e, id, actions);
+    let mut console_pick = None;
+    if console.open {
+        console_pick = console_panel(ui, p, e, settings, actions, console, console_lines);
+    }
     // The tabs ride under the source, over the footer: they stay in the
     // measured room so the source never slides under them.
     let footer = ui.scope(|ui| {
         tabs_row(ui, p, e, settings);
-        footer(ui, p, e, id, settings, actions)
+        footer(ui, p, e, id, settings, actions, &mut console.open)
     });
     if (e.tools.footer_height - footer.response.rect.height()).abs() > 0.5 {
         e.tools.footer_height = footer.response.rect.height();
         ctx.request_repaint();
     }
-    tab_pick
+    (tab_pick, console_pick)
 }
 
 fn header(
@@ -875,6 +892,8 @@ fn tabs_row(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, settings: &ScriptSet
 
 /// Height of the document tab bar over the editor toolbar.
 const DOCUMENT_TAB_H: f32 = 30.0;
+/// Height of the output console's drag handle on its top edge.
+const CONSOLE_HANDLE_H: f32 = 6.0;
 const DOCUMENT_TAB_GAP: f32 = 4.0;
 /// The widest script name a tab measures whole; longer names truncate
 /// (the full name stays on the tab's hover text).
@@ -911,6 +930,39 @@ pub(super) struct TabBarState {
     /// back to the selected tab every frame.
     pub(super) reveal: bool,
     widths: std::collections::HashMap<aurora_net::scripts::ScriptTarget, (String, bool, egui::FontId, f32)>,
+}
+
+/// The output console panel's retained state, kept by the editors
+/// and drawn by every editor window: folded or open, the line filter,
+/// whether every object's lines show or only the shown script's
+/// object's, and the rect it last drew (for the tests and the demo
+/// pointer).
+pub(super) struct ConsolePanelState {
+    pub(super) open: bool,
+    pub(super) all: bool,
+    pub(super) filter: String,
+    pub(super) rect: Option<egui::Rect>,
+}
+
+impl Default for ConsolePanelState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            all: true,
+            filter: String::new(),
+            rect: None,
+        }
+    }
+}
+
+/// What a click in the output console asked for.
+pub(super) enum ConsolePick {
+    /// Empty the console.
+    Clear,
+    /// Open the Script debug window, whose lines the console also keeps.
+    Debug,
+    /// Show the script a line names, at the source line it names.
+    OpenAt(aurora_net::scripts::ScriptTarget, Option<usize>),
 }
 
 /// What a click on the document tab bar asked for.
@@ -1887,7 +1939,14 @@ fn zoom_unit(ui: &mut egui::Ui, p: &Palette, settings: &mut ScriptSettings, acti
 /// unit, the runtime picker, the running state and the wrap and
 /// minimap toggles, in fixed slots.
 /// Status words and diagnostics ride over the source (`top_strip`).
-fn status_bar(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, settings: &mut ScriptSettings, actions: &mut Vec<Action>) {
+fn status_bar(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    e: &mut Editor,
+    settings: &mut ScriptSettings,
+    actions: &mut Vec<Action>,
+    console_open: &mut bool,
+) {
     egui::Frame::new()
         .fill(p.bar)
         .stroke(surface_stroke(p))
@@ -1931,6 +1990,20 @@ fn status_bar(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, settings: &mut Scr
                     // Hairlines between the groups; one size and one
                     // colour for everything the bar says.
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // The output console's toggle, far right with
+                        // the other view toggles: it folds the panel
+                        // under the source away or back.
+                        if bare_icon_button(
+                            ui,
+                            p,
+                            "terminal",
+                            aurora_i18n::tr!("script-console-title"),
+                            true,
+                            *console_open,
+                            20.0,
+                        ) {
+                            *console_open = !*console_open;
+                        }
                         // Whether a running state (or its Retry) is drawn:
                         // its hairlines against the toggles and the picker.
                         let has_state = e.running.is_some() || (!e.target.object.is_nil() && e.loaded && e.can_read);
@@ -2023,10 +2096,177 @@ fn status_bar(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, settings: &mut Scr
         });
 }
 
-fn footer(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, _id: Id, settings: &mut ScriptSettings, actions: &mut Vec<Action>) {
+/// A console line's time, as the clock shows it.
+fn console_time(time: std::time::SystemTime) -> String {
+    chrono::DateTime::<chrono::Local>::from(time).format("%H:%M:%S").to_string()
+}
+
+/// The output console under the source: a resizable panel of what
+/// the shown script's object said and what the editor reported,
+/// oldest first, stuck to the bottom. Its top edge drags its height
+/// (kept in the settings); the header scopes it to this object or to
+/// every object, filters it, copies the shown lines, clears it and
+/// opens the Script debug window the lines also live in. A line that
+/// names a script opens it at the line it names.
+fn console_panel(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    e: &Editor,
+    settings: &mut ScriptSettings,
+    actions: &mut Vec<Action>,
+    state: &mut ConsolePanelState,
+    lines: &std::collections::VecDeque<super::ConsoleEntry>,
+) -> Option<ConsolePick> {
+    // The drag handle on the panel's top edge.
+    let (handle, handle_resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), CONSOLE_HANDLE_H), egui::Sense::drag());
+    if handle_resp.hovered() || handle_resp.is_pointer_button_down_on() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    }
+    if handle_resp.dragged() {
+        let h = settings.console_height_px() + handle_resp.drag_delta().y;
+        settings.console_height = h.clamp(48.0, 480.0).round() as u16;
+        ui.ctx().request_repaint();
+    }
+    if handle_resp.drag_stopped() {
+        actions.push(Action::SettingsChanged);
+    }
+    let grip = egui::Rect::from_center_size(handle.center(), Vec2::new(48.0, 2.0));
+    ui.painter()
+        .rect_filled(grip, ui.visuals().widgets.inactive.corner_radius, p.muted.gamma_multiply(0.5));
+
+    let needle = state.filter.trim().to_lowercase();
+    let visible: Vec<&super::ConsoleEntry> = lines
+        .iter()
+        .filter(|entry| {
+            (state.all || entry.object == e.target.object || entry.target == Some(e.target))
+                && (needle.is_empty() || entry.from.to_lowercase().contains(&needle) || entry.text.to_lowercase().contains(&needle))
+        })
+        .collect();
+
+    let mut pick = None;
+    let panel_h = settings.console_height_px();
+    let framed = egui::Frame::new()
+        .fill(settings.color(ColorRole::Background, p))
+        .stroke(surface_stroke(p))
+        .corner_radius(ui.visuals().window_corner_radius)
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(aurora_i18n::tr!("script-console-title")).small().strong());
+                let scope = if state.all {
+                    aurora_i18n::tr!("script-console-all")
+                } else {
+                    aurora_i18n::tr!("script-console-this-object")
+                };
+                if flat_button(ui, p, scope).clicked() {
+                    state.all = !state.all;
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.filter)
+                        .hint_text(aurora_i18n::tr!("script-console-filter"))
+                        .desired_width(150.0),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if bare_icon_button(ui, p, "x", aurora_i18n::tr!("common-close"), true, false, 20.0) {
+                        state.open = false;
+                    }
+                    if bare_icon_button(ui, p, "bug-filled", aurora_i18n::tr!("script-debug-title"), true, false, 20.0) {
+                        pick = Some(ConsolePick::Debug);
+                    }
+                    if bare_icon_button(
+                        ui,
+                        p,
+                        "copy-filled",
+                        aurora_i18n::tr!("common-copy"),
+                        true,
+                        !visible.is_empty(),
+                        20.0,
+                    ) {
+                        let mut text = String::new();
+                        for entry in &visible {
+                            if !text.is_empty() {
+                                text.push('\n');
+                            }
+                            text.push_str(&format!("{} {}: {}", console_time(entry.time), entry.from, entry.text));
+                        }
+                        ui.ctx().copy_text(text);
+                    }
+                    if bare_icon_button(
+                        ui,
+                        p,
+                        "trash-filled",
+                        aurora_i18n::tr!("common-clear"),
+                        true,
+                        !visible.is_empty(),
+                        20.0,
+                    ) {
+                        pick = Some(ConsolePick::Clear);
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            if visible.is_empty() {
+                ui.label(RichText::new(aurora_i18n::tr!("script-console-empty")).small().color(p.muted));
+            } else {
+                let rows_h = (panel_h - 40.0).max(36.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("script_console")
+                    .max_height(rows_h)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        for (index, entry) in visible.iter().enumerate() {
+                            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), egui::Sense::click());
+                            if resp.hovered() {
+                                ui.painter()
+                                    .rect_filled(rect, ui.visuals().widgets.inactive.corner_radius, p.raised.gamma_multiply(0.25));
+                            }
+                            let mut child = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .id_salt(("script_console_row", index))
+                                    .max_rect(rect)
+                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            );
+                            child.set_width(rect.width());
+                            child.scope(|ui| {
+                                ui.set_min_width(54.0);
+                                ui.label(RichText::new(console_time(entry.time)).small().color(p.muted));
+                            });
+                            child.scope(|ui| {
+                                ui.set_min_width(130.0);
+                                ui.add(egui::Label::new(RichText::new(entry.from.clone()).small()).truncate());
+                            });
+                            let ink = if entry.error {
+                                crate::ui::colors::script_error_color()
+                            } else {
+                                p.ink
+                            };
+                            child.add(egui::Label::new(RichText::new(entry.text.clone()).small().color(ink)).truncate());
+                            if resp.clicked()
+                                && let Some(target) = entry.target
+                            {
+                                pick = Some(ConsolePick::OpenAt(target, entry.line));
+                            }
+                        }
+                    });
+            }
+        });
+    state.rect = Some(framed.response.rect);
+    pick
+}
+
+fn footer(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    e: &mut Editor,
+    _id: Id,
+    settings: &mut ScriptSettings,
+    actions: &mut Vec<Action>,
+    console_open: &mut bool,
+) {
     // Every word — status, conditions and diagnostics — rides over the
     // source now (`top_strip`); only the status bar stays down here.
-    status_bar(ui, p, e, settings, actions);
+    status_bar(ui, p, e, settings, actions, console_open);
 }
 
 fn edit_menu(ui: &mut egui::Ui, p: &Palette, e: &Editor, id: Id, chosen: &mut Option<Command>) {
@@ -4377,7 +4617,20 @@ mod tests {
     ) {
         let selected = None;
         let mut tabs_state = TabBarState::default();
-        let _ = body(ui, p, e, id, settings, prefs, actions, &[], &selected, &mut tabs_state);
+        let _ = body(
+            ui,
+            p,
+            e,
+            id,
+            settings,
+            prefs,
+            actions,
+            &[],
+            &selected,
+            &mut tabs_state,
+            &mut ConsolePanelState::default(),
+            &std::collections::VecDeque::new(),
+        );
     }
 
     /// One toolbar frame over `controls`: the shapes it paints and the
@@ -5463,13 +5716,14 @@ mod tests {
             events: Vec<egui::Event>,
         ) -> (Vec<egui::epaint::ClippedShape>, Vec<Action>) {
             let mut actions = Vec::new();
+            let mut console_open = false;
             let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(900.0, 200.0))),
                     events,
                     ..Default::default()
                 },
-                |ui| status_bar(ui, p, e, settings, &mut actions),
+                |ui| status_bar(ui, p, e, settings, &mut actions, &mut console_open),
             );
             let shapes = std::mem::take(&mut output.shapes);
             output.textures_delta.clear();

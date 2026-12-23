@@ -21305,6 +21305,9 @@ impl App {
                 }
                 self.signup_window(&ctx, &p);
                 // Keep disconnected script drafts accessible for copying.
+                // What scripts said since the last frame joins the
+                // editors' output console before they draw.
+                self.script_editors.console_from(&self.world.script_debug.console);
                 for action in self
                     .script_editors
                     .show(&ctx, &p, &mut self.settings.script_editor, &mut self.settings.build.color_picker)
