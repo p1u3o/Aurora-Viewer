@@ -474,18 +474,34 @@ pub(super) fn body(
     // height reserves no trailing spacing either.
     let spacing_y = ui.spacing().item_spacing.y;
     let tail_spacing = if console.open { 0.0 } else { spacing_y };
-    let max_console = (ui.available_height() - footer_height - row_reserved - tail_spacing - 8.0 - 72.0).max(48.0);
+    // The source keeps at least 48pt under the open console: the
+    // same floor in the console's maximum and in the source's own,
+    // so the two reservations always add up to the space there is.
+    // The panel's frame stroke (1pt a side) sits outside the height
+    // the panel draws to, so it is reserved with the panel as well.
+    // Down to 36pt in a tiny window: below the dragged minimum,
+    // but the panel giving way beats the window growing to fit it.
+    let max_console = (ui.available_height() - footer_height - row_reserved - tail_spacing - 8.0 - 48.0 - 2.0).max(36.0);
     let console_reserved = if console.open {
-        settings.console_height_px().min(max_console)
+        settings.console_height_px().min(max_console) + 2.0
     } else {
         0.0
     };
     let height = (ui.available_height() - footer_height - row_reserved - console_reserved - tail_spacing - 8.0).max(if console.open {
-        72.0
+        48.0
     } else {
         120.0
     });
+    // egui advances past a widget by the spacing in force when it
+    // was laid out: with the console open that advance after the
+    // source frame must be nil too, or every frame's content is a
+    // spacing taller than the space the heights above reserved,
+    // and the window grows a spacing a frame to fit it.
+    if console.open {
+        ui.spacing_mut().item_spacing.y = 0.0;
+    }
     source(ui, p, e, id, settings, height, &prefs.search);
+    ui.spacing_mut().item_spacing.y = spacing_y;
     // Over the source's top, below the toolbar: painting it last over the
     // source frame leaves its layout, scroll and caret where they were.
     top_strip(ui, p, e, id, actions);
@@ -2206,7 +2222,8 @@ fn console_panel(
         .rect_filled(grip, ui.visuals().widgets.inactive.corner_radius, grip_color);
     let delta = ui.input(|input| input.pointer.delta().y);
     if handle_resp.dragged() && delta != 0.0 {
-        let resized = (settings.console_height_px() - delta).clamp(48.0, max_h.min(480.0)).round() as u16;
+        let hi = max_h.clamp(36.0, 480.0);
+        let resized = (settings.console_height_px() - delta).clamp(36.0, hi).round() as u16;
         if settings.console_height != resized {
             settings.console_height = resized;
             actions.push(Action::SettingsChanged);
@@ -2238,15 +2255,17 @@ fn console_panel(
         .inner_margin(egui::Margin::symmetric(8, 6))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = spacing_y;
-            // The frame is exactly the dragged height, whatever the
-            // lines fill: resizing moves the handle, the panel's
-            // bottom (and the status bar under it) stays put.
+            // The frame is the dragged height, whatever the lines
+            // fill: resizing moves the handle, the panel's bottom
+            // (and the status bar under it) stays put. Its stroke
+            // sits outside this height; the caller reserves it.
             let inner_h = (panel_h - 12.0).max(24.0);
             ui.allocate_ui_with_layout(
                 Vec2::new(ui.available_width(), inner_h),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     ui.set_width(ui.available_width());
+                    let inner_top = ui.cursor().top();
                     // The header is just the title and its icons:
                     // the filter field lives in a popup under the
                     // filter icon (closing it clears the filter),
@@ -2330,10 +2349,19 @@ fn console_panel(
                     if visible.is_empty() {
                         ui.label(RichText::new(aurora_i18n::tr!("script-console-empty")).small().color(p.muted));
                     } else {
+                        // The scroll area gets exactly the inner
+                        // height the header leaves: sized from the
+                        // allocated inner height, not from the
+                        // available height (which reads past it, to
+                        // the window's foot, and would stretch the
+                        // frame past the reserved panel height), and
+                        // with egui's 64pt minimum scrolled height
+                        // lifted, which would do the same.
                         egui::ScrollArea::vertical()
                             .id_salt("script_console")
                             .auto_shrink([false, false])
-                            .max_height(ui.available_height())
+                            .min_scrolled_height(0.0)
+                            .max_height((inner_h - (ui.cursor().top() - inner_top)).max(0.0))
                             .stick_to_bottom(true)
                             .show(ui, |ui| {
                                 for (index, entry) in visible.iter().enumerate() {
@@ -2542,7 +2570,10 @@ fn source(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, id: Id, settings: &Scr
                     let editor_width = (ui.available_width() - map_width - spacing).max(1.0);
                     e.tools.overview_rect = None;
                     let mut galley = None;
-                    let mut scroll = crate::ui::scroll_area::ScrollArea::new([!settings.word_wrap, true]);
+                    // No 64pt minimum scrolled height: in a short
+                    // window the source gives way under the console
+                    // instead of forcing the window taller.
+                    let mut scroll = crate::ui::scroll_area::ScrollArea::new([!settings.word_wrap, true]).min_scrolled_height(0.0);
                     if settings.word_wrap {
                         scroll = scroll.horizontal_scroll_offset(0.0);
                     }

@@ -4549,6 +4549,41 @@ print(\"bye\")"
     }
 
     #[test]
+    fn opening_the_console_does_not_grow_the_window() {
+        // Opening the console takes its height out of the source:
+        // the window keeps its rect and the source its top, at
+        // every window height.
+        for size in [
+            Vec2::new(660.0, 520.0),
+            Vec2::new(660.0, 380.0),
+            Vec2::new(660.0, 300.0),
+            Vec2::new(660.0, 260.0),
+        ] {
+            let ctx = egui::Context::default();
+            let mut editors = Editors::default();
+            let mut settings = settings::ScriptSettings::default();
+            let target = target(41);
+            let source = (0..80).map(|n| format!("    llSay(0, \"line {n}\");\n")).collect::<String>();
+            open_loaded(&mut editors, target, "Console window", &source);
+            super::super::widgets::place_floater(&ctx, WINDOW_ID, egui::pos2(100.0, 100.0), size);
+            settle_settings(&ctx, &mut editors, &mut settings);
+            let win0 = ctx.memory(|m| m.area_rect(egui::Id::unique(WINDOW_ID))).expect("window closed");
+            let src0 = doc(&editors, target).tools.source_rect.expect("source closed");
+            editors.demo_console();
+            settle_settings(&ctx, &mut editors, &mut settings);
+            let win1 = ctx.memory(|m| m.area_rect(egui::Id::unique(WINDOW_ID))).expect("window open");
+            let src1 = doc(&editors, target).tools.source_rect.expect("source open");
+            assert_eq!(win1, win0, "opening the console grew the {size:?} window");
+            assert_eq!(
+                src1.top(),
+                src0.top(),
+                "opening the console moved the source in the {size:?} window"
+            );
+            assert!(src1.bottom() < src0.bottom(), "the console took its height from the source");
+        }
+    }
+
+    #[test]
     fn reopening_a_script_keeps_the_target_it_was_saved_with() {
         let mut editors = Editors::default();
         let slua = target(1);
