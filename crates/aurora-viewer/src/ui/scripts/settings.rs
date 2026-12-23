@@ -239,7 +239,7 @@ impl ScriptSettings {
     /// its limits, or the default until it is first dragged.
     pub fn console_height_px(&self) -> f32 {
         if self.console_height == 0 {
-            150.0
+            112.0
         } else {
             f32::from(self.console_height.clamp(48, 480))
         }

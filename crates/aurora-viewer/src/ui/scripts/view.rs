@@ -124,9 +124,6 @@ pub(super) struct Tools {
     pub error_in_source: Vec<bool>,
     pub reset_history: bool,
     footer_height: f32,
-    /// The measured height of the Source/Preprocessed row under the
-    /// source, taken out of the source's height like the footer's.
-    tabs_row_height: f32,
     /// What the strip over the source last showed when it was put away:
     /// it stays away until that key changes or a new word arrives.
     pub(super) strip_put_away: Option<String>,
@@ -464,36 +461,13 @@ pub(super) fn body(
     } else {
         155.0
     };
-    // The row under the source and the output console, when open,
-    // take their heights out of the source, like the footer does:
-    // the row — the Source/Preprocessed tabs where shown, otherwise
-    // only the console's drag handle — always sits directly under
-    // the text box at one vertical place, the console under it and
-    // the status bar pinned at the bottom.
-    let tabs_present = settings.preprocessor || e.tools.has_processed || e.tools.processed;
-    let row_height = if tabs_present {
-        if e.tools.tabs_row_height > 0.0 {
-            e.tools.tabs_row_height
-        } else {
-            18.0
-        }
-    } else if console.open {
-        CONSOLE_HANDLE_H
-    } else {
-        0.0
-    };
-    let row_reserved = if row_height > 0.0 {
-        // With the console open the handle row hugs the source above
-        // and the panel below (no layout spacing around it, see
-        // console_panel); closed, the row keeps its spacing.
-        if console.open {
-            row_height
-        } else {
-            row_height + ui.spacing().item_spacing.y
-        }
-    } else {
-        0.0
-    };
+    // The output console, when open, takes its height (and its
+    // handle's) out of the source, like the footer does: the handle
+    // hugs the text box above and the panel below, the status bar
+    // pinned at the bottom. The Source/Preprocessed chooser rides
+    // over the source's bottom-right corner (see
+    // source_tabs_overlay), so it reserves nothing.
+    let row_reserved = if console.open { CONSOLE_HANDLE_H } else { 0.0 };
     let max_console = (ui.available_height() - footer_height - row_reserved - ui.spacing().item_spacing.y - 8.0 - 72.0).max(48.0);
     let console_reserved = if console.open {
         settings.console_height_px().min(max_console)
@@ -506,15 +480,10 @@ pub(super) fn body(
     // Over the source's top, below the toolbar: painting it last over the
     // source frame leaves its layout, scroll and caret where they were.
     top_strip(ui, p, e, id, actions);
+    source_tabs_overlay(ui, p, e, settings);
     let mut console_pick = None;
     if console.open {
-        console_pick = console_panel(ui, p, e, id, settings, actions, console, console_lines, tabs_present, max_console);
-    } else if tabs_present {
-        let tabs_row = ui.scope(|ui| tabs_row(ui, p, e, settings));
-        if (e.tools.tabs_row_height - tabs_row.response.rect.height()).abs() > 0.5 {
-            e.tools.tabs_row_height = tabs_row.response.rect.height();
-            ctx.request_repaint();
-        }
+        console_pick = console_panel(ui, p, e, id, settings, actions, console, console_lines, max_console);
     }
     let footer = ui.scope(|ui| footer(ui, p, e, id, settings, actions, &mut console.open));
     if (e.tools.footer_height - footer.response.rect.height()).abs() > 0.5 {
@@ -882,27 +851,52 @@ fn word_width(ui: &egui::Ui, text: &str) -> f32 {
     ui.fonts_mut(|fonts| fonts.layout_no_wrap(text.to_owned(), font, egui::Color32::PLACEHOLDER).size().x) + 22.0
 }
 
-/// The row under the source: where the preprocessor is in play, the
-/// Source/Preprocessed tabs floated right. Status words ride over the
-/// source instead (see `top_strip`), so they never appear here too.
-/// One small size for the whole row, like the status bar below it.
-fn tabs_row(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, settings: &ScriptSettings) {
+/// The Source/Preprocessed chooser over the source's bottom-right
+/// corner, where the strip words already ride over the source: it
+/// takes no layout room of its own, so neither the console nor the
+/// status bar under it moves whether it shows or not. It sits over
+/// the source's bottom-right padding, above the minimap's foot.
+fn source_tabs_overlay(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, settings: &ScriptSettings) {
     let tabs = settings.preprocessor || e.tools.has_processed || e.tools.processed;
     if !tabs {
         e.tools.processed = false;
         return;
     }
-    // Inset from the window's edges like the status bar below, so the
-    // row never runs past the source sink above it.
-    ui.horizontal(|ui| {
-        ui.add_space(8.0);
-        source_tabs(ui, p, e);
+    let Some(source_rect) = e.tools.source_rect else { return };
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let names = [aurora_i18n::tr!("script-tab-processed"), aurora_i18n::tr!("script-tab-source")];
+    let labels_w: f32 = ui.fonts_mut(|fonts| {
+        names
+            .iter()
+            .map(|n| {
+                fonts
+                    .layout_no_wrap(n.to_string(), font.clone(), egui::Color32::PLACEHOLDER)
+                    .size()
+                    .x
+            })
+            .sum()
     });
+    // The chooser ends where its buttons do: the buttons' own right
+    // space, the gap between them, and the labels.
+    let w = labels_w + 16.0 + ui.spacing().item_spacing.x;
+    let rect = egui::Rect::from_min_max(
+        egui::pos2(
+            (source_rect.right() - 8.0 - w).max(source_rect.left() + 4.0),
+            source_rect.bottom() - 24.0,
+        ),
+        egui::pos2(source_rect.right() - 8.0, source_rect.bottom() - 6.0),
+    );
+    let mut overlay = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("script_source_tabs")
+            .max_rect(rect)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    source_tabs(&mut overlay, p, e);
 }
 
-/// The Source/Preprocessed chooser itself, floated right in whatever
-/// row holds it: under the source alone, or on the console's drag
-/// handle row when the console is open.
+/// The Source/Preprocessed chooser itself, floated right in its
+/// overlay over the source's bottom-right corner.
 fn source_tabs(ui: &mut egui::Ui, p: &Palette, e: &mut Editor) {
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         ui.add_space(8.0);
@@ -915,7 +909,7 @@ fn source_tabs(ui: &mut egui::Ui, p: &Palette, e: &mut Editor) {
             let color = if e.tools.processed == value {
                 p.ink
             } else {
-                p.ink.gamma_multiply(0.6)
+                p.ink.gamma_multiply(0.75)
             };
             if ui
                 .add(egui::Button::new(egui::RichText::new(label).small().color(color)).frame(false))
@@ -978,6 +972,12 @@ pub(super) struct ConsolePanelState {
     pub(super) open: bool,
     pub(super) all: bool,
     pub(super) filter: String,
+    /// The filter field was opened from its collapsed button and
+    /// stays open (a non-empty filter also keeps it open).
+    pub(super) filter_open: bool,
+    /// The header row as last drawn, to reveal the filter and scope
+    /// controls only while the pointer rests on it.
+    pub(super) header_rect: Option<egui::Rect>,
     pub(super) rect: Option<egui::Rect>,
 }
 
@@ -987,6 +987,8 @@ impl Default for ConsolePanelState {
             open: false,
             all: true,
             filter: String::new(),
+            filter_open: false,
+            header_rect: None,
             rect: None,
         }
     }
@@ -2151,7 +2153,6 @@ fn console_panel(
     actions: &mut Vec<Action>,
     state: &mut ConsolePanelState,
     lines: &std::collections::VecDeque<super::ConsoleEntry>,
-    tabs_present: bool,
     max_h: f32,
 ) -> Option<ConsolePick> {
     // The drag handle row on the panel's top edge: a thin strip
@@ -2159,20 +2160,8 @@ fn console_panel(
     // per-frame movement. The panel hangs below the handle, so
     // moving up grows it (height - delta, clamped to what fits
     // above the footer): the stored height changes a settings
-    // change each frame it moves. Where the Source/Preprocessed
-    // tabs show, they ride on this same row, at its right end.
-    let row_h = if tabs_present {
-        if e.tools.tabs_row_height > 0.0 {
-            e.tools.tabs_row_height
-        } else {
-            18.0
-        }
-    } else {
-        CONSOLE_HANDLE_H
-    };
-    if tabs_present {
-        e.tools.tabs_row_height = row_h;
-    }
+    // change each frame it moves.
+    let row_h = CONSOLE_HANDLE_H;
     // No layout spacing around the handle row or the panel: the
     // console starts right under the source (the source's height
     // already reserves exactly this row and panel, see body).
@@ -2198,15 +2187,6 @@ fn console_panel(
         }
     }
     handle_resp.on_hover_cursor(egui::CursorIcon::ResizeVertical);
-    if tabs_present {
-        let mut row_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .id_salt("script_console_source_tabs")
-                .max_rect(row)
-                .layout(egui::Layout::right_to_left(egui::Align::Center)),
-        );
-        source_tabs(&mut row_ui, p, e);
-    }
 
     let needle = state.filter.trim().to_lowercase();
     let visible: Vec<&super::ConsoleEntry> = lines
@@ -2220,10 +2200,11 @@ fn console_panel(
     let mut pick = None;
     let panel_h = settings.console_height_px().min(max_h);
     ui.spacing_mut().item_spacing.y = 0.0;
+    // No frame of its own: the panel docks flush under the handle
+    // with one hairline on its top edge (painted below), rather
+    // than a second bordered card inside the editor.
     let framed = egui::Frame::new()
         .fill(settings.color(ColorRole::Background, p))
-        .stroke(surface_stroke(p))
-        .corner_radius(ui.visuals().window_corner_radius)
         .inner_margin(egui::Margin::symmetric(8, 6))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = spacing_y;
@@ -2236,21 +2217,35 @@ fn console_panel(
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
+                    // The scope and filter controls show only while
+                    // the pointer rests on the header, once opened,
+                    // or while a filter is typed: collapsed, the
+                    // header is just the title and one Filter button.
+                    let show_controls = state.filter_open
+                        || !state.filter.trim().is_empty()
+                        || state
+                            .header_rect
+                            .is_some_and(|rect| ui.input(|i| i.pointer.interact_pos()).is_some_and(|pos| rect.contains(pos)));
+                    let header = ui.horizontal(|ui| {
                         ui.label(RichText::new(aurora_i18n::tr!("script-console-title")).small().strong());
-                        let scope = if state.all {
-                            aurora_i18n::tr!("script-console-all")
-                        } else {
-                            aurora_i18n::tr!("script-console-this-object")
-                        };
-                        if flat_button(ui, p, scope).clicked() {
-                            state.all = !state.all;
+                        if show_controls {
+                            let scope = if state.all {
+                                aurora_i18n::tr!("script-console-all")
+                            } else {
+                                aurora_i18n::tr!("script-console-this-object")
+                            };
+                            if flat_button(ui, p, scope).clicked() {
+                                state.all = !state.all;
+                            }
+                            ui.add(
+                                egui::TextEdit::singleline(&mut state.filter)
+                                    .frame(egui::Frame::NONE)
+                                    .hint_text(aurora_i18n::tr!("script-console-filter"))
+                                    .desired_width(150.0),
+                            );
+                        } else if flat_button(ui, p, aurora_i18n::tr!("script-console-filter")).clicked() {
+                            state.filter_open = true;
                         }
-                        ui.add(
-                            egui::TextEdit::singleline(&mut state.filter)
-                                .hint_text(aurora_i18n::tr!("script-console-filter"))
-                                .desired_width(150.0),
-                        );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if bare_icon_button(ui, p, "x", aurora_i18n::tr!("common-close"), true, false, 20.0) {
                                 state.open = false;
@@ -2260,8 +2255,8 @@ fn console_panel(
                                 p,
                                 "copy-filled",
                                 aurora_i18n::tr!("common-copy"),
-                                true,
                                 !visible.is_empty(),
+                                false,
                                 20.0,
                             ) {
                                 let mut text = String::new();
@@ -2278,14 +2273,15 @@ fn console_panel(
                                 p,
                                 "trash-filled",
                                 aurora_i18n::tr!("common-clear"),
-                                true,
                                 !visible.is_empty(),
+                                false,
                                 20.0,
                             ) {
                                 pick = Some(ConsolePick::Clear);
                             }
                         });
                     });
+                    state.header_rect = Some(header.response.rect);
                     ui.add_space(4.0);
                     if visible.is_empty() {
                         ui.label(RichText::new(aurora_i18n::tr!("script-console-empty")).small().color(p.muted));
@@ -2305,6 +2301,13 @@ fn console_panel(
                                             p.raised.gamma_multiply(0.25),
                                         );
                                     }
+                                    if entry.error {
+                                        ui.painter().rect_filled(
+                                            egui::Rect::from_min_max(rect.min, egui::pos2(rect.left() + 2.0, rect.bottom())),
+                                            0.0,
+                                            crate::ui::colors::script_error_color(),
+                                        );
+                                    }
                                     let mut child = ui.new_child(
                                         egui::UiBuilder::new()
                                             .id_salt(("script_console_row", index))
@@ -2314,12 +2317,19 @@ fn console_panel(
                                     child.set_width(rect.width());
                                     child.scope(|ui| {
                                         ui.set_min_width(54.0);
+                                        ui.set_max_width(54.0);
                                         ui.label(RichText::new(console_time(entry.time)).small().color(p.muted));
                                     });
-                                    child.scope(|ui| {
-                                        ui.set_min_width(130.0);
-                                        ui.add(egui::Label::new(RichText::new(entry.from.clone()).small()).truncate());
-                                    });
+                                    // In "this object" scope the sender
+                                    // column mostly repeats itself, so
+                                    // it shows only in "all objects".
+                                    if state.all {
+                                        child.scope(|ui| {
+                                            ui.set_min_width(130.0);
+                                            ui.set_max_width(130.0);
+                                            ui.add(egui::Label::new(RichText::new(entry.from.clone()).small().color(p.muted)).truncate());
+                                        });
+                                    }
                                     let ink = if entry.error {
                                         crate::ui::colors::script_error_color()
                                     } else {
@@ -2338,7 +2348,9 @@ fn console_panel(
             );
         });
     ui.spacing_mut().item_spacing.y = spacing_y;
-    state.rect = Some(framed.response.rect);
+    let panel_rect = framed.response.rect;
+    ui.painter().hline(panel_rect.x_range(), panel_rect.top(), surface_stroke(p));
+    state.rect = Some(panel_rect);
     pick
 }
 
