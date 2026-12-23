@@ -53,6 +53,201 @@ fn editor_timing_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("AURORA_EDITOR_TIMING").is_some())
 }
 
+/// One background index job: build the completion document and the
+/// pill tags for one text version on the worker thread, so a
+/// keystroke frame never pays those scans itself.
+struct IndexJob {
+    serial: u64,
+    source: String,
+    lua: bool,
+    tokens: std::sync::Arc<Vec<super::syntax::Token>>,
+}
+
+struct IndexResult {
+    serial: u64,
+    source: String,
+    lua: bool,
+    document: super::completion::Document,
+    tags: Vec<super::arg_pills::Tag>,
+}
+
+/// The index worker: one thread per editor, spawned on first use,
+/// coalescing to the newest job while busy (stale builds are dropped
+/// unseen). Exits when the editor's channels drop.
+fn spawn_index_worker(jobs: std::sync::mpsc::Receiver<IndexJob>, results: std::sync::mpsc::Sender<IndexResult>) {
+    std::thread::spawn(move || {
+        while let Ok(mut job) = jobs.recv() {
+            while let Ok(newer) = jobs.try_recv() {
+                job = newer;
+            }
+            let lexed = super::syntax::lexed_tokens(&job.tokens, &job.source);
+            let document = super::completion::Document::build_lexed(&job.source, job.lua, reference::all(job.lua), &lexed);
+            let tags = super::arg_pills::scan_tags_tokens(&job.source, job.lua, &job.tokens);
+            if results
+                .send(IndexResult {
+                    serial: job.serial,
+                    source: job.source,
+                    lua: job.lua,
+                    document,
+                    tags,
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+}
+
+/// The background index worker's channels and pending state: jobs
+/// out, results back, at most one pending generation. One field of
+/// `Tools` so the layouter closure captures it disjointly from the
+/// other editor fields.
+#[derive(Default)]
+struct IndexState {
+    tx: Option<std::sync::mpsc::Sender<IndexJob>>,
+    rx: Option<std::sync::mpsc::Receiver<IndexResult>>,
+    pending: Option<(u64, String)>,
+    next: u64,
+    /// Pill tags from the worker, waiting for the layouter to measure
+    /// and adopt them (measuring needs the UI thread's fonts).
+    tags: Option<(String, Vec<super::arg_pills::Tag>)>,
+}
+
+impl IndexState {
+    /// Queue a background build for `source` (unless that exact text
+    /// is already pending), spawning the worker lazily.
+    fn request(&mut self, source: &str, lua: bool, tokens: std::sync::Arc<Vec<super::syntax::Token>>) {
+        if self.pending.as_ref().is_some_and(|(_, pending)| pending == source) {
+            return;
+        }
+        if self.tx.is_none() {
+            let (job_tx, job_rx) = std::sync::mpsc::channel();
+            let (res_tx, res_rx) = std::sync::mpsc::channel();
+            spawn_index_worker(job_rx, res_tx);
+            self.tx = Some(job_tx);
+            self.rx = Some(res_rx);
+        }
+        self.next += 1;
+        let serial = self.next;
+        self.pending = Some((serial, source.to_owned()));
+        let job = IndexJob {
+            serial,
+            source: source.to_owned(),
+            lua,
+            tokens,
+        };
+        if let Some(tx) = &self.tx
+            && tx.send(job).is_err()
+        {
+            self.tx = None;
+            self.rx = None;
+            self.pending = None;
+        }
+    }
+
+    /// Adopt a finished background build, if any: its document into
+    /// the cache fields, its tags stashed for the layouter. Results
+    /// for superseded generations are dropped.
+    fn poll(
+        &mut self,
+        doc_cache: &mut Option<DocCache>,
+        doc_gen: &mut u64,
+        hover_decl: &mut Option<(u64, std::ops::Range<usize>, Option<super::completion::Declaration>)>,
+    ) {
+        let Some(rx) = self.rx.take() else { return };
+        while let Ok(result) = rx.try_recv() {
+            self.adopt(result, doc_cache, doc_gen, hover_decl);
+        }
+        if self.rx.is_none() {
+            self.rx = Some(rx);
+        }
+    }
+
+    /// `poll`, waiting up to `timeout` for the pending build: the
+    /// post-edit completion path gives the worker a bounded chance
+    /// to land this frame (it has had the whole frame since the
+    /// layouter queued it) instead of keeping the popup stale.
+    fn poll_wait(
+        &mut self,
+        doc_cache: &mut Option<DocCache>,
+        doc_gen: &mut u64,
+        hover_decl: &mut Option<(u64, std::ops::Range<usize>, Option<super::completion::Declaration>)>,
+        timeout: std::time::Duration,
+    ) {
+        let Some(rx) = self.rx.take() else { return };
+        let deadline = std::time::Instant::now() + timeout;
+        while self.pending.is_some() {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            match rx.recv_timeout(remaining) {
+                Ok(result) => self.adopt(result, doc_cache, doc_gen, hover_decl),
+                Err(_) => break,
+            }
+        }
+        if self.rx.is_none() {
+            self.rx = Some(rx);
+        }
+        self.poll(doc_cache, doc_gen, hover_decl);
+    }
+
+    fn adopt(
+        &mut self,
+        result: IndexResult,
+        doc_cache: &mut Option<DocCache>,
+        doc_gen: &mut u64,
+        hover_decl: &mut Option<(u64, std::ops::Range<usize>, Option<super::completion::Declaration>)>,
+    ) {
+        if !self.pending.as_ref().is_some_and(|(serial, _)| *serial == result.serial) {
+            return;
+        }
+        self.pending = None;
+        *doc_gen += 1;
+        *hover_decl = None;
+        self.tags = Some((result.source.clone(), result.tags));
+        *doc_cache = Some((result.source, result.lua, crate::lsl_keywords::generation(), result.document));
+    }
+}
+
+/// The layouter's document path: fresh when ready, else queued on
+/// the worker and the previous text's document returned (callers
+/// that need current-text tokens check freshness themselves); built
+/// synchronously only when there is no document at all yet.
+/// Field-wise, like `cached_document`, so the layouter closure
+/// captures only these fields.
+#[allow(clippy::too_many_arguments)]
+fn document_bg_cached<'a>(
+    cache: &'a mut Option<DocCache>,
+    generation_count: &mut u64,
+    hover_decl: &mut Option<(u64, std::ops::Range<usize>, Option<super::completion::Declaration>)>,
+    lex_cache: &mut Option<(String, bool, std::sync::Arc<Vec<super::syntax::Token>>)>,
+    index: &mut IndexState,
+    source: &str,
+    lua: bool,
+) -> (&'a super::completion::Document, bool) {
+    index.poll(cache, generation_count, hover_decl);
+    if cache
+        .as_ref()
+        .is_some_and(|(text, language, known, _)| text == source && *language == lua && *known == crate::lsl_keywords::generation())
+    {
+        return (&cache.as_ref().expect("just checked").3, true);
+    }
+    let tokens = shared_tokens(lex_cache, source, lua);
+    // Small texts build faster here than a thread round-trip takes;
+    // the worker only pays off above roughly this size.
+    if source.len() <= 64 * 1024 {
+        let lexed = super::syntax::lexed_tokens(&tokens, source);
+        return (cached_document(cache, generation_count, hover_decl, source, lua, &lexed), true);
+    }
+    index.request(source, lua, tokens.clone());
+    if cache.is_some() {
+        return (&cache.as_ref().expect("stale doc").3, false);
+    }
+    let lexed = super::syntax::lexed_tokens(&tokens, source);
+    (cached_document(cache, generation_count, hover_decl, source, lua, &lexed), true)
+}
+
 #[derive(Default)]
 pub(super) struct Tools {
     pub timing: EditorTiming,
@@ -67,6 +262,8 @@ pub(super) struct Tools {
     /// per edit instead of once per subsystem (highlighter,
     /// completion index, pills, folding, minimap).
     lex_cache: Option<(String, bool, std::sync::Arc<Vec<super::syntax::Token>>)>,
+    /// The background index worker state (see `spawn_index_worker`).
+    index: IndexState,
     pub focus_start: bool,
     pub body_top: f32,
     pub search_slot: Option<egui::Ui>,
@@ -215,10 +412,42 @@ fn shared_tokens(
 }
 
 impl Tools {
+    /// Whether the cached completion document belongs to `source`.
+    fn document_is_fresh(&self, source: &str, lua: bool) -> bool {
+        self.doc_cache
+            .as_ref()
+            .is_some_and(|(text, language, known, _)| text == source && *language == lua && *known == crate::lsl_keywords::generation())
+    }
+
+    /// The completion document for `source`, building it now when
+    /// neither the cache nor the worker has it (hover, tests): the
+    /// synchronous path.
     fn document(&mut self, source: &str, lua: bool) -> &super::completion::Document {
+        self.index.poll(&mut self.doc_cache, &mut self.doc_gen, &mut self.hover_decl);
+        if self.document_is_fresh(source, lua) {
+            return &self.doc_cache.as_ref().expect("just checked").3;
+        }
         let tokens = shared_tokens(&mut self.lex_cache, source, lua);
         let lexed = super::syntax::lexed_tokens(&tokens, source);
         cached_document(&mut self.doc_cache, &mut self.doc_gen, &mut self.hover_decl, source, lua, &lexed)
+    }
+
+    /// The completion document for the layouter: fresh when ready,
+    /// else queued on the worker and the previous text's document
+    /// returned (callers that need current-text tokens check
+    /// `document_is_fresh`); built synchronously only when there is
+    /// no document at all yet.
+    fn document_bg(&mut self, source: &str, lua: bool) -> &super::completion::Document {
+        document_bg_cached(
+            &mut self.doc_cache,
+            &mut self.doc_gen,
+            &mut self.hover_decl,
+            &mut self.lex_cache,
+            &mut self.index,
+            source,
+            lua,
+        )
+        .0
     }
 
     pub fn opening() -> Self {
@@ -2250,10 +2479,14 @@ fn source(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, id: Id, settings: &Scr
                                             {
                                                 let caret = editing::cursor(&ctx, id).primary.index.0;
                                                 let source = e.source.clone();
-                                                if e.tools.document(&source, lua).typed_word_min(&source, caret, lua, 0, settings.preprocessor).is_some() {
-                                                    super::focus::claim_completion(&ctx, id);
-                                                } else {
-                                                    super::focus::release_completion(&ctx, id);
+                                                // While the background index is stale the claim
+                                                // simply stays as last frame left it.
+                                                if e.tools.document_is_fresh(&source, lua) {
+                                                    if e.tools.document(&source, lua).typed_word_min(&source, caret, lua, 0, settings.preprocessor).is_some() {
+                                                        super::focus::claim_completion(&ctx, id);
+                                                    } else {
+                                                        super::focus::release_completion(&ctx, id);
+                                                    }
                                                 }
                                             }
                                             if take_key(&ctx, egui::Modifiers::CTRL, egui::Key::Space)
@@ -2348,6 +2581,7 @@ fn source(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, id: Id, settings: &Scr
                                                 // subsystem below (cached across the
                                                 // layouter calls of a frame).
                                                 let shared = shared_tokens(&mut e.tools.lex_cache, source_text, lua);
+                                                e.tools.index.poll(&mut e.tools.doc_cache, &mut e.tools.doc_gen, &mut e.tools.hover_decl);
                                                 let mut job = e.highlighter.custom_tokens(
                                                     source_text,
                                                     p,
@@ -2377,22 +2611,26 @@ fn source(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, id: Id, settings: &Scr
                                                             })
                                                         };
                                                         let ctx = ui.ctx();
-                                                        e.tools
-                                                            .pill_cache
-                                                            .resolve_shared(
-                                                                source_text,
-                                                                lua,
-                                                                &font,
-                                                                crate::lsl_keywords::generation(),
-                                                                ctx.pixels_per_point().to_bits(),
-                                                                ctx.cumulative_frame_nr_for(egui::ViewportId::ROOT),
-                                                                Some(crate::ui::fonts::installed_at(ctx).unwrap_or(0).max(crate::ui::fonts::editor_generation_frame(ctx))),
-                                                                &mut measure,
-                                                                Some(&shared),
-                                                            )
-                                                            .iter()
-                                                            .map(|tag| (tag.at, tag.room))
-                                                            .collect()
+                                                        let generation = crate::lsl_keywords::generation();
+                                                        let scale = ctx.pixels_per_point().to_bits();
+                                                        let frame = ctx.cumulative_frame_nr_for(egui::ViewportId::ROOT);
+                                                        let installed_at =
+                                                            Some(crate::ui::fonts::installed_at(ctx).unwrap_or(0).max(crate::ui::fonts::editor_generation_frame(ctx)));
+                                                        // Background tags that landed for this text: measure and adopt.
+                                                        if let Some((src, tags)) = e.tools.index.tags.take()
+                                                            && src == source_text
+                                                        {
+                                                            e.tools.pill_cache.adopt(tags, source_text, lua, &font, generation, scale, frame, &mut measure);
+                                                        }
+                                                        if e.tools.pill_cache.is_fresh(source_text, lua, &font, generation, scale, installed_at) {
+                                                            e.tools.pill_cache.cached(source_text).iter().map(|tag| (tag.at, tag.room)).collect()
+                                                        } else {
+                                                            // Queue the scan on the worker; this frame lays out
+                                                            // without pill room (the previous text's tags do not
+                                                            // belong to this one).
+                                                            e.tools.index.request(source_text, lua, shared.clone());
+                                                            e.tools.pill_cache.cached(source_text).iter().map(|tag| (tag.at, tag.room)).collect()
+                                                        }
                                                     };
                                                     super::arg_pills::reserve_room(&mut job, &marks);
                                                 }
@@ -2401,18 +2639,25 @@ fn source(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, id: Id, settings: &Scr
                                                 split_tab_stops(&mut job, source_text, settings.tab_width(), &mut e.tools.tab_stops);
                                                 let bracket = if aids_on && settings.highlight_bracket {
                                                     let caret = editing::cursor(ui.ctx(), id).primary.index.0;
-                                                    let tokens = &cached_document(
+                                                    let (tokens, fresh) = document_bg_cached(
                                                         &mut e.tools.doc_cache,
                                                         &mut e.tools.doc_gen,
                                                         &mut e.tools.hover_decl,
+                                                        &mut e.tools.lex_cache,
+                                                        &mut e.tools.index,
                                                         source_text,
                                                         lua,
-                                                        &super::syntax::lexed_tokens(&shared, source_text),
-                                                    )
-                                                    .tokens;
-                                                    editing::bracket_match_tokens(source_text, caret, tokens).or_else(|| {
-                                                        lua.then(|| editing::lua_block_match_tokens(source_text, caret, tokens)).flatten()
-                                                    })
+                                                    );
+                                                    let tokens = &tokens.tokens;
+                                                    // A stale index's ranges do not belong to this text:
+                                                    // no bracket highlight until the worker lands.
+                                                    if fresh {
+                                                        editing::bracket_match_tokens(source_text, caret, tokens).or_else(|| {
+                                                            lua.then(|| editing::lua_block_match_tokens(source_text, caret, tokens)).flatten()
+                                                        })
+                                                    } else {
+                                                        None
+                                                    }
                                                 } else {
                                                     None
                                                 };
@@ -2547,9 +2792,26 @@ fn source(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, id: Id, settings: &Scr
                                                         e.tools.popup = None;
                                                     } else {
                                                         let source_text = e.source.clone();
-                                                        let typed = caret_now.and_then(|caret| {
-                                                            e.tools.document(&source_text, lua).typed_word_min(&source_text, caret, lua, 0, settings.preprocessor)
-                                                        });
+                                                        // While the background index is stale (a typing
+                                                        // burst), keep the popup as it is this frame
+                                                        // instead of rebuilding the index here. The
+                                                        // worker gets a bounded moment to land first:
+                                                        // it has had the frame since the layouter
+                                                        // queued it.
+                                                        e.tools.index.poll_wait(
+                                                            &mut e.tools.doc_cache,
+                                                            &mut e.tools.doc_gen,
+                                                            &mut e.tools.hover_decl,
+                                                            std::time::Duration::from_millis(2),
+                                                        );
+                                                        let fresh = e.tools.document_is_fresh(&source_text, lua);
+                                                        let typed = if fresh {
+                                                            caret_now.and_then(|caret| {
+                                                                e.tools.document_bg(&source_text, lua).typed_word_min(&source_text, caret, lua, 0, settings.preprocessor)
+                                                            })
+                                                        } else {
+                                                            None
+                                                        };
                                                         // a dismissal lasts for its token only
                                                         if e.tools.popup_dismissed.as_ref().is_some_and(|(dstart, dbefore)| {
                                                             typed.as_ref().is_none_or(|(start, before, _)| start != dstart || before != dbefore)
@@ -2579,7 +2841,7 @@ fn source(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, id: Id, settings: &Scr
                                                                         let caret = caret_now.expect("typed");
                                                                         let items = e
                                                                             .tools
-                                                                            .document(&source_text, lua)
+                                                                            .document_bg(&source_text, lua)
                                                                             .candidates_min(&source_text, caret, lua, reference::all(lua), 0, settings.preprocessor, settings.switches);
                                                                         e.tools.popup = if items.is_empty() {
                                                                             None
@@ -2595,17 +2857,32 @@ fn source(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, id: Id, settings: &Scr
                                                                 }
                                                             }
                                                             Some(_) => {}
-                                                            None => e.tools.popup = None,
+                                                            None => {
+                                                                if fresh {
+                                                                    e.tools.popup = None;
+                                                                }
+                                                            }
                                                         }
                                                     }
                                         } else if !source_changed && e.tools.popup.is_some() {
                                                     let token = e.tools.popup.as_ref().map(|popup| (popup.start, popup.before.clone()));
                                                     let source_text = e.source.clone();
-                                                    let typed =
-                                                        caret_now.and_then(|caret| e.tools.document(&source_text, lua).typed_word_min(&source_text, caret, lua, 0, settings.preprocessor));
-                                                    let same = typed.as_ref().is_some_and(|(start, before, _)| {
-                                                        token.as_ref().is_some_and(|(pstart, pbefore)| start == pstart && before == pbefore)
-                                                    });
+                                                    e.tools.index.poll_wait(
+                                                        &mut e.tools.doc_cache,
+                                                        &mut e.tools.doc_gen,
+                                                        &mut e.tools.hover_decl,
+                                                        std::time::Duration::from_millis(2),
+                                                    );
+                                                    let fresh = e.tools.document_is_fresh(&source_text, lua);
+                                                    let typed = if fresh {
+                                                        caret_now.and_then(|caret| e.tools.document_bg(&source_text, lua).typed_word_min(&source_text, caret, lua, 0, settings.preprocessor))
+                                                    } else {
+                                                        None
+                                                    };
+                                                    let same = !fresh
+                                                        || typed.as_ref().is_some_and(|(start, before, _)| {
+                                                            token.as_ref().is_some_and(|(pstart, pbefore)| start == pstart && before == pbefore)
+                                                        });
                                                     if !same {
                                                         e.tools.popup = None;
                                                     }

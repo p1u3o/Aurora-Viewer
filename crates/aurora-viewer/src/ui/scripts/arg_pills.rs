@@ -103,6 +103,7 @@ impl TagCache {
 
     /// [`Self::resolve`] over tokens already lexed (the shared
     /// tokenization), for the editor's layouter.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn resolve_shared(
         &mut self,
@@ -116,20 +117,51 @@ impl TagCache {
         measure: &mut dyn FnMut(&str) -> f32,
         shared: Option<&[super::syntax::Token]>,
     ) -> &[Tag] {
-        if self.ready
+        if self.is_fresh(source, lua, font, generation, scale, installed_at) {
+            return &self.tags;
+        }
+        let tags = match shared {
+            Some(tokens) => scan_tags_tokens(source, lua, tokens),
+            None => scan_tags(source, lua),
+        };
+        self.adopt(tags, source, lua, font, generation, scale, frame, measure);
+        &self.tags
+    }
+
+    /// Whether the cached tags belong to this key (the freshness
+    /// rule of `resolve`), without measuring anything.
+    pub(super) fn is_fresh(
+        &self,
+        source: &str,
+        lua: bool,
+        font: &egui::FontId,
+        generation: u64,
+        scale: u32,
+        installed_at: Option<u64>,
+    ) -> bool {
+        self.ready
             && self.text == source
             && self.lua == lua
             && self.font == *font
             && self.generation == generation
             && self.scale == scale
             && installed_at.is_none_or(|at| self.measured_at > at)
-        {
-            return &self.tags;
-        }
-        let mut tags = match shared {
-            Some(tokens) => scan_tags_tokens(source, lua, tokens),
-            None => scan_tags(source, lua),
-        };
+    }
+
+    /// Store `tags` (scanned elsewhere, e.g. on the index worker) as
+    /// this cache's, measuring their faces now.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn adopt(
+        &mut self,
+        mut tags: Vec<Tag>,
+        source: &str,
+        lua: bool,
+        font: &egui::FontId,
+        generation: u64,
+        scale: u32,
+        frame: u64,
+        measure: &mut dyn FnMut(&str) -> f32,
+    ) {
         for tag in &mut tags {
             let word = measure(&tag.name);
             tag.face = face_for(word);
@@ -143,7 +175,6 @@ impl TagCache {
         self.measured_at = frame;
         self.tags = tags;
         self.ready = true;
-        &self.tags
     }
 
     /// The cached tags when they belong to `source`, else none.
@@ -765,6 +796,7 @@ fn lua_decl<'a>(own: &'a [LocalFn], key: &str, at: usize) -> Option<&'a LocalFn>
 }
 
 /// Every pill `source` earns, in call order. Widths stay 0 until measured.
+#[cfg(test)]
 pub(super) fn scan_tags(source: &str, lua: bool) -> Vec<Tag> {
     scan_tags_tokens(source, lua, &super::syntax::tokenize(source, lua))
 }
