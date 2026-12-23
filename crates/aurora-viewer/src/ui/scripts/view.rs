@@ -2050,6 +2050,10 @@ fn status_bar(
                     // Hairlines between the groups; one size and one
                     // colour for everything the bar says.
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // The far-right hairline, mirroring the
+                        // far-left toggle's: drawn first here (right
+                        // to left), so it lands at the bar's edge.
+                        bar_separator(ui, p);
                         // The output console's toggle, far right with
                         // the other view toggles: it folds the panel
                         // under the source away or back.
