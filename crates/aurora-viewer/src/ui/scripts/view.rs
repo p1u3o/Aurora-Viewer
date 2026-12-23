@@ -2627,12 +2627,21 @@ fn source(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, id: Id, settings: &Scr
                                                         }
                                                         if e.tools.pill_cache.is_fresh(source_text, lua, &font, generation, scale, installed_at) {
                                                             e.tools.pill_cache.cached(source_text).iter().map(|tag| (tag.at, tag.room)).collect()
+                                                        } else if source_text.len() <= 64 * 1024 {
+                                                            // Small text: scan now (sub-millisecond), as the
+                                                            // completion document does above its own threshold.
+                                                            e.tools
+                                                                .pill_cache
+                                                                .resolve_shared(source_text, lua, &font, generation, scale, frame, installed_at, &mut measure, Some(&shared))
+                                                                .iter()
+                                                                .map(|tag| (tag.at, tag.room))
+                                                                .collect()
                                                         } else {
-                                                            // Queue the scan on the worker; this frame lays out
-                                                            // without pill room (the previous text's tags do not
-                                                            // belong to this one).
+                                                            // Queue the scan on the worker.
                                                             e.tools.index.request(source_text, lua, shared.clone());
-                                                            e.tools.pill_cache.cached(source_text).iter().map(|tag| (tag.at, tag.room)).collect()
+                                                            // The previous text's tags, shifted by the edit:
+                                                            // no pill-room blink while the rescan flies.
+                                                            e.tools.pill_cache.adjusted(source_text).iter().map(|tag| (tag.at, tag.room)).collect()
                                                         }
                                                     };
                                                     super::arg_pills::reserve_room(&mut job, &marks);
@@ -2904,7 +2913,14 @@ fn source(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, id: Id, settings: &Scr
                                         let text = if e.tools.processed { &e.tools.processed_source } else { &e.source };
                                         e.colors.draw(ui, p, text, &output, &e.highlighter.colors, color_editable);
                                         if settings.param_pills && e.loaded && !e.tools.processed && !ui.is_sizing_pass() {
-                                            let tags = e.tools.pill_cache.cached(text);
+                                            let fresh_tags = e.tools.pill_cache.cached(text);
+                                            let adjusted;
+                                            let tags = if fresh_tags.is_empty() {
+                                                adjusted = e.tools.pill_cache.adjusted(text);
+                                                &adjusted
+                                            } else {
+                                                fresh_tags
+                                            };
                                             super::arg_pills::paint_tags(ui, p, text, &output, tags, &e.highlighter.colors, &font);
                                         }
                                         // The script highlighter already paints every result a subtle amber.

@@ -103,7 +103,6 @@ impl TagCache {
 
     /// [`Self::resolve`] over tokens already lexed (the shared
     /// tokenization), for the editor's layouter.
-    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn resolve_shared(
         &mut self,
@@ -180,6 +179,53 @@ impl TagCache {
     /// The cached tags when they belong to `source`, else none.
     pub(super) fn cached(&self, source: &str) -> &[Tag] {
         if self.ready && self.text == source { &self.tags } else { &[] }
+    }
+
+    /// The cached tags carried onto `new_text` by the edit that
+    /// separates it from the cached text: tags before the edit keep
+    /// their anchors, tags after it shift by the edit's byte/char
+    /// delta, tags inside it are dropped. While a background rescan
+    /// is in flight this keeps the previous pills painted (a frame
+    /// or two behind at the edit site) instead of blinking them out
+    /// and back in on every keystroke.
+    pub(super) fn adjusted(&self, new_text: &str) -> Vec<Tag> {
+        if !self.ready || self.text == new_text {
+            return self.tags.clone();
+        }
+        let old = &self.text;
+        let mut prefix = old.bytes().zip(new_text.bytes()).take_while(|(a, b)| a == b).count();
+        while !new_text.is_char_boundary(prefix) {
+            prefix -= 1;
+        }
+        let mut suffix = 0usize;
+        while suffix < old.len() - prefix
+            && suffix < new_text.len() - prefix
+            && old.as_bytes()[old.len() - 1 - suffix] == new_text.as_bytes()[new_text.len() - 1 - suffix]
+        {
+            suffix += 1;
+        }
+        while suffix > 0 && !new_text.is_char_boundary(new_text.len() - suffix) {
+            suffix -= 1;
+        }
+        let old_mid_end = old.len() - suffix;
+        let new_mid_end = new_text.len() - suffix;
+        let byte_delta = new_mid_end as isize - old_mid_end as isize;
+        let char_delta = new_text[prefix..new_mid_end].chars().count() as isize - old[prefix..old_mid_end].chars().count() as isize;
+        self.tags
+            .iter()
+            .filter_map(|tag| {
+                if tag.at < prefix {
+                    Some(tag.clone())
+                } else if tag.at >= old_mid_end {
+                    let mut shifted = tag.clone();
+                    shifted.at = tag.at.checked_add_signed(byte_delta)?;
+                    shifted.char_at = tag.char_at.checked_add_signed(char_delta)?;
+                    Some(shifted)
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
 }
 
@@ -796,7 +842,6 @@ fn lua_decl<'a>(own: &'a [LocalFn], key: &str, at: usize) -> Option<&'a LocalFn>
 }
 
 /// Every pill `source` earns, in call order. Widths stay 0 until measured.
-#[cfg(test)]
 pub(super) fn scan_tags(source: &str, lua: bool) -> Vec<Tag> {
     scan_tags_tokens(source, lua, &super::syntax::tokenize(source, lua))
 }
@@ -1307,6 +1352,41 @@ mod tests {
         let moved = cache.resolve(edited, false, &font, 7, scale, 13, None, &mut measure);
         assert_eq!(moved[0].at, at(edited, "0, "));
         assert_eq!(moved[0].char_at, edited[..moved[0].at].chars().count());
+    }
+
+    #[test]
+    fn adjusted_tags_shift_past_an_edit() {
+        let mut cache = TagCache::default();
+        let font = egui::FontId::monospace(13.0);
+        let mut measure = |name: &str| name.chars().count() as f32 * 10.0;
+        let scale = 1.0f32.to_bits();
+        let source = "llSay(0, \"hi\"); llOther(1);";
+        let tags = cache.resolve(source, false, &font, 7, scale, 10, None, &mut measure).to_vec();
+        assert!(!tags.is_empty());
+        // An insertion before every tag shifts all anchors by its delta.
+        let inserted = format!("x{source}");
+        let shifted = cache.adjusted(&inserted);
+        assert_eq!(shifted.len(), tags.len());
+        for (want, got) in tags.iter().zip(&shifted) {
+            assert_eq!(got.at, want.at + 1);
+            assert_eq!(got.char_at, want.char_at + 1);
+            assert_eq!(got.name, want.name);
+        }
+        // An edit after the first tag's anchor leaves that tag put.
+        let first_at = tags[0].at;
+        let edited = format!("{}XYZ{}", &source[..first_at + 1], &source[first_at + 1..]);
+        let adjusted = cache.adjusted(&edited);
+        assert_eq!(adjusted[0].at, first_at);
+        assert_eq!(adjusted[0].char_at, tags[0].char_at);
+        // Deleting the inserted char shifts the anchors back.
+        let mut cache2 = TagCache::default();
+        let inserted_tags = cache2.resolve(&inserted, false, &font, 7, scale, 10, None, &mut measure).to_vec();
+        let back = cache2.adjusted(source);
+        assert_eq!(back.len(), inserted_tags.len());
+        for (want, got) in inserted_tags.iter().zip(&back) {
+            assert_eq!(got.at, want.at - 1);
+            assert_eq!(got.char_at, want.char_at - 1);
+        }
     }
 
     #[test]
