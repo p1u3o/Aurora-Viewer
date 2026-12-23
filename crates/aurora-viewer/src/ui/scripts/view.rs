@@ -258,6 +258,9 @@ pub(super) struct Tools {
     /// The change-bars region by (baseline, shown) pair, for the
     /// same reason: diffing two whole texts per frame.
     changed_cache: Option<(String, String, Option<std::ops::Range<usize>>)>,
+    /// The bracket pair the layouter found this frame, painted as an
+    /// overlay by `paint_aids` (see there).
+    bracket_now: Option<[std::ops::Range<usize>; 2]>,
     /// The shared tokenization of the current text: lexing it once
     /// per edit instead of once per subsystem (highlighter,
     /// completion index, pills, folding, minimap).
@@ -2667,42 +2670,22 @@ fn source(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, id: Id, settings: &Scr
                                             let caret = editing::cursor(ui.ctx(), id).primary.index.0;
                                             let (mut job, bracket) = build_job(source_text);
                                             if aids_on {
-                                                paint_job_backgrounds(&mut job, source_text, caret, lua, settings, p, bracket.as_ref(), None);
+                                                // Bracket marks and (when wrapped) the current
+                                                // line paint as overlays in `paint_aids`: baking
+                                                // them into the job cost a second full layout
+                                                // whenever they needed adjusting to wrapped rows.
+                                                let mut no_line;
+                                                let job_settings = if settings.word_wrap {
+                                                    no_line = settings.clone();
+                                                    no_line.highlight_current_line = false;
+                                                    &no_line
+                                                } else {
+                                                    settings
+                                                };
+                                                paint_job_backgrounds(&mut job, source_text, caret, lua, job_settings, p, None, None);
                                             }
-                                            let mut galley = ui.fonts_mut(|f| f.layout_job(job));
-                                            // The current-line aid backs the caret's
-                                            // visual row only: when its logical line
-                                            // wraps, relayout with the aid on that row.
-                                            let mut line_range: Option<std::ops::Range<usize>> = None;
-                                            if aids_on
-                                                && settings.highlight_current_line
-                                                && settings.word_wrap
-                                                && let Some(range) = caret_row_range(&galley, source_text, caret)
-                                            {
-                                                line_range = Some(range);
-                                                let (mut job, _) = build_job(source_text);
-                                                paint_job_backgrounds(
-                                                    &mut job,
-                                                    source_text,
-                                                    caret,
-                                                    lua,
-                                                    settings,
-                                                    p,
-                                                    bracket.as_ref(),
-                                                    line_range.as_ref(),
-                                                );
-                                                galley = ui.fonts_mut(|f| f.layout_job(job));
-                                            }
-                                            // A bracket mark split over wrapped rows is skipped.
-                                            if let Some(pair) = &bracket
-                                                && pair.iter().any(|range| {
-                                                    crate::ui::chat::range_rects(&galley, egui::Pos2::ZERO, range.clone()).len() != 1
-                                                })
-                                            {
-                                                let (mut job, _) = build_job(source_text);
-                                                paint_job_backgrounds(&mut job, source_text, caret, lua, settings, p, None, line_range.as_ref());
-                                                galley = ui.fonts_mut(|f| f.layout_job(job));
-                                            }
+                                            let galley = ui.fonts_mut(|f| f.layout_job(job));
+                                            e.tools.bracket_now = bracket;
                                             if let Some(t0) = layout_t0 {
                                                 e.tools.timing.layout += t0.elapsed();
                                                 e.tools.timing.layout_calls += 1;
@@ -2906,6 +2889,7 @@ fn source(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, id: Id, settings: &Scr
                                                 &output,
                                                 if e.tools.processed { &e.tools.processed_source } else { &e.source },
                                                 &font,
+                                                e.tools.bracket_now.as_ref(),
                                             );
                                         }
                                         let mut popup_clicked: Option<super::completion::Candidate> = None;
@@ -3378,6 +3362,7 @@ fn paint_job_backgrounds(
 
 /// The caret's visual row as a byte range, when its logical line wraps
 /// over more than one row; `None` when the line is a single row.
+#[cfg(test)]
 fn caret_row_range(galley: &egui::Galley, source: &str, caret: usize) -> Option<std::ops::Range<usize>> {
     use egui::TextBuffer as _;
     let rect = galley.pos_from_cursor(egui::text::CCursor::new(caret));
@@ -3486,9 +3471,12 @@ fn split_tab_stops(
     job.sections = sections;
 }
 
-/// The reading aids painted over the background only: the indent guides
-/// and the current line's empty remainder past its last glyph (the text
-/// itself is backed by `paint_job_backgrounds`, behind the glyphs).
+/// The reading aids painted over the text: the indent guides, the
+/// current line (its empty remainder past the last glyph, and — with
+/// word wrap, where the job backs only unwrapped lines — the caret's
+/// whole visual row), and the bracket pair's marks, each only when
+/// it stands on one visual row. Unwrapped, the text itself is backed
+/// by `paint_job_backgrounds`, behind the glyphs.
 fn paint_aids(
     ui: &mut egui::Ui,
     p: &Palette,
@@ -3496,6 +3484,7 @@ fn paint_aids(
     output: &egui::text_edit::TextEditOutput,
     text: &str,
     font: &egui::FontId,
+    bracket: Option<&[std::ops::Range<usize>; 2]>,
 ) {
     let Some(range) = output.cursor_range else { return };
     let clip = output.text_clip_rect;
@@ -3504,16 +3493,33 @@ fn paint_aids(
         let rect = output.galley.pos_from_cursor(range.primary);
         if rect.height() >= 1.0 {
             let y = output.galley_pos.y + rect.min.y;
-            let row_end = output
-                .galley
-                .rows
-                .iter()
-                .find(|row| (row.pos.y - rect.min.y).abs() < 0.5)
-                .map_or(clip.left(), |row| output.galley_pos.x + row.rect().max.x);
-            let band = egui::Rect::from_min_max(egui::pos2(row_end.max(clip.left()), y), egui::pos2(clip.right(), y + rect.height()))
-                .intersect(clip);
+            // Wrapped: the caret's visual row only, painted over. The
+            // job-backed logical line would also wash the wrapped
+            // continuation rows the caret is not on.
+            let band = if settings.word_wrap {
+                egui::Rect::from_min_max(egui::pos2(clip.left(), y), egui::pos2(clip.right(), y + rect.height())).intersect(clip)
+            } else {
+                let row_end = output
+                    .galley
+                    .rows
+                    .iter()
+                    .find(|row| (row.pos.y - rect.min.y).abs() < 0.5)
+                    .map_or(clip.left(), |row| output.galley_pos.x + row.rect().max.x);
+                egui::Rect::from_min_max(egui::pos2(row_end.max(clip.left()), y), egui::pos2(clip.right(), y + rect.height()))
+                    .intersect(clip)
+            };
             if band.width() > 0.0 && band.height() >= 1.0 {
                 painter.rect_filled(band, 0.0, p.raised.gamma_multiply(0.13));
+            }
+        }
+    }
+    // The bracket pair's marks, over the glyphs: a mark split over
+    // wrapped rows is skipped, as it was in the job backgrounds.
+    if let Some(pair) = bracket {
+        for range in pair {
+            let rects = crate::ui::chat::range_rects(&output.galley, output.galley_pos, range.clone());
+            if rects.len() == 1 {
+                painter.rect_filled(rects[0].intersect(clip), 0.0, p.raised.gamma_multiply(0.55));
             }
         }
     }
