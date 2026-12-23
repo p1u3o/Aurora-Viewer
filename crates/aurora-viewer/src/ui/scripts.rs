@@ -129,6 +129,11 @@ pub struct Editor {
     status: String,
     status_tone: StatusTone,
     errors: Vec<String>,
+    /// This editor's own words for the output console, waiting to be
+    /// drained into the editors' store: (when, text, is an error, the
+    /// source line it names). Every `good` and `fail` word lands here
+    /// beside the strip it also sets.
+    output_pending: Vec<(std::time::SystemTime, String, bool, Option<usize>)>,
     compile_failed: bool,
     close_prompt: bool,
     close_after_save: bool,
@@ -154,16 +159,22 @@ impl Editor {
         self.tools.strip_put_away = None;
     }
 
-    /// A done word for the strip over the source.
+    /// A done word for the strip over the source, kept in the output
+    /// console too.
     fn good(&mut self, text: impl Into<String>) {
-        self.status = text.into();
+        let text = text.into();
+        self.output_pending.push((std::time::SystemTime::now(), text.clone(), false, None));
+        self.status = text;
         self.status_tone = StatusTone::Good;
         self.tools.strip_put_away = None;
     }
 
-    /// A failure for the strip over the source, replacing any ordinary word.
+    /// A failure for the strip over the source, replacing any ordinary
+    /// word, kept in the output console too.
     fn fail(&mut self, text: impl Into<String>) {
-        self.status = text.into();
+        let text = text.into();
+        self.output_pending.push((std::time::SystemTime::now(), text.clone(), true, None));
+        self.status = text;
         self.status_tone = StatusTone::Bad;
         self.tools.strip_put_away = None;
     }
@@ -302,6 +313,15 @@ pub struct Editors {
     /// The saves of scripts sent to the external editor, for the editor
     /// sync (`crate::editor_sync`), taken once a frame.
     compiled: Vec<Compiled>,
+    /// The output console's lines, oldest first: what scripts said and
+    /// what the editors themselves reported.
+    console_lines: std::collections::VecDeque<ConsoleEntry>,
+    /// How far the world's console store has been read; lines at or
+    /// before this moment are already here.
+    console_seen: Option<std::time::SystemTime>,
+    /// The console panel's own state (open, filter, scope), shared by
+    /// every editor window of this session.
+    console_panel: view::ConsolePanelState,
 }
 
 impl Default for Editors {
@@ -324,6 +344,9 @@ impl Default for Editors {
             backup_dir: None,
             backups: backup::Book::default(),
             compiled: Vec::new(),
+            console_lines: std::collections::VecDeque::new(),
+            console_seen: None,
+            console_panel: view::ConsolePanelState::default(),
         }
     }
 }
@@ -350,6 +373,44 @@ pub struct Compiled {
 
 /// Saves kept for the editor sync between two frames.
 const MAX_COMPILED: usize = 32;
+
+/// Lines the output console keeps: a chatty script cannot grow it
+/// without end.
+const CONSOLE_MAX: usize = 500;
+
+/// One line of the output console under the source: what a script
+/// said to its owner, a run-time error, or a word of the editor
+/// itself (a save, a compile result, a failure).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConsoleEntry {
+    pub time: std::time::SystemTime,
+    pub from: String,
+    pub text: String,
+    /// A run-time error, a compile error or a failure, drawn in the
+    /// error colour; the rest in the ordinary ink.
+    pub error: bool,
+    /// The open script the line belongs to or names, when there is
+    /// one: clicking the line shows that script.
+    pub target: Option<ScriptTarget>,
+    /// The source line the line names (a compiler error's), counted
+    /// as the source counts its lines for that editor.
+    pub line: Option<usize>,
+    /// The object that sent the line (the editor's own words carry
+    /// their script's object): the panel's "this object" scope keeps
+    /// only these.
+    pub object: Uuid,
+}
+
+/// The source line a compiler error names, from its leading "(123)"
+/// or "123:" shape; None when it does not start with one.
+fn error_line_of(text: &str) -> Option<usize> {
+    if let Some(rest) = text.strip_prefix('(') {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        return digits.parse().ok();
+    }
+    let end = text.find(':')?;
+    text[..end].trim().parse().ok()
+}
 
 struct PendingInclude {
     owner: ScriptTarget,
@@ -466,6 +527,33 @@ impl Editors {
         self.tabs_state.reveal = true;
         if let Some(e) = self.documents.iter_mut().find(|e| e.target == target) {
             e.tools.restore_scroll = true;
+        }
+    }
+
+    /// What a click in the output console asked for: empty the store,
+    /// or show the script a line names at the line it names (the line
+    /// counted as that editor counts its lines, so the caret lands
+    /// on it).
+    fn apply_console_pick(&mut self, ctx: &egui::Context, pick: Option<view::ConsolePick>) {
+        match pick {
+            Some(view::ConsolePick::Clear) => self.console_lines.clear(),
+            Some(view::ConsolePick::OpenAt(target, line)) => {
+                self.select_tab(target);
+                if let Some(line) = line
+                    && let Some(e) = self.documents.iter_mut().find(|e| e.target == target)
+                {
+                    let index = line.saturating_sub(e.first_line());
+                    let mut offset = 0usize;
+                    for row in e.source.lines().take(index) {
+                        offset += row.chars().count() + 1;
+                    }
+                    let offset = offset.min(e.source.chars().count());
+                    e.tools.scroll_to_cursor = true;
+                    let base = format!("script_editor_{}_{}", target.object, target.item);
+                    editing::select(ctx, egui::Id::unique((&base, "source_text")), offset..offset, true);
+                }
+            }
+            None => {}
         }
     }
 
@@ -1016,6 +1104,13 @@ impl Editors {
                 };
                 e.save();
             }
+            "console" => {
+                settings.preprocessor = true;
+                super::widgets::place_floater(ctx, WINDOW_ID, egui::pos2(140.0, 110.0), egui::Vec2::new(1000.0, 780.0));
+                super::widgets::expand_floater(ctx, WINDOW_ID);
+                e.source = "default\n{\n    state_entry()\n    {\n        llOwnerSay(\"Hello from the demo script\");\n        llSay(0, \"not an error\")\n    }\n}\n".into();
+                self.demo_console();
+            }
             "optimizations-preferences" => {
                 // Only the master switch: the page shows the profile's
                 // own pass choices, so the capture stops mutating them.
@@ -1037,6 +1132,54 @@ impl Editors {
             let id = egui::Id::unique((&id, "source_text"));
             editing::select(ctx, id, caret..caret, true);
         }
+    }
+
+    /// Opens the output console on the leading demo script with a
+    /// compile error of its own (the missing semicolon above it),
+    /// a line it says to its owner and a run-time error of another
+    /// object.
+    pub fn demo_console(&mut self) {
+        self.console_panel.open = true;
+        let Some(e) = self.demo_doc_ref() else { return };
+        let (target, name, object) = (e.target, e.name.clone(), e.target.object);
+        let now = std::time::SystemTime::now();
+        self.push_console(ConsoleEntry {
+            time: now,
+            from: name,
+            text: "(5, 9) Syntax error: missing semicolon".into(),
+            error: true,
+            target: Some(target),
+            line: Some(5),
+            object,
+        });
+        let line = |at, from: &str, text: &str, kind, source| crate::world::ChatLine {
+            time: at,
+            from: from.into(),
+            text: text.into(),
+            kind,
+            source,
+            origin: crate::world::Origin::Live,
+            blocked: false,
+            beyond_range: false,
+            speaker: Default::default(),
+            private_history: false,
+        };
+        let mut lines = std::collections::VecDeque::new();
+        lines.push_back(line(
+            now + std::time::Duration::from_secs(1),
+            "Demo object",
+            "Hello from the demo script",
+            crate::world::ChatKind::Object(aurora_net::ChatType::OwnerSay),
+            object,
+        ));
+        lines.push_back(line(
+            now + std::time::Duration::from_secs(2),
+            "Unrelated door",
+            "Script run-time error: MEMORY ALLOCATION FAILURE",
+            crate::world::ChatKind::Object(aurora_net::ChatType::Debug),
+            Uuid::from_u128(9_999),
+        ));
+        self.console_from(&lines);
     }
 
     pub fn demo_processed(&mut self, ctx: &egui::Context) {
@@ -1131,6 +1274,7 @@ impl Editors {
             .into(),
             status_tone: if can_read { StatusTone::Plain } else { StatusTone::Bad },
             errors: Vec::new(),
+            output_pending: Vec::new(),
             compile_failed: false,
             close_prompt: false,
             close_after_save: false,
@@ -1202,6 +1346,43 @@ impl Editors {
         }
     }
 
+    /// Adds one line to the output console, dropping the oldest when
+    /// the store is full.
+    fn push_console(&mut self, entry: ConsoleEntry) {
+        if self.console_lines.len() == CONSOLE_MAX {
+            self.console_lines.pop_front();
+        }
+        self.console_lines.push_back(entry);
+    }
+
+    /// Feeds the console from the world's kept script lines since the
+    /// last call: what objects said to their owner and their run-time
+    /// errors, whoever owns the object. A line from an open script's
+    /// object names that script, so clicking it shows the script.
+    /// Called once a frame by the app, before the editors draw.
+    pub fn console_from(&mut self, lines: &std::collections::VecDeque<crate::world::ChatLine>) {
+        for line in lines {
+            if self.console_seen.is_some_and(|seen| line.time <= seen) {
+                continue;
+            }
+            self.console_seen = Some(line.time);
+            let target = self
+                .documents
+                .iter()
+                .find(|e| !line.source.is_nil() && e.target.object == line.source)
+                .map(|e| e.target);
+            self.push_console(ConsoleEntry {
+                time: line.time,
+                from: line.from.clone(),
+                text: line.text.clone(),
+                error: matches!(line.kind, crate::world::ChatKind::Object(aurora_net::ChatType::Debug)),
+                target,
+                line: None,
+                object: line.source,
+            });
+        }
+    }
+
     pub fn saved(&mut self, request: Uuid, target: ScriptTarget, result: &Result<ScriptSaved, String>) -> bool {
         let Some(e) = self
             .documents
@@ -1250,6 +1431,12 @@ impl Editors {
                 } else {
                     (saved.errors.clone(), Vec::new())
                 };
+                // Each compile error is also a line of the console,
+                // naming its source line when it leads with one.
+                for text in &e.errors {
+                    e.output_pending
+                        .push((std::time::SystemTime::now(), text.clone(), true, error_line_of(text)));
+                }
                 if !saved.compiled {
                     e.fail(aurora_i18n::tr!("script-saved-compile-failed"));
                 } else if saved.checked {
@@ -1344,6 +1531,27 @@ impl Editors {
         }
         self.reap_closed(ctx);
         self.repair_selection();
+        // The editors' own words join the console store, each with
+        // its script as its target.
+        {
+            let mut drained: Vec<ConsoleEntry> = Vec::new();
+            for e in &mut self.documents {
+                for (time, text, error, line) in std::mem::take(&mut e.output_pending) {
+                    drained.push(ConsoleEntry {
+                        time,
+                        from: e.name.clone(),
+                        text,
+                        error,
+                        target: Some(e.target),
+                        line,
+                        object: e.target.object,
+                    });
+                }
+            }
+            for entry in drained {
+                self.push_console(entry);
+            }
+        }
         let mut raised: Vec<ScriptTarget> = Vec::new();
         let mut close_failed = false;
         for e in &mut self.documents {
@@ -1486,11 +1694,14 @@ impl Editors {
                 let tabs = &self.tab_infos;
                 let mut open = true;
                 let mut tab_pick = None;
+                let mut console_pick = None;
                 {
                     let documents = &mut self.documents;
                     let selected = &mut self.selected;
                     let tabs_state = &mut self.tabs_state;
                     let panels = &mut self.panels;
+                    let console_panel = &mut self.console_panel;
+                    let console_lines = &self.console_lines;
                     Floater::new(
                         WINDOW_ID,
                         title,
@@ -1501,7 +1712,7 @@ impl Editors {
                     .allow_partial_outside()
                     .rename_title(rename_name, can_rename)
                     .show(ctx, p, &mut open, |ui| {
-                        tab_pick = view::body(
+                        let (tab, console) = view::body(
                             ui,
                             p,
                             &mut documents[index],
@@ -1512,7 +1723,11 @@ impl Editors {
                             tabs,
                             selected,
                             tabs_state,
+                            console_panel,
+                            console_lines,
                         );
+                        tab_pick = tab;
+                        console_pick = console;
                     });
                 }
                 if let Some(name) = super::widgets::take_title_rename(ctx, WINDOW_ID) {
@@ -1529,6 +1744,7 @@ impl Editors {
                     Some(view::TabPick::Reorder { target, to }) => self.move_tab(target, to),
                     None => {}
                 }
+                self.apply_console_pick(ctx, console_pick);
                 if !open {
                     // The window's close cross: every unsaved tab is asked
                     // in turn (advance_window_close), clean ones close
@@ -1601,9 +1817,12 @@ impl Editors {
                 };
                 focus::claim(ctx, egui::LayerId::new(egui::Order::Middle, egui::Id::unique(&key)), source_id);
                 let mut open = true;
+                let mut console_pick = None;
                 {
                     let documents = &mut self.documents;
                     let panels = &mut self.panels;
+                    let console_panel = &mut self.console_panel;
+                    let console_lines = &self.console_lines;
                     let mut tabs_state = view::TabBarState::default();
                     Floater::new(
                         &key,
@@ -1615,7 +1834,7 @@ impl Editors {
                     .allow_partial_outside()
                     .rename_title(rename_name, can_rename)
                     .show(ctx, p, &mut open, |ui| {
-                        let _ = view::body(
+                        let (_, console) = view::body(
                             ui,
                             p,
                             &mut documents[index],
@@ -1626,9 +1845,13 @@ impl Editors {
                             &[],
                             &None,
                             &mut tabs_state,
+                            console_panel,
+                            console_lines,
                         );
+                        console_pick = console;
                     });
                 }
+                self.apply_console_pick(ctx, console_pick);
                 if let Some(name) = super::widgets::take_title_rename(ctx, &key) {
                     let e = &self.documents[index];
                     if e.can_edit && e.loaded && e.saving.is_none() && e.loading.is_none() && name != e.name {
@@ -4163,6 +4386,201 @@ print(\"bye\")"
         assert!(!e.closed);
         assert_eq!(e.errors, ["(1, 1) Syntax error"]);
         assert!(e.can_save());
+    }
+
+    #[test]
+    fn compile_errors_and_the_save_word_reach_the_console() {
+        let ctx = egui::Context::default();
+        let mut editors = Editors::default();
+        let mut settings = settings::ScriptSettings::default();
+        let target = target(1);
+        let request = editors.open(target, "Test".into(), true, true, 0).expect("load");
+        editors.loaded(request, target, Ok("original".into()));
+        editors.documents[0].source = "invalid source".into();
+        let Action::Save { request, .. } = editors.documents[0].save().expect("save script") else {
+            panic!("save action")
+        };
+        editors.saved(
+            request,
+            target,
+            &Ok(ScriptSaved {
+                asset: Uuid::from_u128(3),
+                compiled: false,
+                checked: true,
+                errors: vec!["(1, 1) Syntax error".into(), "2: Second error".into()],
+            }),
+        );
+        // The errors are queued for the console with their lines.
+        let pending: Vec<(&str, Option<usize>)> = editors.documents[0]
+            .output_pending
+            .iter()
+            .filter(|(_, _, _, line)| line.is_some())
+            .map(|(_, text, _, line)| (text.as_str(), *line))
+            .collect();
+        assert_eq!(pending, [("(1, 1) Syntax error", Some(1)), ("2: Second error", Some(2))]);
+        // After a frame they are in the store, target on them, beside
+        // the save's own failure word.
+        settle_settings(&ctx, &mut editors, &mut settings);
+        let texts: Vec<&str> = editors.console_lines.iter().map(|line| line.text.as_str()).collect();
+        assert!(texts.contains(&"(1, 1) Syntax error"), "the first error: {texts:?}");
+        assert!(texts.contains(&"2: Second error"), "the second error: {texts:?}");
+        assert!(
+            texts.iter().any(|t| t.contains("Compilation failed")),
+            "the save word too: {texts:?}"
+        );
+        let first = editors
+            .console_lines
+            .iter()
+            .find(|line| line.text == "(1, 1) Syntax error")
+            .expect("the first error in the console");
+        assert_eq!(first.target, Some(target));
+        assert_eq!(first.line, Some(1));
+        assert!(first.error);
+    }
+
+    #[test]
+    fn console_from_reads_each_world_line_once() {
+        let mut editors = Editors::default();
+        let door = ScriptTarget {
+            object: Uuid::from_u128(77),
+            item: Uuid::from_u128(5),
+        };
+        open_loaded(&mut editors, door, "Door", "default {}\n");
+        let other = Uuid::from_u128(78);
+        let now = std::time::SystemTime::now();
+        let line = |at: std::time::SystemTime, from: &str, text: &str, kind, source| crate::world::ChatLine {
+            time: at,
+            from: from.into(),
+            text: text.into(),
+            kind,
+            source,
+            origin: crate::world::Origin::Live,
+            blocked: false,
+            beyond_range: false,
+            speaker: Default::default(),
+            private_history: false,
+        };
+        let mut lines = std::collections::VecDeque::new();
+        lines.push_back(line(
+            now,
+            "Door",
+            "hello owner",
+            crate::world::ChatKind::Object(aurora_net::ChatType::OwnerSay),
+            door.object,
+        ));
+        lines.push_back(line(
+            now + std::time::Duration::from_secs(1),
+            "Other door",
+            "Script run-time error",
+            crate::world::ChatKind::Object(aurora_net::ChatType::Debug),
+            other,
+        ));
+        editors.console_from(&lines);
+        editors.console_from(&lines);
+        assert_eq!(editors.console_lines.len(), 2, "each line read once");
+        let first = &editors.console_lines[0];
+        assert_eq!(first.target, Some(door), "the door's line names its script");
+        assert!(!first.error);
+        let second = &editors.console_lines[1];
+        assert_eq!(second.object, other);
+        assert!(second.error, "a run-time error");
+        assert_eq!(second.target, None, "no open script of that object");
+    }
+
+    #[test]
+    fn console_splitter_drag_up_grows_the_console() {
+        let ctx = egui::Context::default();
+        let mut editors = Editors::default();
+        let mut settings = settings::ScriptSettings::default();
+        let target = target(1);
+        open_loaded(&mut editors, target, "Splitter", "default {}\n");
+        editors.console_panel.open = true;
+        settle_settings(&ctx, &mut editors, &mut settings);
+        settle_settings(&ctx, &mut editors, &mut settings);
+        let splitter = || {
+            ctx.read_response(source_id(target).with("script_console_splitter"))
+                .expect("the console splitter")
+                .rect
+        };
+        let rect = splitter();
+        assert!(
+            editors.console_panel.rect.is_some_and(|panel| panel.top() > rect.top()),
+            "the panel hangs below its handle"
+        );
+        fn drag_splitter(ctx: &egui::Context, editors: &mut Editors, settings: &mut settings::ScriptSettings, from: egui::Pos2, by: f32) {
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let to = from + egui::vec2(0.0, by);
+            frame_settings(
+                ctx,
+                editors,
+                settings,
+                vec![egui::Event::PointerMoved(from + egui::vec2(0.0, -3.0))],
+            );
+            frame_settings(ctx, editors, settings, vec![egui::Event::PointerMoved(from), button(from, true)]);
+            frame_settings(
+                ctx,
+                editors,
+                settings,
+                vec![egui::Event::PointerMoved(from + egui::vec2(0.0, by / 2.0))],
+            );
+            frame_settings(ctx, editors, settings, vec![egui::Event::PointerMoved(to)]);
+            frame_settings(ctx, editors, settings, vec![button(to, false)]);
+        }
+        let before = settings.console_height_px();
+        drag_splitter(&ctx, &mut editors, &mut settings, rect.center(), -40.0);
+        assert!(
+            settings.console_height_px() > before + 30.0,
+            "dragging up grew it: {before} -> {}",
+            settings.console_height_px()
+        );
+        let grown = settings.console_height_px();
+        settle_settings(&ctx, &mut editors, &mut settings);
+        drag_splitter(&ctx, &mut editors, &mut settings, splitter().center(), 30.0);
+        assert!(
+            settings.console_height_px() < grown - 20.0,
+            "dragging down shrank it: {grown} -> {}",
+            settings.console_height_px()
+        );
+    }
+
+    #[test]
+    fn opening_the_console_does_not_grow_the_window() {
+        // Opening the console takes its height out of the source:
+        // the window keeps its rect and the source its top, at
+        // every window height.
+        for size in [
+            Vec2::new(660.0, 520.0),
+            Vec2::new(660.0, 380.0),
+            Vec2::new(660.0, 300.0),
+            Vec2::new(660.0, 260.0),
+        ] {
+            let ctx = egui::Context::default();
+            let mut editors = Editors::default();
+            let mut settings = settings::ScriptSettings::default();
+            let target = target(41);
+            let source = (0..80).map(|n| format!("    llSay(0, \"line {n}\");\n")).collect::<String>();
+            open_loaded(&mut editors, target, "Console window", &source);
+            super::super::widgets::place_floater(&ctx, WINDOW_ID, egui::pos2(100.0, 100.0), size);
+            settle_settings(&ctx, &mut editors, &mut settings);
+            let win0 = ctx.memory(|m| m.area_rect(egui::Id::unique(WINDOW_ID))).expect("window closed");
+            let src0 = doc(&editors, target).tools.source_rect.expect("source closed");
+            editors.demo_console();
+            settle_settings(&ctx, &mut editors, &mut settings);
+            let win1 = ctx.memory(|m| m.area_rect(egui::Id::unique(WINDOW_ID))).expect("window open");
+            let src1 = doc(&editors, target).tools.source_rect.expect("source open");
+            assert_eq!(win1, win0, "opening the console grew the {size:?} window");
+            assert_eq!(
+                src1.top(),
+                src0.top(),
+                "opening the console moved the source in the {size:?} window"
+            );
+            assert!(src1.bottom() < src0.bottom(), "the console took its height from the source");
+        }
     }
 
     #[test]

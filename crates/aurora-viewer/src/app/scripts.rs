@@ -578,6 +578,11 @@ impl App {
                     }
                 }
             }
+            if mode == "console" {
+                // The console demo is about the editor: keep the
+                // inventory that opened it from covering it.
+                self.panels.inventory = false;
+            }
             if matches!(mode.as_str(), "tabs" | "tabs-overflow") {
                 // An inventory script, then a script of the plaza torus
                 // and of another object: all three take tabs in the one
@@ -699,6 +704,7 @@ impl App {
                     | "preprocessor-error"
                     | "optimizations"
                     | "optimizations-preferences"
+                    | "console"
             )
             && let Some(target) = self.script_editors.documents.first().map(|e| e.target)
         {

@@ -168,6 +168,9 @@ pub struct ScriptSettings {
     /// ExternalWebsocketForwardDebug: a followed script's run-time errors
     /// go to the editor.
     pub websocket_forward_debug: bool,
+    /// The output console's height in points, as dragged; 0 keeps the
+    /// default height.
+    pub console_height: u16,
 }
 
 /// ExternalWebsocketSyncPort's default.
@@ -221,6 +224,7 @@ impl Default for ScriptSettings {
             websocket_sync: false,
             websocket_port: WEBSOCKET_PORT,
             websocket_forward_debug: true,
+            console_height: 0,
         }
     }
 }
@@ -229,6 +233,16 @@ impl ScriptSettings {
     /// The tab width in columns, never below one.
     pub fn tab_width(&self) -> usize {
         self.tab_size.clamp(1, 8) as usize
+    }
+
+    /// The output console's height in points: the dragged one between
+    /// its limits, or the default until it is first dragged.
+    pub fn console_height_px(&self) -> f32 {
+        if self.console_height == 0 {
+            112.0
+        } else {
+            f32::from(self.console_height.clamp(48, 480))
+        }
     }
 
     /// The editor's font: the chosen family at the chosen size (8–32).
