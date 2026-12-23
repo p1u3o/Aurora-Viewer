@@ -11038,7 +11038,6 @@ script-tab-kind-object = Object
 script-tab-kind-name = { $name } · { $kind }
 script-single-window-mode = Single window mode
 script-console-title = Console
-script-console-empty = Nothing here yet. Compile results and what scripts say to their owner appear here.
 script-console-filter = Filter lines
 script-console-all = All objects
 script-console-this-object = This object

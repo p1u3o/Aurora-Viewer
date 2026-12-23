@@ -2636,9 +2636,9 @@ fn console_panel(
                         });
                     });
                     ui.add_space(4.0);
-                    if visible.is_empty() {
-                        ui.label(RichText::new(aurora_i18n::tr!("script-console-empty")).small().color(p.muted));
-                    } else {
+                    // No lines: the panel stays empty, at the
+                    // dragged height either way (see above).
+                    if !visible.is_empty() {
                         // The scroll area gets exactly the inner
                         // height the header leaves: sized from the
                         // allocated inner height, not from the

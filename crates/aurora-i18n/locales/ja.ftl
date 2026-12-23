@@ -10912,7 +10912,6 @@ script-tab-kind-object = オブジェクト
 script-tab-kind-name = { $name } · { $kind }
 script-single-window-mode = 単一ウィンドウモード
 script-console-title = コンソール
-script-console-empty = まだ何もありません。コンパイル結果とスクリプトから所有者へのメッセージがここに表示されます。
 script-console-filter = 行をフィルター
 script-console-all = すべてのオブジェクト
 script-console-this-object = このオブジェクト
