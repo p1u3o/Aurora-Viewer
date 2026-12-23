@@ -130,6 +130,23 @@ fn long_script_source() -> String {
     source
 }
 
+/// A script of roughly half a megabyte, for the editor latency
+/// measurement (`AURORA_DEMO_SCRIPTS=large`, with `large-no-aids` and
+/// `large-no-wrap` shapes; see `AURORA_EDITOR_TIMING` in
+/// docs/TESTING.md).
+fn large_script_source() -> String {
+    let mut source = String::from(
+        "integer counter = 0;\n\ndefault {\n    state_entry() {\n        llSetTimerEvent(1.0);\n        llSay(0, \"large demo script\");\n    }\n",
+    );
+    for step in 0..1500 {
+        source.push_str(&format!(
+            "    step_{step}(integer value_{step}) {{\n        integer local_{step} = value_{step} * {step};\n        string label_{step} = \"step {step}\";\n        if (local_{step} > 0 && label_{step} != \"\") {{\n            counter += local_{step};\n            llSay(PUBLIC_CHANNEL, label_{step} + \": \" + (string)counter);\n        }}\n        llSetTimerEvent(0.5);\n    }}\n"
+        ));
+    }
+    source.push_str("}\n");
+    source
+}
+
 const COMPLETION_DEMO_SOURCE: &str = r#"integer count = 0;
 string greet(string who) { return "Bonjour, " + who; }
 
@@ -332,6 +349,23 @@ impl App {
                 modifiers: egui::Modifiers::NONE,
             });
         }
+        // The latency measurement shapes type into the large script:
+        // alternating insert/backspace at the caret (the document
+        // start), so every frame in the window re-lexes, re-layouts
+        // and re-indexes the whole text, as a keystroke does.
+        if matches!(mode.as_str(), "large" | "large-no-aids" | "large-no-wrap") && (400..520).contains(&self.frame_count) {
+            if self.frame_count.is_multiple_of(2) {
+                raw.events.push(egui::Event::Text("x".into()));
+            } else {
+                raw.events.push(egui::Event::Key {
+                    key: egui::Key::Backspace,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+        }
         if self.frame_count == 321 && matches!(mode.as_str(), "indent" | "object-indent") {
             raw.events.push(egui::Event::Key {
                 key: egui::Key::Enter,
@@ -379,12 +413,29 @@ impl App {
                 | "snippet"
                 | "aids"
                 | "long"
+                | "large"
+                | "large-no-aids"
+                | "large-no-wrap"
                 | "slua"
         );
         if self.frame_count == 280 {
             self.panels.perf = false;
             if matches!(mode.as_str(), "word-wrap" | "no-word-wrap" | "word-wrap-preferences") {
                 self.settings.script_editor.word_wrap = mode != "no-word-wrap";
+            }
+            if mode == "large-no-wrap" {
+                self.settings.script_editor.word_wrap = false;
+            }
+            if mode == "large-no-aids" {
+                // The latency comparison shape: every reading aid off,
+                // word wrap left as the user's setting has it. Demo
+                // settings only (the demo profile's own settings).
+                let s = &mut self.settings.script_editor;
+                s.completion_popup = false;
+                s.highlight_word = false;
+                s.highlight_current_line = false;
+                s.param_pills = false;
+                s.minimap = false;
             }
             if matches!(mode.as_str(), "colors" | "color-picker" | "color-accept" | "color-cancel") {
                 self.world.notifications.list.clear();
@@ -450,6 +501,8 @@ impl App {
                         WORD_WRAP_DEMO_SOURCE.to_owned()
                     } else if matches!(mode.as_str(), "completion" | "snippet" | "aids") {
                         COMPLETION_DEMO_SOURCE.to_owned()
+                    } else if matches!(mode.as_str(), "large" | "large-no-aids" | "large-no-wrap") {
+                        large_script_source()
                     } else if mode == "long" {
                         long_script_source()
                     } else if mode == "slua" {

@@ -33,8 +33,29 @@ use egui::{Id, RichText, Vec2};
 /// experience picker and Save all stand this tall.
 const TOOLBAR_BUTTON: f32 = 24.0;
 
+/// Per-phase editor timings for `AURORA_EDITOR_TIMING=1` (see
+/// docs/TESTING.md): summed over `source()` frames and logged (then
+/// reset) every 60 frames, so a typing burst in a demo scenario
+/// shows what each keystroke frame spends where.
+#[derive(Default)]
+pub(super) struct EditorTiming {
+    layout: std::time::Duration,
+    post: std::time::Duration,
+    paint: std::time::Duration,
+    layout_calls: u32,
+    frames: u32,
+    edits: u32,
+}
+
+/// Whether the editor phase timings are collected.
+fn editor_timing_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("AURORA_EDITOR_TIMING").is_some())
+}
+
 #[derive(Default)]
 pub(super) struct Tools {
+    pub timing: EditorTiming,
     pub focus_start: bool,
     pub body_top: f32,
     pub search_slot: Option<egui::Ui>,
@@ -2290,6 +2311,7 @@ fn source(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, id: Id, settings: &Scr
                                         // surrender or move its focus before they are taken.
                                         let capture_keys = e.tools.popup.is_some() || e.tools.snippet.is_some();
                                         let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap: f32| {
+                                            let layout_t0 = editor_timing_on().then(std::time::Instant::now);
                                             let aids_on = e.loaded && !ui.is_sizing_pass();
                                             let mut build_job = |source_text: &str| {
                                                 let mut job = e.highlighter.custom(
@@ -2399,6 +2421,10 @@ fn source(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, id: Id, settings: &Scr
                                                 paint_job_backgrounds(&mut job, source_text, caret, lua, settings, p, None, line_range.as_ref());
                                                 galley = ui.fonts_mut(|f| f.layout_job(job));
                                             }
+                                            if let Some(t0) = layout_t0 {
+                                                e.tools.timing.layout += t0.elapsed();
+                                                e.tools.timing.layout_calls += 1;
+                                            }
                                             galley
                                         };
                                         let mut show = |ui: &mut egui::Ui, buffer: &mut dyn egui::TextBuffer| {
@@ -2440,6 +2466,7 @@ fn source(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, id: Id, settings: &Scr
                                         // and (re)opens the list for the word being typed.
                                         let source_changed = e.source != e.tools.prev_source;
                                         let began = snippet_began || accepted_candidate.is_some();
+                                        let post_t0 = editor_timing_on().then(std::time::Instant::now);
                                         if editable && !ui.is_sizing_pass() {
                                             let caret_now = output.cursor_range.map(|range| range.primary.index.0);
                                             if settings.completion_popup {
@@ -2550,6 +2577,13 @@ fn source(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, id: Id, settings: &Scr
                                                 e.tools.popup = None;
                                             }
                                         }
+                                        if let Some(t0) = post_t0 {
+                                            e.tools.timing.post += t0.elapsed();
+                                            if source_changed {
+                                                e.tools.timing.edits += 1;
+                                            }
+                                        }
+                                        let paint_t0 = editor_timing_on().then(std::time::Instant::now);
                                         if e.loaded && !ui.is_sizing_pass() {
                                             paint_aids(
                                                 ui,
@@ -2779,6 +2813,24 @@ fn source(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, id: Id, settings: &Scr
                                             e.tools.prev_selection = first.index.0..last.index.0;
                                             e.tools.prev_caret = range.primary.index.0;
                                         }
+                                        if let Some(t0) = paint_t0 {
+                                            e.tools.timing.paint += t0.elapsed();
+                                            e.tools.timing.frames += 1;
+                                            if e.tools.timing.frames >= 60 {
+                                                let t = std::mem::take(&mut e.tools.timing);
+                                                let per = |d: std::time::Duration| d.as_secs_f64() * 1000.0 / f64::from(t.frames);
+                                                log::info!(
+                                                    "editor timing at frame {}: {} frames, {} layouts, {} edits: layout {:.3} ms, post-edit {:.3} ms, paint {:.3} ms per frame",
+                                                    ui.ctx().cumulative_frame_nr_for(egui::ViewportId::ROOT),
+                                                    t.frames,
+                                                    t.layout_calls,
+                                                    t.edits,
+                                                    per(t.layout),
+                                                    per(t.post),
+                                                    per(t.paint)
+                                                );
+                                            }
+                                        }
                                     });
                                 })
                         })
@@ -2786,7 +2838,11 @@ fn source(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, id: Id, settings: &Scr
                     if map_width > 0.0
                         && let Some(galley) = galley
                     {
+                        let minimap_t0 = editor_timing_on().then(std::time::Instant::now);
                         minimap(ui, p, e, id, settings, &galley, &scroll_output, map_width);
+                        if let Some(t0) = minimap_t0 {
+                            e.tools.timing.paint += t0.elapsed();
+                        }
                     }
                     let drawn_offset = scroll_output.state.unclamped_offset();
                     if id != base_id {
