@@ -2347,13 +2347,10 @@ fn console_panel(
                                             crate::ui::colors::script_error_color(),
                                         );
                                     }
-                                    // An error row's content starts
-                                    // past its bar, not under it.
-                                    let content_rect = if entry.error {
-                                        egui::Rect::from_min_max(egui::pos2(rect.left() + 8.0, rect.top()), rect.max)
-                                    } else {
-                                        rect
-                                    };
+                                    // Every row's content starts past
+                                    // the error bar's gutter, bar or
+                                    // not, so the times line up.
+                                    let content_rect = egui::Rect::from_min_max(egui::pos2(rect.left() + 8.0, rect.top()), rect.max);
                                     let mut child = ui.new_child(
                                         egui::UiBuilder::new()
                                             .id_salt(("script_console_row", index))
@@ -3850,6 +3847,12 @@ fn minimap<R>(
             );
         }
     }
+    // Where the Source/Preprocessed chooser rides over the foot
+    // (see `source_tabs_overlay`), dissolve the map into the source
+    // instead of running its bars under the words.
+    if settings.preprocessor || e.tools.has_processed || e.tools.processed {
+        minimap_foot_fade(&painter, &rect, settings.color(ColorRole::Background, p));
+    }
     if (response.clicked() || response.dragged())
         && let Some(pos) = response.interact_pointer_pos()
     {
@@ -3895,6 +3898,58 @@ fn minimap<R>(
             e.tools.scroll_to_cursor = true;
             ui.ctx().request_repaint();
         }
+    }
+}
+
+/// How far the minimap's foot has dissolved at `t` of the way down
+/// its fade (0 at the top, 1 at the bottom): smoothstep, so the
+/// dissolve starts and lands gently.
+fn minimap_fade_alpha(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Dissolve the minimap's foot into the source background `bg`: a
+/// smooth-striped fade over the last points, then solid source, so
+/// nothing of the map runs under the Source/Preprocessed chooser
+/// over the bottom-right corner. Painted over the bars (the painter
+/// is clipped to the map), in the source's own colour.
+fn minimap_foot_fade(painter: &egui::Painter, rect: &egui::Rect, bg: egui::Color32) {
+    // Clear of the chooser's band (its top sits 24pt above the
+    // source's bottom edge, the map's foot a little above that):
+    // the fade lands 20pt above the foot and the rest is solid.
+    let fade_bottom = (rect.bottom() - 20.0).max(rect.top());
+    let fade_top = (fade_bottom - 44.0).max(rect.top());
+    const STRIPS: usize = 16;
+    for i in 0..STRIPS {
+        let t0 = i as f32 / STRIPS as f32;
+        let t1 = (i + 1) as f32 / STRIPS as f32;
+        let y0 = fade_top + (fade_bottom - fade_top) * t0;
+        let y1 = fade_top + (fade_bottom - fade_top) * t1;
+        let alpha = (minimap_fade_alpha((t0 + t1) * 0.5) * 255.0).round();
+        painter.rect_filled(
+            egui::Rect::from_min_max(egui::pos2(rect.left(), y0), egui::pos2(rect.right(), y1 + 1.0)),
+            0.0,
+            egui::Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), alpha as u8),
+        );
+    }
+    if fade_bottom < rect.bottom() {
+        painter.rect_filled(egui::Rect::from_min_max(egui::pos2(rect.left(), fade_bottom), rect.max), 0.0, bg);
+    }
+}
+
+#[test]
+fn minimap_fade_alpha_lands_smoothly() {
+    assert_eq!(minimap_fade_alpha(-1.0), 0.0);
+    assert_eq!(minimap_fade_alpha(0.0), 0.0);
+    assert_eq!(minimap_fade_alpha(1.0), 1.0);
+    assert_eq!(minimap_fade_alpha(2.0), 1.0);
+    assert!((minimap_fade_alpha(0.5) - 0.5).abs() < f32::EPSILON);
+    let mut prev = 0.0;
+    for i in 1..=10 {
+        let a = minimap_fade_alpha(i as f32 / 10.0);
+        assert!(a > prev, "fade must keep dissolving downward: {a} after {prev}");
+        prev = a;
     }
 }
 
