@@ -2308,13 +2308,20 @@ fn console_panel(
                                             crate::ui::colors::script_error_color(),
                                         );
                                     }
+                                    // An error row's content starts
+                                    // past its bar, not under it.
+                                    let content_rect = if entry.error {
+                                        egui::Rect::from_min_max(egui::pos2(rect.left() + 4.0, rect.top()), rect.max)
+                                    } else {
+                                        rect
+                                    };
                                     let mut child = ui.new_child(
                                         egui::UiBuilder::new()
                                             .id_salt(("script_console_row", index))
-                                            .max_rect(rect)
+                                            .max_rect(content_rect)
                                             .layout(egui::Layout::left_to_right(egui::Align::Center)),
                                     );
-                                    child.set_width(rect.width());
+                                    child.set_width(content_rect.width());
                                     child.scope(|ui| {
                                         ui.set_min_width(54.0);
                                         ui.set_max_width(54.0);
