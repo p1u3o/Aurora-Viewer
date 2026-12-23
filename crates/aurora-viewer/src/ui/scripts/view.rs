@@ -468,14 +468,22 @@ pub(super) fn body(
     // over the source's bottom-right corner (see
     // source_tabs_overlay), so it reserves nothing.
     let row_reserved = if console.open { CONSOLE_HANDLE_H } else { 0.0 };
-    let max_console = (ui.available_height() - footer_height - row_reserved - ui.spacing().item_spacing.y - 8.0 - 72.0).max(48.0);
+    // With the console open the panel nests flush into the status
+    // bar (no layout spacing between them, see below), so its
+    // height reserves no trailing spacing either.
+    let spacing_y = ui.spacing().item_spacing.y;
+    let tail_spacing = if console.open { 0.0 } else { spacing_y };
+    let max_console = (ui.available_height() - footer_height - row_reserved - tail_spacing - 8.0 - 72.0).max(48.0);
     let console_reserved = if console.open {
         settings.console_height_px().min(max_console)
     } else {
         0.0
     };
-    let height = (ui.available_height() - footer_height - row_reserved - console_reserved - ui.spacing().item_spacing.y - 8.0)
-        .max(if console.open { 72.0 } else { 120.0 });
+    let height = (ui.available_height() - footer_height - row_reserved - console_reserved - tail_spacing - 8.0).max(if console.open {
+        72.0
+    } else {
+        120.0
+    });
     source(ui, p, e, id, settings, height, &prefs.search);
     // Over the source's top, below the toolbar: painting it last over the
     // source frame leaves its layout, scroll and caret where they were.
@@ -485,7 +493,11 @@ pub(super) fn body(
     if console.open {
         console_pick = console_panel(ui, p, e, id, settings, actions, console, console_lines, max_console);
     }
+    if console.open {
+        ui.spacing_mut().item_spacing.y = 0.0;
+    }
     let footer = ui.scope(|ui| footer(ui, p, e, id, settings, actions, &mut console.open));
+    ui.spacing_mut().item_spacing.y = spacing_y;
     if (e.tools.footer_height - footer.response.rect.height()).abs() > 0.5 {
         e.tools.footer_height = footer.response.rect.height();
         ctx.request_repaint();
@@ -924,7 +936,7 @@ fn source_tabs(ui: &mut egui::Ui, p: &Palette, e: &mut Editor) {
 /// Height of the document tab bar over the editor toolbar.
 const DOCUMENT_TAB_H: f32 = 30.0;
 /// Height of the output console's drag handle on its top edge.
-const CONSOLE_HANDLE_H: f32 = 6.0;
+const CONSOLE_HANDLE_H: f32 = 14.0;
 const DOCUMENT_TAB_GAP: f32 = 4.0;
 /// The widest script name a tab measures whole; longer names truncate
 /// (the full name stays on the tab's hover text).
@@ -1984,10 +1996,21 @@ fn status_bar(
     actions: &mut Vec<Action>,
     console_open: &mut bool,
 ) {
+    // With the console open the bar carries it: square top corners
+    // meet the panel's sides, its top stroke closes the panel.
+    let radius = if *console_open {
+        egui::CornerRadius {
+            nw: 0,
+            ne: 0,
+            ..ui.visuals().widgets.inactive.corner_radius
+        }
+    } else {
+        ui.visuals().widgets.inactive.corner_radius
+    };
     egui::Frame::new()
         .fill(p.bar)
         .stroke(surface_stroke(p))
-        .corner_radius(ui.visuals().widgets.inactive.corner_radius)
+        .corner_radius(radius)
         .inner_margin(egui::Margin::symmetric(7, 1))
         .show(ui, |ui| {
             ui.add_space(1.0);
@@ -2200,11 +2223,15 @@ fn console_panel(
     let mut pick = None;
     let panel_h = settings.console_height_px().min(max_h);
     ui.spacing_mut().item_spacing.y = 0.0;
-    // No frame of its own: the panel docks flush under the handle
-    // with one hairline on its top edge (painted below), rather
-    // than a second bordered card inside the editor.
+    // The panel docks flush under the handle and nests into the
+    // status bar below: top and side strokes at the bar's own
+    // width, square corners, and the bottom segment covered back
+    // over below so the bar's top stroke closes it (as the
+    // source's top stroke closes a tab).
     let framed = egui::Frame::new()
         .fill(settings.color(ColorRole::Background, p))
+        .stroke(surface_stroke(p))
+        .corner_radius(egui::CornerRadius::ZERO)
         .inner_margin(egui::Margin::symmetric(8, 6))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = spacing_y;
@@ -2218,9 +2245,10 @@ fn console_panel(
                 |ui| {
                     ui.set_width(ui.available_width());
                     // The scope and filter controls show only while
-                    // the pointer rests on the header, once opened,
-                    // or while a filter is typed: collapsed, the
-                    // header is just the title and one Filter button.
+                    // the pointer rests on the header, once opened
+                    // from the filter icon at the header's right, or
+                    // while a filter is typed: collapsed, the header
+                    // is just the title and that icon.
                     let show_controls = state.filter_open
                         || !state.filter.trim().is_empty()
                         || state
@@ -2243,8 +2271,6 @@ fn console_panel(
                                     .hint_text(aurora_i18n::tr!("script-console-filter"))
                                     .desired_width(150.0),
                             );
-                        } else if flat_button(ui, p, aurora_i18n::tr!("script-console-filter")).clicked() {
-                            state.filter_open = true;
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if bare_icon_button(ui, p, "x", aurora_i18n::tr!("common-close"), true, false, 20.0) {
@@ -2279,6 +2305,17 @@ fn console_panel(
                             ) {
                                 pick = Some(ConsolePick::Clear);
                             }
+                            if bare_icon_button(
+                                ui,
+                                p,
+                                "filter-filled",
+                                aurora_i18n::tr!("script-console-filter"),
+                                true,
+                                state.filter_open || !state.filter.trim().is_empty(),
+                                20.0,
+                            ) {
+                                state.filter_open = !state.filter_open;
+                            }
                         });
                     });
                     state.header_rect = Some(header.response.rect);
@@ -2311,7 +2348,7 @@ fn console_panel(
                                     // An error row's content starts
                                     // past its bar, not under it.
                                     let content_rect = if entry.error {
-                                        egui::Rect::from_min_max(egui::pos2(rect.left() + 4.0, rect.top()), rect.max)
+                                        egui::Rect::from_min_max(egui::pos2(rect.left() + 8.0, rect.top()), rect.max)
                                     } else {
                                         rect
                                     };
@@ -2356,7 +2393,10 @@ fn console_panel(
         });
     ui.spacing_mut().item_spacing.y = spacing_y;
     let panel_rect = framed.response.rect;
-    ui.painter().hline(panel_rect.x_range(), panel_rect.top(), surface_stroke(p));
+    let stroke_w = surface_stroke(p).width;
+    let cover = egui::Rect::from_min_max(egui::pos2(panel_rect.left(), panel_rect.bottom() - stroke_w), panel_rect.max);
+    ui.painter()
+        .rect_filled(cover, egui::CornerRadius::ZERO, settings.color(ColorRole::Background, p));
     state.rect = Some(panel_rect);
     pick
 }
