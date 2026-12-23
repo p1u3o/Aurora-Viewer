@@ -406,6 +406,7 @@ impl App {
                     | "object-running"
                     | "tabs"
                     | "tabs-overflow"
+                    | "console"
             ) {
                 crate::world::inventory::demo::seed(&mut self.world.inventory, self.world.agent_id);
                 let item = Uuid::from_u128(8102);
@@ -640,6 +641,7 @@ impl App {
                     | "preprocessor-error"
                     | "optimizations"
                     | "optimizations-preferences"
+                    | "console"
             )
             && let Some(target) = self.script_editors.documents.first().map(|e| e.target)
         {
