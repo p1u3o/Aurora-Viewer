@@ -451,7 +451,7 @@ pub(super) fn body(
     let tab_pick = if tabs.is_empty() {
         None
     } else {
-        document_tabs(ui, p, tabs, selected, tabs_state, e.tools.source_rect.map(|r| r.top()), panel_fill)
+        document_tabs(ui, p, tabs, selected, tabs_state, panel_fill)
     };
     // Measure the actual controls: the tabs and diagnostics.
     // Repaint after a width/status change, without replaying
@@ -630,6 +630,13 @@ fn compile_target(ui: &mut egui::Ui, p: &Palette, e: &mut Editor) {
 /// header and status bar icons share it, so neither reads as a row
 /// of dark squares.
 fn bare_icon_button(ui: &mut egui::Ui, p: &Palette, icon: &str, tip: &str, enabled: bool, pressed: bool, side: f32) -> bool {
+    let resp = bare_icon_button_resp(ui, p, icon, tip, enabled, pressed, side);
+    enabled && resp.clicked()
+}
+
+/// [`bare_icon_button`] as a response, for a widget anchored on the
+/// button (the console's filter popup).
+fn bare_icon_button_resp(ui: &mut egui::Ui, p: &Palette, icon: &str, tip: &str, enabled: bool, pressed: bool, side: f32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), if enabled { egui::Sense::click() } else { egui::Sense::hover() });
     let hot = enabled && resp.hovered();
     let radius = ui.visuals().widgets.inactive.corner_radius;
@@ -666,9 +673,7 @@ fn bare_icon_button(ui: &mut egui::Ui, p: &Palette, icon: &str, tip: &str, enabl
             );
         }
     }
-    let clicked = enabled && resp.clicked();
-    resp.on_hover_text(tip);
-    clicked
+    resp.on_hover_text(tip)
 }
 
 /// Save as a compact flat button: the shared face at 12pt with the
@@ -984,12 +989,9 @@ pub(super) struct ConsolePanelState {
     pub(super) open: bool,
     pub(super) all: bool,
     pub(super) filter: String,
-    /// The filter field was opened from its collapsed button and
-    /// stays open (a non-empty filter also keeps it open).
+    /// The filter popup below its icon is open; closing it clears
+    /// the filter.
     pub(super) filter_open: bool,
-    /// The header row as last drawn, to reveal the filter and scope
-    /// controls only while the pointer rests on it.
-    pub(super) header_rect: Option<egui::Rect>,
     pub(super) rect: Option<egui::Rect>,
 }
 
@@ -1000,7 +1002,6 @@ impl Default for ConsolePanelState {
             all: true,
             filter: String::new(),
             filter_open: false,
-            header_rect: None,
             rect: None,
         }
     }
@@ -1152,7 +1153,6 @@ pub(super) fn document_tabs(
     tabs: &[TabInfo],
     selected: &Option<aurora_net::scripts::ScriptTarget>,
     state: &mut TabBarState,
-    source_top: Option<f32>,
     panel_fill: egui::Color32,
 ) -> Option<TabPick> {
     state.rects.clear();
@@ -1233,17 +1233,15 @@ pub(super) fn document_tabs(
     // Tabs paint and take clicks only in the reserved viewport: the
     // chevrons at the bar's right end own the rest of the track.
     // The selected tab's face runs from the strip down to the source
-    // panel's top edge, joining them: last frame's measured top when
-    // the layout is steady, the layout gap below the bar before that.
-    // One stroke width past the panel's top edge: the tab's border
-    // is stroked inside its rect, so ending the rect on that edge
+    // panel's top edge, joining them: the layout gap below the bar,
+    // known this frame (a previous frame's measured top lags a
+    // dragged window by a frame and the tabs shake), plus one
+    // stroke width past the panel's top edge: the tab's border is
+    // stroked inside its rect, so ending the rect on that edge
     // leaves the side borders a hair above the panel's top line.
     // The panel paints over the extra width (same fill, its own top
     // line across), leaving the sides meeting the line cleanly.
-    let attach_bottom = source_top
-        .filter(|&t| t >= bar.bottom() && t < bar.bottom() + 64.0)
-        .unwrap_or_else(|| bar.bottom() + ui.spacing().item_spacing.y)
-        + surface_stroke(p).width;
+    let attach_bottom = bar.bottom() + ui.spacing().item_spacing.y + surface_stroke(p).width;
     let view_rect = if chevrons {
         egui::Rect::from_min_max(
             bar.min,
@@ -2050,10 +2048,6 @@ fn status_bar(
                     // Hairlines between the groups; one size and one
                     // colour for everything the bar says.
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // The far-right hairline, mirroring the
-                        // far-left toggle's: drawn first here (right
-                        // to left), so it lands at the bar's edge.
-                        bar_separator(ui, p);
                         // The output console's toggle, far right with
                         // the other view toggles: it folds the panel
                         // under the source away or back.
@@ -2095,9 +2089,9 @@ fn status_bar(
                             settings.word_wrap = !settings.word_wrap;
                             actions.push(Action::SettingsChanged);
                         }
-                        if has_state {
-                            bar_separator(ui, p);
-                        }
+                        // The hairline left of the wrap toggle,
+                        // always drawn (the state group may be absent).
+                        bar_separator(ui, p);
                         // Whether it runs, right of the runtime picker:
                         // placed before it here (right to left), with a
                         // hairline between them when either is drawn.
@@ -2248,34 +2242,12 @@ fn console_panel(
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     ui.set_width(ui.available_width());
-                    // The scope and filter controls show only while
-                    // the pointer rests on the header, once opened
-                    // from the filter icon at the header's right, or
-                    // while a filter is typed: collapsed, the header
-                    // is just the title and that icon.
-                    let show_controls = state.filter_open
-                        || !state.filter.trim().is_empty()
-                        || state
-                            .header_rect
-                            .is_some_and(|rect| ui.input(|i| i.pointer.interact_pos()).is_some_and(|pos| rect.contains(pos)));
-                    let header = ui.horizontal(|ui| {
+                    // The header is just the title and its icons:
+                    // the filter field lives in a popup under the
+                    // filter icon (closing it clears the filter),
+                    // and the scope is the icon beside that one.
+                    ui.horizontal(|ui| {
                         ui.label(RichText::new(aurora_i18n::tr!("script-console-title")).small().strong());
-                        if show_controls {
-                            let scope = if state.all {
-                                aurora_i18n::tr!("script-console-all")
-                            } else {
-                                aurora_i18n::tr!("script-console-this-object")
-                            };
-                            if flat_button(ui, p, scope).clicked() {
-                                state.all = !state.all;
-                            }
-                            ui.add(
-                                egui::TextEdit::singleline(&mut state.filter)
-                                    .frame(egui::Frame::NONE)
-                                    .hint_text(aurora_i18n::tr!("script-console-filter"))
-                                    .desired_width(150.0),
-                            );
-                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if bare_icon_button(ui, p, "x", aurora_i18n::tr!("common-close"), true, false, 20.0) {
                                 state.open = false;
@@ -2309,20 +2281,46 @@ fn console_panel(
                             ) {
                                 pick = Some(ConsolePick::Clear);
                             }
-                            if bare_icon_button(
+                            let filter_resp = bare_icon_button_resp(
                                 ui,
                                 p,
                                 "filter-filled",
                                 aurora_i18n::tr!("script-console-filter"),
                                 true,
-                                state.filter_open || !state.filter.trim().is_empty(),
+                                state.filter_open,
                                 20.0,
-                            ) {
-                                state.filter_open = !state.filter_open;
+                            );
+                            let was_open = state.filter_open;
+                            let open_now = menu::dropdown_placed(
+                                &filter_resp,
+                                p,
+                                egui::PopupCloseBehavior::CloseOnClickOutside,
+                                Some((egui::RectAlign::BOTTOM_END, 4.0)),
+                                |ui| {
+                                    ui.set_width(220.0);
+                                    let edit = ui.add(
+                                        egui::TextEdit::singleline(&mut state.filter)
+                                            .frame(egui::Frame::NONE)
+                                            .hint_text(aurora_i18n::tr!("script-console-filter"))
+                                            .desired_width(208.0),
+                                    );
+                                    edit.request_focus();
+                                },
+                            );
+                            if was_open && !open_now {
+                                state.filter.clear();
+                            }
+                            state.filter_open = open_now;
+                            let (scope_icon, scope_tip) = if state.all {
+                                ("globe-filled", aurora_i18n::tr!("script-console-this-object"))
+                            } else {
+                                ("cube", aurora_i18n::tr!("script-console-all"))
+                            };
+                            if bare_icon_button(ui, p, scope_icon, scope_tip, true, !state.all, 20.0) {
+                                state.all = !state.all;
                             }
                         });
                     });
-                    state.header_rect = Some(header.response.rect);
                     ui.add_space(4.0);
                     if visible.is_empty() {
                         ui.label(RichText::new(aurora_i18n::tr!("script-console-empty")).small().color(p.muted));
