@@ -56,6 +56,13 @@ fn editor_timing_on() -> bool {
 #[derive(Default)]
 pub(super) struct Tools {
     pub timing: EditorTiming,
+    /// Tab stops by source (and tab width), rebuilt only on change:
+    /// scanning the whole text on every layouter call cost a pass
+    /// per frame even with no tabs in the file.
+    tab_stops: Option<(String, usize, std::collections::HashMap<usize, usize>)>,
+    /// The change-bars region by (baseline, shown) pair, for the
+    /// same reason: diffing two whole texts per frame.
+    changed_cache: Option<(String, String, Option<std::ops::Range<usize>>)>,
     pub focus_start: bool,
     pub body_top: f32,
     pub search_slot: Option<egui::Ui>,
@@ -2362,7 +2369,7 @@ fn source(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, id: Id, settings: &Scr
                                                 }
                                                 e.folding.sync(source_text);
                                                 e.folding.layout(&mut job);
-                                                split_tab_stops(&mut job, source_text, settings.tab_width());
+                                                split_tab_stops(&mut job, source_text, settings.tab_width(), &mut e.tools.tab_stops);
                                                 let bracket = if aids_on && settings.highlight_bracket {
                                                     let caret = editing::cursor(ui.ctx(), id).primary.index.0;
                                                     let tokens = &cached_document(
@@ -2674,7 +2681,18 @@ fn source(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, id: Id, settings: &Scr
                                             ui.scroll_to_rect(rect, Some(egui::Align::Center));
                                         }
                                         let changed_now = if settings.change_bars && e.loaded && !e.tools.processed {
-                                            super::completion::changed_region(&e.baseline, &e.source)
+                                            // Diffing both whole texts per frame: reuse
+                                            // the region while neither text moved.
+                                            let fresh = e
+                                                .tools
+                                                .changed_cache
+                                                .as_ref()
+                                                .is_some_and(|(base, shown, _)| base == &e.baseline && shown == &e.source);
+                                            if !fresh {
+                                                let region = super::completion::changed_region(&e.baseline, &e.source);
+                                                e.tools.changed_cache = Some((e.baseline.clone(), e.source.clone(), region));
+                                            }
+                                            e.tools.changed_cache.as_ref().expect("just stored").2.clone()
                                         } else {
                                             None
                                         };
@@ -3090,21 +3108,32 @@ fn caret_row_range(galley: &egui::Galley, source: &str, caret: usize) -> Option<
 /// advance is that tab's next stop, so the laid-out source uses the
 /// same next-stop columns as the minimap, guides and preview, at any
 /// tab size. Source bytes and caret indices are untouched.
-fn split_tab_stops(job: &mut egui::text::LayoutJob, source: &str, tab: usize) {
+fn split_tab_stops(
+    job: &mut egui::text::LayoutJob,
+    source: &str,
+    tab: usize,
+    cache: &mut Option<(String, usize, std::collections::HashMap<usize, usize>)>,
+) {
     let tab = tab.clamp(1, 8);
-    let mut stops: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
-    let mut column = 0usize;
-    for (byte, ch) in source.char_indices() {
-        match ch {
-            '\n' => column = 0,
-            '\t' => {
-                let width = indent::next_stop(column, tab);
-                stops.insert(byte, width);
-                column += width;
+    if !cache.as_ref().is_some_and(|(text, t, _)| *t == tab && text == source) {
+        let mut stops: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        if source.contains('\t') {
+            let mut column = 0usize;
+            for (byte, ch) in source.char_indices() {
+                match ch {
+                    '\n' => column = 0,
+                    '\t' => {
+                        let width = indent::next_stop(column, tab);
+                        stops.insert(byte, width);
+                        column += width;
+                    }
+                    _ => column += 1,
+                }
             }
-            _ => column += 1,
         }
+        *cache = Some((source.to_owned(), tab, stops));
     }
+    let stops = &cache.as_ref().expect("just stored").2;
     if stops.is_empty() {
         return;
     }
@@ -3189,8 +3218,10 @@ fn paint_aids(
             .x;
         if space > 0.0 {
             let tab = settings.tab_width();
-            let lines: Vec<&str> = text.split('\n').collect();
-            let mut line = 0usize;
+            // Lazy: only the lines above the clip bottom are walked,
+            // however long the script is.
+            let mut lines = text.split('\n');
+            let mut current = lines.next();
             let mut first = true;
             for row in &output.galley.rows {
                 let y = output.galley_pos.y + row.pos.y;
@@ -3199,7 +3230,7 @@ fn paint_aids(
                 }
                 if first
                     && y + row.height() >= clip.top()
-                    && let Some(line_text) = lines.get(line)
+                    && let Some(line_text) = current
                 {
                     for level in 1..=super::completion::indent_levels(line_text, tab) {
                         let x = output.galley_pos.x + level as f32 * tab as f32 * space;
@@ -3215,7 +3246,7 @@ fn paint_aids(
                     }
                 }
                 if row.ends_with_newline {
-                    line += 1;
+                    current = lines.next();
                 }
                 first = row.ends_with_newline;
             }

@@ -878,7 +878,7 @@ pub(super) fn reserve_room(job: &mut LayoutJob, marks: &[(usize, f32)]) {
 
 /// Each row's first character index, built once per galley so finding a
 /// pill's row is a binary search instead of a fresh scan per tag.
-fn row_starts(galley: &egui::Galley) -> Vec<usize> {
+pub(super) fn row_starts(galley: &egui::Galley) -> Vec<usize> {
     let mut starts = Vec::with_capacity(galley.rows.len());
     let mut at = 0usize;
     for row in &galley.rows {

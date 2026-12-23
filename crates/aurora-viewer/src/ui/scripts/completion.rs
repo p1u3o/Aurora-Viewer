@@ -1572,20 +1572,26 @@ pub(super) fn changed_region(baseline: &str, shown: &str) -> Option<Range<usize>
     if baseline == shown {
         return None;
     }
-    let base: Vec<&str> = baseline.split('\n').collect();
-    let shown_lines: Vec<&str> = shown.split('\n').collect();
+    // No line vectors: this runs per frame while typing, and
+    // collecting both texts cost two allocations of every line.
+    let base_len = baseline.bytes().filter(|b| *b == b'\n').count() + 1;
+    let shown_len = shown.bytes().filter(|b| *b == b'\n').count() + 1;
     let mut head = 0;
-    while head < base.len() && head < shown_lines.len() && base[head] == shown_lines[head] {
+    for (a, b) in baseline.split('\n').zip(shown.split('\n')) {
+        if a != b {
+            break;
+        }
         head += 1;
     }
+    let limit = base_len.min(shown_len) - head;
     let mut tail = 0;
-    while tail < base.len() - head
-        && tail < shown_lines.len() - head
-        && base[base.len() - 1 - tail] == shown_lines[shown_lines.len() - 1 - tail]
-    {
+    for (a, b) in baseline.split('\n').rev().zip(shown.split('\n').rev()).take(limit) {
+        if a != b {
+            break;
+        }
         tail += 1;
     }
-    let end = shown_lines.len() - tail;
+    let end = shown_len - tail;
     (head < end).then_some(head..end)
 }
 

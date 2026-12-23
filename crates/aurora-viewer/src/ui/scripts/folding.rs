@@ -142,23 +142,33 @@ impl State {
         let mut clicked = None;
         let mut previous = 0;
         let mut chars = 0;
-        let mut previous_row = None;
+        // One row-start table, then a binary search per block:
+        // pos_from_cursor per block rescanned the rows from the top
+        // every time (every block × every row above it, each frame),
+        // however far down the file it sat.
+        let starts = super::arg_pills::row_starts(&output.galley);
+        let clip = ui.clip_rect();
+        let mut previous_row: Option<usize> = None;
         for block in &self.blocks {
             chars += self.source[previous..block.open].chars().count();
             previous = block.open;
-            let cursor = output
-                .galley
-                .pos_from_cursor(CCursor::new(chars))
-                .translate(output.galley_pos.to_vec2());
-            if cursor.height() < 1.0 {
+            let row_index = starts.partition_point(|&s| s <= chars).saturating_sub(1);
+            let Some(row) = output.galley.rows.get(row_index) else {
+                continue;
+            };
+            if row.height() < 1.0 {
                 continue;
             }
-            if previous_row == Some(cursor.top()) {
+            let top = output.galley_pos.y + row.pos.y;
+            if top > clip.bottom() {
+                break;
+            }
+            if previous_row == Some(row_index) {
                 continue;
             }
-            previous_row = Some(cursor.top());
-            let rect = Rect::from_center_size(egui::pos2(left + 9.0, cursor.center().y), Vec2::splat(14.0));
-            if !ui.clip_rect().intersects(rect) {
+            previous_row = Some(row_index);
+            let rect = Rect::from_center_size(egui::pos2(left + 9.0, top + row.height() * 0.5), Vec2::splat(14.0));
+            if !clip.intersects(rect) {
                 continue;
             }
             self.controls.push((block.open, rect));

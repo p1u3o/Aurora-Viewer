@@ -632,24 +632,28 @@ pub(super) fn lex_chars(source: &str, lua: bool) -> Vec<(Range<usize>, super::sy
 /// all digits, a catalogue name, or occurs fewer than twice.
 pub(super) fn word_occurrences(source: &str, caret: usize, lua: bool, is_catalogue: impl Fn(&str) -> bool) -> Vec<Range<usize>> {
     let name = word(source, caret, lua);
-    let chars: Vec<char> = name.chars().collect();
-    if chars.len() < 2 || chars.iter().all(|c| c.is_ascii_digit()) || is_catalogue(name) {
+    let char_len = name.chars().count();
+    if char_len < 2 || name.chars().all(|c| c.is_ascii_digit()) || is_catalogue(name) {
         return Vec::new();
     }
-    let at: Vec<char> = source.chars().collect();
     let is_word = |c: char| c.is_alphanumeric() || c == '_' || (lua && c == '.');
+    // Byte search with an incremental char counter: collecting the
+    // whole source into chars cost an allocation per call.
     let mut found = Vec::new();
-    let mut i = 0;
-    while i + chars.len() <= at.len() {
-        if at[i..i + chars.len()] == chars[..]
-            && (i == 0 || !is_word(at[i - 1]))
-            && (i + chars.len() >= at.len() || !is_word(at[i + chars.len()]))
-        {
-            found.push(i..i + chars.len());
-            i += chars.len();
-        } else {
-            i += 1;
+    let mut from = 0usize;
+    let mut counted_to = 0usize;
+    let mut char_at = 0usize;
+    while let Some(start) = source[from..].match_indices(name).next().map(|(i, _)| from + i) {
+        let end = start + name.len();
+        let before_ok = source[..start].chars().next_back().is_none_or(|c| !is_word(c));
+        let after_ok = source[end..].chars().next().is_none_or(|c| !is_word(c));
+        if before_ok && after_ok {
+            char_at += source[counted_to..start].chars().count();
+            found.push(char_at..char_at + char_len);
+            char_at += char_len;
+            counted_to = end;
         }
+        from = end;
     }
     if found.len() < 2 {
         return Vec::new();
