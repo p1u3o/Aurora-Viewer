@@ -350,20 +350,24 @@ impl App {
             });
         }
         // The latency measurement shapes type into the large script:
-        // alternating insert/backspace at the caret (the document
-        // start), so every frame in the window re-lexes, re-layouts
-        // and re-indexes the whole text, as a keystroke does.
+        // a two-letter word typed and erased in cycle at the caret
+        // (the document start), so every frame in the window
+        // re-lexes, re-layouts and re-indexes the whole text as a
+        // keystroke does, and the completion list opens on the
+        // second letter as it does for a person typing.
         if matches!(mode.as_str(), "large" | "large-no-aids" | "large-no-wrap") && (400..520).contains(&self.frame_count) {
-            if self.frame_count.is_multiple_of(2) {
-                raw.events.push(egui::Event::Text("x".into()));
-            } else {
-                raw.events.push(egui::Event::Key {
-                    key: egui::Key::Backspace,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: egui::Modifiers::NONE,
-                });
+            match self.frame_count % 4 {
+                0 => raw.events.push(egui::Event::Text("x".into())),
+                1 => raw.events.push(egui::Event::Text("y".into())),
+                _ => {
+                    raw.events.push(egui::Event::Key {
+                        key: egui::Key::Backspace,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
             }
         }
         if self.frame_count == 321 && matches!(mode.as_str(), "indent" | "object-indent") {
@@ -436,6 +440,8 @@ impl App {
                 s.highlight_current_line = false;
                 s.param_pills = false;
                 s.minimap = false;
+                s.indent_guides = false;
+                s.change_bars = false;
             }
             if matches!(mode.as_str(), "colors" | "color-picker" | "color-accept" | "color-cancel") {
                 self.world.notifications.list.clear();
