@@ -464,41 +464,50 @@ pub(super) fn body(
     } else {
         155.0
     };
-    // The Source/Preprocessed row under the source and the output
-    // console, when open, take their heights out of the source,
-    // like the footer does: the row always sits directly under the
-    // text box, the console under it.
+    // The row under the source and the output console, when open,
+    // take their heights out of the source, like the footer does:
+    // the row — the Source/Preprocessed tabs where shown, otherwise
+    // only the console's drag handle — always sits directly under
+    // the text box at one vertical place, the console under it and
+    // the status bar pinned at the bottom.
     let tabs_present = settings.preprocessor || e.tools.has_processed || e.tools.processed;
-    let tabs_row_height = if tabs_present {
+    let row_height = if tabs_present {
         if e.tools.tabs_row_height > 0.0 {
-            e.tools.tabs_row_height + ui.spacing().item_spacing.y
+            e.tools.tabs_row_height
         } else {
-            24.0
+            18.0
         }
+    } else if console.open {
+        CONSOLE_HANDLE_H
     } else {
         0.0
     };
+    let row_reserved = if row_height > 0.0 {
+        row_height + ui.spacing().item_spacing.y
+    } else {
+        0.0
+    };
+    let max_console = (ui.available_height() - footer_height - row_reserved - ui.spacing().item_spacing.y - 8.0 - 72.0).max(48.0);
     let console_reserved = if console.open {
-        settings.console_height_px() + CONSOLE_HANDLE_H + ui.spacing().item_spacing.y
+        settings.console_height_px().min(max_console)
     } else {
         0.0
     };
-    let height = (ui.available_height() - footer_height - tabs_row_height - console_reserved - ui.spacing().item_spacing.y - 8.0)
+    let height = (ui.available_height() - footer_height - row_reserved - console_reserved - ui.spacing().item_spacing.y - 8.0)
         .max(if console.open { 72.0 } else { 120.0 });
     source(ui, p, e, id, settings, height, &prefs.search);
     // Over the source's top, below the toolbar: painting it last over the
     // source frame leaves its layout, scroll and caret where they were.
     top_strip(ui, p, e, id, actions);
-    if tabs_present {
+    let mut console_pick = None;
+    if console.open {
+        console_pick = console_panel(ui, p, e, id, settings, actions, console, console_lines, tabs_present, max_console);
+    } else if tabs_present {
         let tabs_row = ui.scope(|ui| tabs_row(ui, p, e, settings));
         if (e.tools.tabs_row_height - tabs_row.response.rect.height()).abs() > 0.5 {
             e.tools.tabs_row_height = tabs_row.response.rect.height();
             ctx.request_repaint();
         }
-    }
-    let mut console_pick = None;
-    if console.open {
-        console_pick = console_panel(ui, p, e, id, settings, actions, console, console_lines);
     }
     let footer = ui.scope(|ui| footer(ui, p, e, id, settings, actions, &mut console.open));
     if (e.tools.footer_height - footer.response.rect.height()).abs() > 0.5 {
@@ -880,27 +889,34 @@ fn tabs_row(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, settings: &ScriptSet
     // row never runs past the source sink above it.
     ui.horizontal(|ui| {
         ui.add_space(8.0);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add_space(8.0);
-            // Right to left, so Source stays left of Preprocessed.
-            ui.spacing_mut().interact_size.y = 18.0;
-            for (value, label) in [
-                (true, aurora_i18n::tr!("script-tab-processed")),
-                (false, aurora_i18n::tr!("script-tab-source")),
-            ] {
-                let color = if e.tools.processed == value {
-                    p.ink
-                } else {
-                    p.ink.gamma_multiply(0.6)
-                };
-                if ui
-                    .add(egui::Button::new(egui::RichText::new(label).small().color(color)).frame(false))
-                    .clicked()
-                {
-                    e.tools.processed = value;
-                }
+        source_tabs(ui, p, e);
+    });
+}
+
+/// The Source/Preprocessed chooser itself, floated right in whatever
+/// row holds it: under the source alone, or on the console's drag
+/// handle row when the console is open.
+fn source_tabs(ui: &mut egui::Ui, p: &Palette, e: &mut Editor) {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.add_space(8.0);
+        // Right to left, so Source stays left of Preprocessed.
+        ui.spacing_mut().interact_size.y = 18.0;
+        for (value, label) in [
+            (true, aurora_i18n::tr!("script-tab-processed")),
+            (false, aurora_i18n::tr!("script-tab-source")),
+        ] {
+            let color = if e.tools.processed == value {
+                p.ink
+            } else {
+                p.ink.gamma_multiply(0.6)
+            };
+            if ui
+                .add(egui::Button::new(egui::RichText::new(label).small().color(color)).frame(false))
+                .clicked()
+            {
+                e.tools.processed = value;
             }
-        });
+        }
     });
 }
 
@@ -2122,40 +2138,62 @@ fn console_time(time: std::time::SystemTime) -> String {
 fn console_panel(
     ui: &mut egui::Ui,
     p: &Palette,
-    e: &Editor,
+    e: &mut Editor,
     id: Id,
     settings: &mut ScriptSettings,
     actions: &mut Vec<Action>,
     state: &mut ConsolePanelState,
     lines: &std::collections::VecDeque<super::ConsoleEntry>,
+    tabs_present: bool,
+    max_h: f32,
 ) -> Option<ConsolePick> {
-    // The drag handle on the panel's top edge: a thin strip between
-    // the source and the panel, dragged by the pointer's per-frame
-    // movement. The panel hangs below the handle, so moving up
-    // grows it (height - delta, clamped): the stored height changes
-    // a settings change each frame it moves.
-    let (_, handle) = ui.allocate_space(Vec2::new(ui.available_width(), CONSOLE_HANDLE_H));
-    let handle_resp = ui.interact(handle, id.with("script_console_splitter"), egui::Sense::drag());
-    if handle_resp.hovered() || handle_resp.dragged() {
-        ui.painter().hline(
-            handle.x_range(),
-            handle.center().y,
-            crate::ui::widgets::border_stroke(p, egui::Stroke::new(1.0, p.violet_light)),
-        );
+    // The drag handle row on the panel's top edge: a thin strip
+    // between the source and the panel, dragged by the pointer's
+    // per-frame movement. The panel hangs below the handle, so
+    // moving up grows it (height - delta, clamped to what fits
+    // above the footer): the stored height changes a settings
+    // change each frame it moves. Where the Source/Preprocessed
+    // tabs show, they ride on this same row, at its right end.
+    let row_h = if tabs_present {
+        if e.tools.tabs_row_height > 0.0 {
+            e.tools.tabs_row_height
+        } else {
+            18.0
+        }
     } else {
-        let grip = egui::Rect::from_center_size(handle.center(), Vec2::new(48.0, 2.0));
-        ui.painter()
-            .rect_filled(grip, ui.visuals().widgets.inactive.corner_radius, p.muted.gamma_multiply(0.5));
+        CONSOLE_HANDLE_H
+    };
+    if tabs_present {
+        e.tools.tabs_row_height = row_h;
     }
+    let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), egui::Sense::hover());
+    let handle_resp = ui.interact(row, id.with("script_console_splitter"), egui::Sense::drag());
+    let grip = egui::Rect::from_center_size(row.center(), Vec2::new(48.0, 2.0));
+    let grip_color = if handle_resp.hovered() || handle_resp.dragged() {
+        p.violet_light
+    } else {
+        p.muted.gamma_multiply(0.5)
+    };
+    ui.painter()
+        .rect_filled(grip, ui.visuals().widgets.inactive.corner_radius, grip_color);
     let delta = ui.input(|input| input.pointer.delta().y);
     if handle_resp.dragged() && delta != 0.0 {
-        let resized = (settings.console_height_px() - delta).clamp(48.0, 480.0).round() as u16;
+        let resized = (settings.console_height_px() - delta).clamp(48.0, max_h.min(480.0)).round() as u16;
         if settings.console_height != resized {
             settings.console_height = resized;
             actions.push(Action::SettingsChanged);
         }
     }
     handle_resp.on_hover_cursor(egui::CursorIcon::ResizeVertical);
+    if tabs_present {
+        let mut row_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("script_console_source_tabs")
+                .max_rect(row)
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+        );
+        source_tabs(&mut row_ui, p, e);
+    }
 
     let needle = state.filter.trim().to_lowercase();
     let visible: Vec<&super::ConsoleEntry> = lines
@@ -2167,109 +2205,122 @@ fn console_panel(
         .collect();
 
     let mut pick = None;
-    let panel_h = settings.console_height_px();
+    let panel_h = settings.console_height_px().min(max_h);
     let framed = egui::Frame::new()
         .fill(settings.color(ColorRole::Background, p))
         .stroke(surface_stroke(p))
         .corner_radius(ui.visuals().window_corner_radius)
         .inner_margin(egui::Margin::symmetric(8, 6))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(aurora_i18n::tr!("script-console-title")).small().strong());
-                let scope = if state.all {
-                    aurora_i18n::tr!("script-console-all")
-                } else {
-                    aurora_i18n::tr!("script-console-this-object")
-                };
-                if flat_button(ui, p, scope).clicked() {
-                    state.all = !state.all;
-                }
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.filter)
-                        .hint_text(aurora_i18n::tr!("script-console-filter"))
-                        .desired_width(150.0),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if bare_icon_button(ui, p, "x", aurora_i18n::tr!("common-close"), true, false, 20.0) {
-                        state.open = false;
-                    }
-                    if bare_icon_button(
-                        ui,
-                        p,
-                        "copy-filled",
-                        aurora_i18n::tr!("common-copy"),
-                        true,
-                        !visible.is_empty(),
-                        20.0,
-                    ) {
-                        let mut text = String::new();
-                        for entry in &visible {
-                            if !text.is_empty() {
-                                text.push('\n');
-                            }
-                            text.push_str(&format!("{} {}: {}", console_time(entry.time), entry.from, entry.text));
+            // The frame is exactly the dragged height, whatever the
+            // lines fill: resizing moves the handle, the panel's
+            // bottom (and the status bar under it) stays put.
+            let inner_h = (panel_h - 12.0).max(24.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), inner_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(aurora_i18n::tr!("script-console-title")).small().strong());
+                        let scope = if state.all {
+                            aurora_i18n::tr!("script-console-all")
+                        } else {
+                            aurora_i18n::tr!("script-console-this-object")
+                        };
+                        if flat_button(ui, p, scope).clicked() {
+                            state.all = !state.all;
                         }
-                        ui.ctx().copy_text(text);
-                    }
-                    if bare_icon_button(
-                        ui,
-                        p,
-                        "trash-filled",
-                        aurora_i18n::tr!("common-clear"),
-                        true,
-                        !visible.is_empty(),
-                        20.0,
-                    ) {
-                        pick = Some(ConsolePick::Clear);
-                    }
-                });
-            });
-            ui.add_space(4.0);
-            if visible.is_empty() {
-                ui.label(RichText::new(aurora_i18n::tr!("script-console-empty")).small().color(p.muted));
-            } else {
-                let rows_h = (panel_h - 40.0).max(36.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("script_console")
-                    .max_height(rows_h)
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        for (index, entry) in visible.iter().enumerate() {
-                            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), egui::Sense::click());
-                            if resp.hovered() {
-                                ui.painter()
-                                    .rect_filled(rect, ui.visuals().widgets.inactive.corner_radius, p.raised.gamma_multiply(0.25));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.filter)
+                                .hint_text(aurora_i18n::tr!("script-console-filter"))
+                                .desired_width(150.0),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if bare_icon_button(ui, p, "x", aurora_i18n::tr!("common-close"), true, false, 20.0) {
+                                state.open = false;
                             }
-                            let mut child = ui.new_child(
-                                egui::UiBuilder::new()
-                                    .id_salt(("script_console_row", index))
-                                    .max_rect(rect)
-                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                            );
-                            child.set_width(rect.width());
-                            child.scope(|ui| {
-                                ui.set_min_width(54.0);
-                                ui.label(RichText::new(console_time(entry.time)).small().color(p.muted));
-                            });
-                            child.scope(|ui| {
-                                ui.set_min_width(130.0);
-                                ui.add(egui::Label::new(RichText::new(entry.from.clone()).small()).truncate());
-                            });
-                            let ink = if entry.error {
-                                crate::ui::colors::script_error_color()
-                            } else {
-                                p.ink
-                            };
-                            child.add(egui::Label::new(RichText::new(entry.text.clone()).small().color(ink)).truncate());
-                            if resp.clicked()
-                                && let Some(target) = entry.target
-                            {
-                                pick = Some(ConsolePick::OpenAt(target, entry.line));
+                            if bare_icon_button(
+                                ui,
+                                p,
+                                "copy-filled",
+                                aurora_i18n::tr!("common-copy"),
+                                true,
+                                !visible.is_empty(),
+                                20.0,
+                            ) {
+                                let mut text = String::new();
+                                for entry in &visible {
+                                    if !text.is_empty() {
+                                        text.push('\n');
+                                    }
+                                    text.push_str(&format!("{} {}: {}", console_time(entry.time), entry.from, entry.text));
+                                }
+                                ui.ctx().copy_text(text);
                             }
-                        }
+                            if bare_icon_button(
+                                ui,
+                                p,
+                                "trash-filled",
+                                aurora_i18n::tr!("common-clear"),
+                                true,
+                                !visible.is_empty(),
+                                20.0,
+                            ) {
+                                pick = Some(ConsolePick::Clear);
+                            }
+                        });
                     });
-            }
+                    ui.add_space(4.0);
+                    if visible.is_empty() {
+                        ui.label(RichText::new(aurora_i18n::tr!("script-console-empty")).small().color(p.muted));
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .id_salt("script_console")
+                            .auto_shrink([false, false])
+                            .max_height(ui.available_height())
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                for (index, entry) in visible.iter().enumerate() {
+                                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), egui::Sense::click());
+                                    if resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            ui.visuals().widgets.inactive.corner_radius,
+                                            p.raised.gamma_multiply(0.25),
+                                        );
+                                    }
+                                    let mut child = ui.new_child(
+                                        egui::UiBuilder::new()
+                                            .id_salt(("script_console_row", index))
+                                            .max_rect(rect)
+                                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                                    );
+                                    child.set_width(rect.width());
+                                    child.scope(|ui| {
+                                        ui.set_min_width(54.0);
+                                        ui.label(RichText::new(console_time(entry.time)).small().color(p.muted));
+                                    });
+                                    child.scope(|ui| {
+                                        ui.set_min_width(130.0);
+                                        ui.add(egui::Label::new(RichText::new(entry.from.clone()).small()).truncate());
+                                    });
+                                    let ink = if entry.error {
+                                        crate::ui::colors::script_error_color()
+                                    } else {
+                                        p.ink
+                                    };
+                                    child.add(egui::Label::new(RichText::new(entry.text.clone()).small().color(ink)).truncate());
+                                    if resp.clicked()
+                                        && let Some(target) = entry.target
+                                    {
+                                        pick = Some(ConsolePick::OpenAt(target, entry.line));
+                                    }
+                                }
+                            });
+                    }
+                },
+            );
         });
     state.rect = Some(framed.response.rect);
     pick
