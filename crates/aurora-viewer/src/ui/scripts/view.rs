@@ -483,7 +483,14 @@ pub(super) fn body(
         0.0
     };
     let row_reserved = if row_height > 0.0 {
-        row_height + ui.spacing().item_spacing.y
+        // With the console open the handle row hugs the source above
+        // and the panel below (no layout spacing around it, see
+        // console_panel); closed, the row keeps its spacing.
+        if console.open {
+            row_height
+        } else {
+            row_height + ui.spacing().item_spacing.y
+        }
     } else {
         0.0
     };
@@ -2166,7 +2173,13 @@ fn console_panel(
     if tabs_present {
         e.tools.tabs_row_height = row_h;
     }
+    // No layout spacing around the handle row or the panel: the
+    // console starts right under the source (the source's height
+    // already reserves exactly this row and panel, see body).
+    let spacing_y = ui.spacing().item_spacing.y;
+    ui.spacing_mut().item_spacing.y = 0.0;
     let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), egui::Sense::hover());
+    ui.spacing_mut().item_spacing.y = spacing_y;
     let handle_resp = ui.interact(row, id.with("script_console_splitter"), egui::Sense::drag());
     let grip = egui::Rect::from_center_size(row.center(), Vec2::new(48.0, 2.0));
     let grip_color = if handle_resp.hovered() || handle_resp.dragged() {
@@ -2206,12 +2219,14 @@ fn console_panel(
 
     let mut pick = None;
     let panel_h = settings.console_height_px().min(max_h);
+    ui.spacing_mut().item_spacing.y = 0.0;
     let framed = egui::Frame::new()
         .fill(settings.color(ColorRole::Background, p))
         .stroke(surface_stroke(p))
         .corner_radius(ui.visuals().window_corner_radius)
         .inner_margin(egui::Margin::symmetric(8, 6))
         .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = spacing_y;
             // The frame is exactly the dragged height, whatever the
             // lines fill: resizing moves the handle, the panel's
             // bottom (and the status bar under it) stays put.
@@ -2322,6 +2337,7 @@ fn console_panel(
                 },
             );
         });
+    ui.spacing_mut().item_spacing.y = spacing_y;
     state.rect = Some(framed.response.rect);
     pick
 }
