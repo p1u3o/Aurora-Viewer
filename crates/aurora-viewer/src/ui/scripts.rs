@@ -1107,6 +1107,7 @@ impl Editors {
             }
             "console" => {
                 super::widgets::place_floater(ctx, WINDOW_ID, egui::pos2(140.0, 110.0), egui::Vec2::new(1000.0, 780.0));
+                super::widgets::expand_floater(ctx, WINDOW_ID);
                 e.source = "default\n{\n    state_entry()\n    {\n        llOwnerSay(\"Hello from the demo script\");\n        llSay(0, \"not an error\")\n    }\n}\n".into();
                 self.demo_console();
             }
