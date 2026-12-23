@@ -531,13 +531,12 @@ impl Editors {
     }
 
     /// What a click in the output console asked for: empty the store,
-    /// open the Script debug window, or show the script a line names
-    /// at the line it names (the line counted as that editor counts
-    /// its lines, so the caret lands on it).
+    /// or show the script a line names at the line it names (the line
+    /// counted as that editor counts its lines, so the caret lands
+    /// on it).
     fn apply_console_pick(&mut self, ctx: &egui::Context, pick: Option<view::ConsolePick>) {
         match pick {
             Some(view::ConsolePick::Clear) => self.console_lines.clear(),
-            Some(view::ConsolePick::Debug) => self.open_debug(),
             Some(view::ConsolePick::OpenAt(target, line)) => {
                 self.select_tab(target);
                 if let Some(line) = line
@@ -1106,6 +1105,7 @@ impl Editors {
                 e.save();
             }
             "console" => {
+                settings.preprocessor = true;
                 super::widgets::place_floater(ctx, WINDOW_ID, egui::pos2(140.0, 110.0), egui::Vec2::new(1000.0, 780.0));
                 super::widgets::expand_floater(ctx, WINDOW_ID);
                 e.source = "default\n{\n    state_entry()\n    {\n        llOwnerSay(\"Hello from the demo script\");\n        llSay(0, \"not an error\")\n    }\n}\n".into();
@@ -4485,6 +4485,67 @@ print(\"bye\")"
         assert_eq!(second.object, other);
         assert!(second.error, "a run-time error");
         assert_eq!(second.target, None, "no open script of that object");
+    }
+
+    #[test]
+    fn console_splitter_drag_up_grows_the_console() {
+        let ctx = egui::Context::default();
+        let mut editors = Editors::default();
+        let mut settings = settings::ScriptSettings::default();
+        let target = target(1);
+        open_loaded(&mut editors, target, "Splitter", "default {}\n");
+        editors.console_panel.open = true;
+        settle_settings(&ctx, &mut editors, &mut settings);
+        settle_settings(&ctx, &mut editors, &mut settings);
+        let splitter = || {
+            ctx.read_response(source_id(target).with("script_console_splitter"))
+                .expect("the console splitter")
+                .rect
+        };
+        let rect = splitter();
+        assert!(
+            editors.console_panel.rect.is_some_and(|panel| panel.top() > rect.top()),
+            "the panel hangs below its handle"
+        );
+        fn drag_splitter(ctx: &egui::Context, editors: &mut Editors, settings: &mut settings::ScriptSettings, from: egui::Pos2, by: f32) {
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let to = from + egui::vec2(0.0, by);
+            frame_settings(
+                ctx,
+                editors,
+                settings,
+                vec![egui::Event::PointerMoved(from + egui::vec2(0.0, -3.0))],
+            );
+            frame_settings(ctx, editors, settings, vec![egui::Event::PointerMoved(from), button(from, true)]);
+            frame_settings(
+                ctx,
+                editors,
+                settings,
+                vec![egui::Event::PointerMoved(from + egui::vec2(0.0, by / 2.0))],
+            );
+            frame_settings(ctx, editors, settings, vec![egui::Event::PointerMoved(to)]);
+            frame_settings(ctx, editors, settings, vec![button(to, false)]);
+        }
+        let before = settings.console_height_px();
+        drag_splitter(&ctx, &mut editors, &mut settings, rect.center(), -40.0);
+        assert!(
+            settings.console_height_px() > before + 30.0,
+            "dragging up grew it: {before} -> {}",
+            settings.console_height_px()
+        );
+        let grown = settings.console_height_px();
+        settle_settings(&ctx, &mut editors, &mut settings);
+        drag_splitter(&ctx, &mut editors, &mut settings, splitter().center(), 30.0);
+        assert!(
+            settings.console_height_px() < grown - 20.0,
+            "dragging down shrank it: {grown} -> {}",
+            settings.console_height_px()
+        );
     }
 
     #[test]

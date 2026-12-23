@@ -124,6 +124,9 @@ pub(super) struct Tools {
     pub error_in_source: Vec<bool>,
     pub reset_history: bool,
     footer_height: f32,
+    /// The measured height of the Source/Preprocessed row under the
+    /// source, taken out of the source's height like the footer's.
+    tabs_row_height: f32,
     /// What the strip over the source last showed when it was put away:
     /// it stays away until that key changes or a new word arrives.
     pub(super) strip_put_away: Option<String>,
@@ -461,32 +464,43 @@ pub(super) fn body(
     } else {
         155.0
     };
-    // The output console, when open, takes its height (and its drag
-    // handle's) out of the source, like the footer does.
+    // The Source/Preprocessed row under the source and the output
+    // console, when open, take their heights out of the source,
+    // like the footer does: the row always sits directly under the
+    // text box, the console under it.
+    let tabs_present = settings.preprocessor || e.tools.has_processed || e.tools.processed;
+    let tabs_row_height = if tabs_present {
+        if e.tools.tabs_row_height > 0.0 {
+            e.tools.tabs_row_height + ui.spacing().item_spacing.y
+        } else {
+            24.0
+        }
+    } else {
+        0.0
+    };
     let console_reserved = if console.open {
         settings.console_height_px() + CONSOLE_HANDLE_H + ui.spacing().item_spacing.y
     } else {
         0.0
     };
-    let height = (ui.available_height() - footer_height - console_reserved - ui.spacing().item_spacing.y - 8.0).max(if console.open {
-        72.0
-    } else {
-        120.0
-    });
+    let height = (ui.available_height() - footer_height - tabs_row_height - console_reserved - ui.spacing().item_spacing.y - 8.0)
+        .max(if console.open { 72.0 } else { 120.0 });
     source(ui, p, e, id, settings, height, &prefs.search);
     // Over the source's top, below the toolbar: painting it last over the
     // source frame leaves its layout, scroll and caret where they were.
     top_strip(ui, p, e, id, actions);
+    if tabs_present {
+        let tabs_row = ui.scope(|ui| tabs_row(ui, p, e, settings));
+        if (e.tools.tabs_row_height - tabs_row.response.rect.height()).abs() > 0.5 {
+            e.tools.tabs_row_height = tabs_row.response.rect.height();
+            ctx.request_repaint();
+        }
+    }
     let mut console_pick = None;
     if console.open {
-        console_pick = console_panel(ui, p, e, settings, actions, console, console_lines);
+        console_pick = console_panel(ui, p, e, id, settings, actions, console, console_lines);
     }
-    // The tabs ride under the source, over the footer: they stay in the
-    // measured room so the source never slides under them.
-    let footer = ui.scope(|ui| {
-        tabs_row(ui, p, e, settings);
-        footer(ui, p, e, id, settings, actions, &mut console.open)
-    });
+    let footer = ui.scope(|ui| footer(ui, p, e, id, settings, actions, &mut console.open));
     if (e.tools.footer_height - footer.response.rect.height()).abs() > 0.5 {
         e.tools.footer_height = footer.response.rect.height();
         ctx.request_repaint();
@@ -959,8 +973,6 @@ impl Default for ConsolePanelState {
 pub(super) enum ConsolePick {
     /// Empty the console.
     Clear,
-    /// Open the Script debug window, whose lines the console also keeps.
-    Debug,
     /// Show the script a line names, at the source line it names.
     OpenAt(aurora_net::scripts::ScriptTarget, Option<usize>),
 }
@@ -1996,7 +2008,7 @@ fn status_bar(
                         if bare_icon_button(
                             ui,
                             p,
-                            "terminal",
+                            "layout-bottombar-filled",
                             aurora_i18n::tr!("script-console-title"),
                             true,
                             *console_open,
@@ -2105,34 +2117,45 @@ fn console_time(time: std::time::SystemTime) -> String {
 /// the shown script's object said and what the editor reported,
 /// oldest first, stuck to the bottom. Its top edge drags its height
 /// (kept in the settings); the header scopes it to this object or to
-/// every object, filters it, copies the shown lines, clears it and
-/// opens the Script debug window the lines also live in. A line that
-/// names a script opens it at the line it names.
+/// every object, filters it, copies the shown lines and clears it.
+/// A line that names a script opens it at the line it names.
 fn console_panel(
     ui: &mut egui::Ui,
     p: &Palette,
     e: &Editor,
+    id: Id,
     settings: &mut ScriptSettings,
     actions: &mut Vec<Action>,
     state: &mut ConsolePanelState,
     lines: &std::collections::VecDeque<super::ConsoleEntry>,
 ) -> Option<ConsolePick> {
-    // The drag handle on the panel's top edge.
-    let (handle, handle_resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), CONSOLE_HANDLE_H), egui::Sense::drag());
-    if handle_resp.hovered() || handle_resp.is_pointer_button_down_on() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    // The drag handle on the panel's top edge: a thin strip between
+    // the source and the panel, dragged by the pointer's per-frame
+    // movement. The panel hangs below the handle, so moving up
+    // grows it (height - delta, clamped): the stored height changes
+    // a settings change each frame it moves.
+    let (_, handle) = ui.allocate_space(Vec2::new(ui.available_width(), CONSOLE_HANDLE_H));
+    let handle_resp = ui.interact(handle, id.with("script_console_splitter"), egui::Sense::drag());
+    if handle_resp.hovered() || handle_resp.dragged() {
+        ui.painter().hline(
+            handle.x_range(),
+            handle.center().y,
+            crate::ui::widgets::border_stroke(p, egui::Stroke::new(1.0, p.violet_light)),
+        );
+    } else {
+        let grip = egui::Rect::from_center_size(handle.center(), Vec2::new(48.0, 2.0));
+        ui.painter()
+            .rect_filled(grip, ui.visuals().widgets.inactive.corner_radius, p.muted.gamma_multiply(0.5));
     }
-    if handle_resp.dragged() {
-        let h = settings.console_height_px() + handle_resp.drag_delta().y;
-        settings.console_height = h.clamp(48.0, 480.0).round() as u16;
-        ui.ctx().request_repaint();
+    let delta = ui.input(|input| input.pointer.delta().y);
+    if handle_resp.dragged() && delta != 0.0 {
+        let resized = (settings.console_height_px() - delta).clamp(48.0, 480.0).round() as u16;
+        if settings.console_height != resized {
+            settings.console_height = resized;
+            actions.push(Action::SettingsChanged);
+        }
     }
-    if handle_resp.drag_stopped() {
-        actions.push(Action::SettingsChanged);
-    }
-    let grip = egui::Rect::from_center_size(handle.center(), Vec2::new(48.0, 2.0));
-    ui.painter()
-        .rect_filled(grip, ui.visuals().widgets.inactive.corner_radius, p.muted.gamma_multiply(0.5));
+    handle_resp.on_hover_cursor(egui::CursorIcon::ResizeVertical);
 
     let needle = state.filter.trim().to_lowercase();
     let visible: Vec<&super::ConsoleEntry> = lines
@@ -2170,9 +2193,6 @@ fn console_panel(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if bare_icon_button(ui, p, "x", aurora_i18n::tr!("common-close"), true, false, 20.0) {
                         state.open = false;
-                    }
-                    if bare_icon_button(ui, p, "bug-filled", aurora_i18n::tr!("script-debug-title"), true, false, 20.0) {
-                        pick = Some(ConsolePick::Debug);
                     }
                     if bare_icon_button(
                         ui,
