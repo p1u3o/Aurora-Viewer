@@ -85,6 +85,7 @@ impl TagCache {
     /// returns a name's width in points. A measurement from the very frame
     /// the fonts were installed in is not trusted (it may predate them) and
     /// is redone on the next frame, as in `balance_gains::digit_cell`.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn resolve(
         &mut self,
@@ -97,6 +98,24 @@ impl TagCache {
         installed_at: Option<u64>,
         measure: &mut dyn FnMut(&str) -> f32,
     ) -> &[Tag] {
+        self.resolve_shared(source, lua, font, generation, scale, frame, installed_at, measure, None)
+    }
+
+    /// [`Self::resolve`] over tokens already lexed (the shared
+    /// tokenization), for the editor's layouter.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn resolve_shared(
+        &mut self,
+        source: &str,
+        lua: bool,
+        font: &egui::FontId,
+        generation: u64,
+        scale: u32,
+        frame: u64,
+        installed_at: Option<u64>,
+        measure: &mut dyn FnMut(&str) -> f32,
+        shared: Option<&[super::syntax::Token]>,
+    ) -> &[Tag] {
         if self.ready
             && self.text == source
             && self.lua == lua
@@ -107,7 +126,10 @@ impl TagCache {
         {
             return &self.tags;
         }
-        let mut tags = scan_tags(source, lua);
+        let mut tags = match shared {
+            Some(tokens) => scan_tags_tokens(source, lua, tokens),
+            None => scan_tags(source, lua),
+        };
         for tag in &mut tags {
             let word = measure(&tag.name);
             tag.face = face_for(word);
@@ -744,7 +766,13 @@ fn lua_decl<'a>(own: &'a [LocalFn], key: &str, at: usize) -> Option<&'a LocalFn>
 
 /// Every pill `source` earns, in call order. Widths stay 0 until measured.
 pub(super) fn scan_tags(source: &str, lua: bool) -> Vec<Tag> {
-    let lex = super::syntax::lexed(source, lua);
+    scan_tags_tokens(source, lua, &super::syntax::tokenize(source, lua))
+}
+
+/// [`scan_tags`] over tokens already lexed (the shared tokenization),
+/// so the pill scan does not lex the text again.
+pub(super) fn scan_tags_tokens(source: &str, lua: bool, tokens: &[super::syntax::Token]) -> Vec<Tag> {
+    let lex = super::syntax::lexed_tokens(tokens, source);
     let code: Vec<usize> = lex
         .iter()
         .enumerate()

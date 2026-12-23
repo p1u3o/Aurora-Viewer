@@ -63,6 +63,10 @@ pub(super) struct Tools {
     /// The change-bars region by (baseline, shown) pair, for the
     /// same reason: diffing two whole texts per frame.
     changed_cache: Option<(String, String, Option<std::ops::Range<usize>>)>,
+    /// The shared tokenization of the current text: lexing it once
+    /// per edit instead of once per subsystem (highlighter,
+    /// completion index, pills, folding, minimap).
+    lex_cache: Option<(String, bool, std::sync::Arc<Vec<super::syntax::Token>>)>,
     pub focus_start: bool,
     pub body_top: f32,
     pub search_slot: Option<egui::Ui>,
@@ -175,6 +179,7 @@ fn cached_document<'a>(
     hover_decl: &mut Option<(u64, std::ops::Range<usize>, Option<super::completion::Declaration>)>,
     source: &str,
     lua: bool,
+    lexed: &[super::syntax::Lexed],
 ) -> &'a super::completion::Document {
     let generation = crate::lsl_keywords::generation();
     let fresh = cache
@@ -185,7 +190,7 @@ fn cached_document<'a>(
             source.to_owned(),
             lua,
             generation,
-            super::completion::Document::build(source, lua, reference::all(lua)),
+            super::completion::Document::build_lexed(source, lua, reference::all(lua), lexed),
         ));
         *generation_count += 1;
         *hover_decl = None;
@@ -193,9 +198,27 @@ fn cached_document<'a>(
     &cache.as_ref().expect("just stored").3
 }
 
+/// The shared tokens of `source` in a lex cache, rebuilt only when
+/// the text or language changed. Field-wise (like `cached_document`)
+/// so the layouter closure captures only the cache field.
+fn shared_tokens(
+    cache: &mut Option<(String, bool, std::sync::Arc<Vec<super::syntax::Token>>)>,
+    source: &str,
+    lua: bool,
+) -> std::sync::Arc<Vec<super::syntax::Token>> {
+    if cache.as_ref().is_some_and(|(text, l, _)| text == source && *l == lua) {
+        return cache.as_ref().expect("just checked").2.clone();
+    }
+    let tokens = std::sync::Arc::new(super::syntax::tokenize(source, lua));
+    *cache = Some((source.to_owned(), lua, tokens.clone()));
+    tokens
+}
+
 impl Tools {
     fn document(&mut self, source: &str, lua: bool) -> &super::completion::Document {
-        cached_document(&mut self.doc_cache, &mut self.doc_gen, &mut self.hover_decl, source, lua)
+        let tokens = shared_tokens(&mut self.lex_cache, source, lua);
+        let lexed = super::syntax::lexed_tokens(&tokens, source);
+        cached_document(&mut self.doc_cache, &mut self.doc_gen, &mut self.hover_decl, source, lua, &lexed)
     }
 
     pub fn opening() -> Self {
@@ -411,7 +434,7 @@ fn run(
         }
         Command::FoldAll => {
             e.folding
-                .sync(if e.tools.processed { &e.tools.processed_source } else { &e.source });
+                .sync(if e.tools.processed { &e.tools.processed_source } else { &e.source }, None);
             e.folding.collapse_all();
             editing::select(ctx, id, 0..0, false);
         }
@@ -2138,7 +2161,7 @@ fn source(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, id: Id, settings: &Scr
         e.tools.scroll_to_cursor = true;
     }
     e.folding
-        .sync(if e.tools.processed { &e.tools.processed_source } else { &e.source });
+        .sync(if e.tools.processed { &e.tools.processed_source } else { &e.source }, None);
     e.folding.reveal(editing::cursor(ui.ctx(), id).primary);
     // The same sink as the Build Contents list: the same fill, window
     // radius and inset.
@@ -2321,7 +2344,11 @@ fn source(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, id: Id, settings: &Scr
                                             let layout_t0 = editor_timing_on().then(std::time::Instant::now);
                                             let aids_on = e.loaded && !ui.is_sizing_pass();
                                             let mut build_job = |source_text: &str| {
-                                                let mut job = e.highlighter.custom(
+                                                // One lexing of this text for every
+                                                // subsystem below (cached across the
+                                                // layouter calls of a frame).
+                                                let shared = shared_tokens(&mut e.tools.lex_cache, source_text, lua);
+                                                let mut job = e.highlighter.custom_tokens(
                                                     source_text,
                                                     p,
                                                     font.clone(),
@@ -2330,6 +2357,7 @@ fn source(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, id: Id, settings: &Scr
                                                     insensitive,
                                                     whole_words,
                                                     lua,
+                                                    &shared,
                                                 );
                                                 // panel_script_ed.xml enables wrapping; only the visual rows change.
                                                 job.wrap.max_width = if settings.word_wrap { wrap } else { f32::INFINITY };
@@ -2351,7 +2379,7 @@ fn source(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, id: Id, settings: &Scr
                                                         let ctx = ui.ctx();
                                                         e.tools
                                                             .pill_cache
-                                                            .resolve(
+                                                            .resolve_shared(
                                                                 source_text,
                                                                 lua,
                                                                 &font,
@@ -2360,6 +2388,7 @@ fn source(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, id: Id, settings: &Scr
                                                                 ctx.cumulative_frame_nr_for(egui::ViewportId::ROOT),
                                                                 Some(crate::ui::fonts::installed_at(ctx).unwrap_or(0).max(crate::ui::fonts::editor_generation_frame(ctx))),
                                                                 &mut measure,
+                                                                Some(&shared),
                                                             )
                                                             .iter()
                                                             .map(|tag| (tag.at, tag.room))
@@ -2367,7 +2396,7 @@ fn source(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, id: Id, settings: &Scr
                                                     };
                                                     super::arg_pills::reserve_room(&mut job, &marks);
                                                 }
-                                                e.folding.sync(source_text);
+                                                e.folding.sync(source_text, if lua { None } else { Some(&shared) });
                                                 e.folding.layout(&mut job);
                                                 split_tab_stops(&mut job, source_text, settings.tab_width(), &mut e.tools.tab_stops);
                                                 let bracket = if aids_on && settings.highlight_bracket {
@@ -2378,6 +2407,7 @@ fn source(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, id: Id, settings: &Scr
                                                         &mut e.tools.hover_decl,
                                                         source_text,
                                                         lua,
+                                                        &super::syntax::lexed_tokens(&shared, source_text),
                                                     )
                                                     .tokens;
                                                     editing::bracket_match_tokens(source_text, caret, tokens).or_else(|| {
@@ -3392,12 +3422,13 @@ fn minimap<R>(
     if e.tools.minimap_cache.as_ref().is_none_or(|(source, language, known, tab, _)| {
         source != text || *language != lua || *known != generation || *tab != settings.tab_width()
     }) {
+        let shared = shared_tokens(&mut e.tools.lex_cache, text, lua);
         e.tools.minimap_cache = Some((
             text.clone(),
             lua,
             generation,
             settings.tab_width(),
-            super::syntax::overview_lines(text, lua, settings.tab_width()),
+            super::syntax::overview_lines_tokens(&shared, text, settings.tab_width()),
         ));
     }
     let Some((_, _, _, _, lines)) = &e.tools.minimap_cache else {
@@ -4617,7 +4648,7 @@ mod tests {
             for size in [Vec2::new(660.0, 440.0), Vec2::new(1100.0, 880.0), Vec2::new(520.0, 380.0)] {
                 for (source, folded) in [(short_source, false), (short_source, true), (long_source.as_str(), false)] {
                     e.source = source.into();
-                    e.folding.sync(&e.source);
+                    e.folding.sync(&e.source, None);
                     if folded {
                         e.folding.collapse_all();
                     } else {

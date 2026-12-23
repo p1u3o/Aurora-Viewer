@@ -616,12 +616,18 @@ pub(super) fn lua_if_is_statement(prev: Option<(super::syntax::Lex, &str)>, encl
 }
 
 /// Lexer tokens as (char range, kind, byte range), in order.
+#[cfg(test)]
 pub(super) fn lex_chars(source: &str, lua: bool) -> Vec<(Range<usize>, super::syntax::Lex, Range<usize>)> {
-    let mut out = Vec::new();
+    lex_chars_from(&super::syntax::lexed(source, lua), source)
+}
+
+/// [`lex_chars`] over tokens already lexed (the shared tokenization).
+pub(super) fn lex_chars_from(lexed: &[super::syntax::Lexed], source: &str) -> Vec<(Range<usize>, super::syntax::Lex, Range<usize>)> {
+    let mut out = Vec::with_capacity(lexed.len());
     let mut chars = 0;
-    for token in super::syntax::lexed(source, lua) {
+    for token in lexed {
         let count = source[token.bytes.clone()].chars().count();
-        out.push((chars..chars + count, token.kind, token.bytes));
+        out.push((chars..chars + count, token.kind, token.bytes.clone()));
         chars += count;
     }
     out

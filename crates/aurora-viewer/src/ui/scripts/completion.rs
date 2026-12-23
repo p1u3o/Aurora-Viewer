@@ -276,7 +276,13 @@ pub(super) struct Document {
 
 impl Document {
     pub(super) fn build(source: &str, lua: bool, entries: &[Entry]) -> Self {
-        let tokens = editing::lex_chars(source, lua);
+        Self::build_lexed(source, lua, entries, &super::syntax::lexed(source, lua))
+    }
+
+    /// [`Self::build`] over tokens already lexed (the shared
+    /// tokenization), so the completion index does not lex again.
+    pub(super) fn build_lexed(source: &str, lua: bool, entries: &[Entry], lexed: &[super::syntax::Lexed]) -> Self {
+        let tokens = editing::lex_chars_from(lexed, source);
         let code = code_tokens_from(&tokens);
         let (blocks, decls) = if lua {
             scan_slua(source, &code)

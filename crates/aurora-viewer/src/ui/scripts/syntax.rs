@@ -28,7 +28,7 @@ use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-enum Kind {
+pub(super) enum Kind {
     Plain,
     Variable,
     Keyword,
@@ -84,9 +84,10 @@ fn keyword(name: &str, lua: bool) -> Option<Kind> {
     })
 }
 
-struct Token {
-    bytes: Range<usize>,
-    kind: Kind,
+#[derive(Clone)]
+pub(super) struct Token {
+    pub(super) bytes: Range<usize>,
+    pub(super) kind: Kind,
 }
 
 /// How a token may be read by a caller that scans code structure: a word, a
@@ -216,9 +217,15 @@ pub(super) fn block_comment_at(source: &str, at: usize) -> Option<Range<usize>> 
 }
 
 pub(super) fn brace_pairs(source: &str) -> Vec<(usize, usize)> {
+    brace_pairs_tokens(&tokens(source, false), source)
+}
+
+/// [`brace_pairs`] over tokens already lexed (the editor's shared
+/// tokenization), so the fold scan does not lex the text again.
+pub(super) fn brace_pairs_tokens(tokens: &[Token], source: &str) -> Vec<(usize, usize)> {
     let mut stack = Vec::new();
     let mut pairs = Vec::new();
-    for token in tokens(source, false) {
+    for token in tokens.iter().cloned() {
         if token.kind != Kind::Plain {
             continue;
         }
@@ -306,10 +313,24 @@ fn tokens(source: &str, lua: bool) -> Vec<Token> {
     result
 }
 
+/// The shared tokenization of a source version: lexing and resolving
+/// a whole text per subsystem cost several passes per keystroke, so
+/// the editor tokenizes once (cached in `Tools`) and every consumer
+/// reads the same tokens.
+pub(super) fn tokenize(source: &str, lua: bool) -> Vec<Token> {
+    tokens(source, lua)
+}
+
 /// The tokens of `source` as [`Lexed`], in order, covering every byte.
 pub(super) fn lexed(source: &str, lua: bool) -> Vec<Lexed> {
-    tokens(source, lua)
-        .into_iter()
+    lexed_tokens(&tokens(source, lua), source)
+}
+
+/// [`lexed`] over tokens already lexed (the shared tokenization).
+pub(super) fn lexed_tokens(tokens: &[Token], source: &str) -> Vec<Lexed> {
+    tokens
+        .iter()
+        .cloned()
         .map(|token| {
             let kind = match token.kind {
                 Kind::String | Kind::Number | Kind::Float => Lex::Atom,
@@ -576,8 +597,15 @@ pub(crate) fn highlight(source: &str) -> Vec<(Range<usize>, ColorRole)> {
         .collect()
 }
 
+#[cfg(test)]
 pub(super) fn overview_lines(source: &str, lua: bool, tab: usize) -> Vec<(Option<(usize, usize)>, ColorRole)> {
-    let spans = tokens(source, lua);
+    overview_lines_tokens(&tokens(source, lua), source, tab)
+}
+
+/// [`overview_lines`] over tokens already lexed (the shared
+/// tokenization), so the minimap does not lex the text again.
+pub(super) fn overview_lines_tokens(tokens: &[Token], source: &str, tab: usize) -> Vec<(Option<(usize, usize)>, ColorRole)> {
+    let spans = tokens;
     let mut token = 0;
     let mut start = 0;
     source
@@ -696,6 +724,34 @@ impl Highlighter {
         whole_words: bool,
         lua: bool,
     ) -> LayoutJob {
+        self.custom_tokens(
+            source,
+            p,
+            font,
+            settings,
+            query,
+            insensitive,
+            whole_words,
+            lua,
+            &tokens(source, lua),
+        )
+    }
+
+    /// [`Self::custom`] over tokens already lexed (the shared
+    /// tokenization), for the editor's layouter.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn custom_tokens(
+        &mut self,
+        source: &str,
+        p: &Palette,
+        font: FontId,
+        settings: &ScriptSettings,
+        query: &str,
+        insensitive: bool,
+        whole_words: bool,
+        lua: bool,
+        tokens: &[Token],
+    ) -> LayoutJob {
         let style = Style::new(p, font, settings, query, insensitive, whole_words);
         let keywords = lsl_keywords::generation();
         if self.style.as_ref() != Some(&style) || self.job.text != source || self.keywords != keywords || self.lua != lua {
@@ -705,10 +761,9 @@ impl Highlighter {
                 text: source.into(),
                 ..Default::default()
             };
-            let tokens = tokens(source, lua);
             // LSL's <r, g, b> literals; SLua writes vector(…) calls
-            self.colors = if lua { Vec::new() } else { color_literals(source, &tokens) };
-            for token in tokens {
+            self.colors = if lua { Vec::new() } else { color_literals(source, tokens) };
+            for token in tokens.iter().cloned() {
                 let format = TextFormat {
                     font_id: style.font.clone(),
                     color: style.colors[token.kind as usize],

@@ -25,7 +25,7 @@ pub(super) struct State {
 }
 
 impl State {
-    pub fn sync(&mut self, source: &str) {
+    pub fn sync(&mut self, source: &str, shared: Option<&[syntax::Token]>) {
         if self.source == source {
             return;
         }
@@ -58,18 +58,24 @@ impl State {
             })
             .collect();
         let starts: Vec<_> = std::iter::once(0).chain(source.match_indices('\n').map(|(i, _)| i + 1)).collect();
-        self.blocks = syntax::brace_pairs(source)
-            .into_iter()
-            .filter_map(|(open, close)| {
-                let first = starts.partition_point(|&start| start <= open) - 1;
-                let last = starts.partition_point(|&start| start <= close) - 1;
-                (last > first + 1).then(|| Block {
-                    open,
-                    hidden: starts[first + 1]..starts[last],
-                    lines: last - first - 1,
-                })
+        // The shared tokens are the editor's own lexing; brace pairs
+        // historically read the LSL lexing even for Lua (the layouter
+        // passes them only for LSL), so Lua keeps its own scan here.
+        self.blocks = match shared {
+            Some(tokens) => syntax::brace_pairs_tokens(tokens, source),
+            None => syntax::brace_pairs(source),
+        }
+        .into_iter()
+        .filter_map(|(open, close)| {
+            let first = starts.partition_point(|&start| start <= open) - 1;
+            let last = starts.partition_point(|&start| start <= close) - 1;
+            (last > first + 1).then(|| Block {
+                open,
+                hidden: starts[first + 1]..starts[last],
+                lines: last - first - 1,
             })
-            .collect();
+        })
+        .collect();
         self.collapsed.retain(|open| self.blocks.iter().any(|b| b.open == *open));
         self.source = source.to_owned();
     }
@@ -248,7 +254,7 @@ mod tests {
         let p = crate::theme::Theme::default().palette();
         let source = format!("default {{ // {}\n    llOwnerSay(\"hidden\");\n}}", "long header ".repeat(15));
         let mut state = State::default();
-        state.sync(&source);
+        state.sync(&source, None);
         state.collapse_all();
         let mut expected_y = 0.0;
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -282,7 +288,7 @@ mod tests {
         let ctx = egui::Context::default();
         let source = "default {\n    event() {\n        // éあ\n        llSay(0, \"{}\");\n    }\n}\n";
         let mut state = State::default();
-        state.sync(source);
+        state.sync(source, None);
         assert_eq!(state.blocks.len(), 2);
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let job = LayoutJob::simple(source.into(), egui::FontId::monospace(14.0), egui::Color32::WHITE, f32::INFINITY);
@@ -377,11 +383,11 @@ mod tests {
     fn fold_positions_follow_edits_and_navigation_reveals_the_destination() {
         let original = "// {\ndefault {\n    event() {\n        code;\n    }\n}";
         let mut state = State::default();
-        state.sync(original);
+        state.sync(original, None);
         assert_eq!(state.blocks.len(), 2);
         state.collapse_all();
         let updated = format!("// éあ\n{original}");
-        state.sync(&updated);
+        state.sync(&updated, None);
         assert_eq!(state.collapsed.len(), 2);
         let at = updated[..updated.find("code").expect("code")].chars().count();
         assert!(state.reveal(CCursor::new(at)));
