@@ -356,7 +356,7 @@ pub(super) struct Tools {
     /// click opens the source, not the preprocessed text.
     pub error_in_source: Vec<bool>,
     pub reset_history: bool,
-    footer_height: f32,
+    pub(super) footer_height: f32,
     /// What the strip over the source last showed when it was put away:
     /// it stays away until that key changes or a new word arrives.
     pub(super) strip_put_away: Option<String>,
@@ -2525,6 +2525,7 @@ fn console_panel(
 
     let mut pick = None;
     let panel_h = settings.console_height_px().min(max_h);
+
     ui.spacing_mut().item_spacing.y = 0.0;
     // The panel docks flush under the handle and nests into the
     // status bar below: top and side strokes at the bar's own
@@ -2548,6 +2549,12 @@ fn console_panel(
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     ui.set_width(ui.available_width());
+                    // The frame takes the dragged height even when
+                    // the lines fill only part of it (an empty
+                    // console, one line): sized to its content
+                    // alone, the shortfall would sit as a gap
+                    // under the status bar.
+                    ui.set_min_height(inner_h);
                     let inner_top = ui.cursor().top();
                     // The header is just the title and its icons:
                     // the filter field lives in a popup under the

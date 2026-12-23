@@ -4584,6 +4584,67 @@ print(\"bye\")"
     }
 
     #[test]
+    fn opening_the_console_leaves_no_gap_below_the_status_bar() {
+        let ctx = egui::Context::default();
+        let mut editors = Editors::default();
+        let mut settings = settings::ScriptSettings::default();
+        let target = target(41);
+        let source = (0..80).map(|n| format!("    llSay(0, \"line {n}\");\n")).collect::<String>();
+        open_loaded(&mut editors, target, "Console window", &source);
+        super::super::widgets::place_floater(&ctx, WINDOW_ID, egui::pos2(100.0, 100.0), Vec2::new(660.0, 520.0));
+        settle_settings(&ctx, &mut editors, &mut settings);
+        let win0 = ctx.memory(|m| m.area_rect(egui::Id::unique(WINDOW_ID))).expect("window closed");
+        let src0 = doc(&editors, target).tools.source_rect.expect("source closed");
+        let footer0 = doc(&editors, target).tools.footer_height;
+        let gap_closed = win0.bottom() - (src0.bottom() + footer0);
+        // Activate it the way the human does: click the status bar's
+        // console toggle (the flip lands mid-frame, in the footer).
+        let output = frame_settings(&ctx, &mut editors, &mut settings, vec![]);
+        let glyph = crate::ui::icons::global("layout-bottombar-filled").map(|t| t.id());
+        fn find_icon(shape: &egui::Shape, texture: Option<egui::TextureId>) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Mesh(mesh) if Some(mesh.texture_id) == texture => Some(mesh.calc_bounds().center()),
+                // Without the filled icon loaded the bare button
+                // paints its name as text.
+                egui::Shape::Text(t) if t.galley.job.text == "layout-bottombar-filled" => Some(t.pos + t.galley.size() / 2.0),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find_icon(s, texture)),
+                _ => None,
+            }
+        }
+        let toggle = output
+            .shapes
+            .iter()
+            .find_map(|s| find_icon(&s.shape, glyph))
+            .expect("console toggle in the status bar");
+        click_at(&ctx, &mut editors, &mut settings, toggle);
+        assert!(editors.console_panel.open, "the toggle opened the console");
+        let mut rects = Vec::new();
+        for _ in 0..3 {
+            frame_settings(&ctx, &mut editors, &mut settings, vec![]);
+            rects.push(ctx.memory(|m| m.area_rect(egui::Id::unique(WINDOW_ID))).expect("window open"));
+        }
+        let win1 = *rects.last().expect("frames");
+        let console_rect = editors.console_panel.rect.expect("console panel");
+        let footer1 = doc(&editors, target).tools.footer_height;
+        let gap_open = win1.bottom() - (console_rect.bottom() + footer1);
+        let src1 = doc(&editors, target).tools.source_rect.expect("source open");
+        // Same opening, but preset before the frames (the demo path):
+        editors.console_panel.open = false;
+        settle_settings(&ctx, &mut editors, &mut settings);
+        editors.console_panel.open = true;
+        settle_settings(&ctx, &mut editors, &mut settings);
+        let win2 = ctx.memory(|m| m.area_rect(egui::Id::unique(WINDOW_ID))).expect("window preset");
+        let console2 = editors.console_panel.rect.expect("console panel preset");
+        let src2 = doc(&editors, target).tools.source_rect.expect("source preset");
+        let gap_preset = win2.bottom() - (console2.bottom() + footer1);
+        assert!(
+            rects.iter().all(|r| r.top() == win0.top() && r.bottom() == win0.bottom()) && gap_open <= gap_closed + 2.0,
+            "activation changed the window height or left a gap: {win0:?} -> {rects:?} (gap closed {gap_closed} open {gap_open} preset {gap_preset}, footer {footer0}->{footer1}, src1 {src1:?} src2 {src2:?}, console_h {}, win2 {win2:?} console2 {console2:?})",
+            settings.console_height_px()
+        );
+    }
+
+    #[test]
     fn reopening_a_script_keeps_the_target_it_was_saved_with() {
         let mut editors = Editors::default();
         let slua = target(1);
