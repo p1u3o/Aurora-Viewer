@@ -425,7 +425,6 @@ fn pool_join_mask(pools: &[PoolSlab], i: usize, sea: &dyn Fn(Vec2) -> Option<f32
 const POOL_PIECE_MAX: f32 = 12.0;
 
 /// How many grid pieces `s` draws as, per axis: one for ordinary pools.
-#[allow(dead_code)]
 fn pool_pieces(s: &PoolSlab) -> (usize, usize) {
     let nu = ((2.0 * Vec2::from_array(s.a).length() / POOL_PIECE_MAX).ceil() as usize).max(1);
     let nv = ((2.0 * Vec2::from_array(s.b).length() / POOL_PIECE_MAX).ceil() as usize).max(1);
@@ -440,7 +439,6 @@ fn piece_window(i: usize, n: usize) -> (f32, f32) {
 }
 
 /// Pieces over all gridded pools, in record order.
-#[allow(dead_code)]
 fn piece_count(pools: &[PoolSlab], gridable: &[bool]) -> usize {
     pools
         .iter()
@@ -461,17 +459,6 @@ pub struct PoolGrids {
 }
 
 impl PoolGrids {
-    #[allow(dead_code)]
-    pub fn clear(&mut self, renderer: &mut Renderer) {
-        for (record, _, _) in self.records.drain(..) {
-            renderer.records.free(record);
-        }
-        if let Some(mesh) = self.mesh.take() {
-            renderer.free_mesh(mesh);
-        }
-        self.key.clear();
-    }
-
     fn grid_mesh(renderer: &mut Renderer) -> Option<MeshAlloc> {
         let n = POOL_GRID_N;
         let mut vertices = Vec::with_capacity((n + 1) * (n + 1));
@@ -574,7 +561,6 @@ impl PoolGrids {
     /// Whether every gridded pool has live grid draws (the mesh built and a
     /// record per piece): only then do the slabs' own top quads stay out of
     /// the water list.
-    #[allow(dead_code)]
     pub fn covers_all(&self, pools: &[PoolSlab], gridable: &[bool]) -> bool {
         self.mesh.is_some() && self.records.len() == piece_count(pools, gridable) && self.key.len() == pools.len()
     }

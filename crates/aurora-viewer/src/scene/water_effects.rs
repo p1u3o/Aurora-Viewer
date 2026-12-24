@@ -373,7 +373,6 @@ fn scan_due(last: Option<f32>, time: f32) -> bool {
 /// top looks up. Ported from `feat/wip/water-prims` (slab extraction only).
 /// A slab at most this thick is a plane, and its water reaches the ground
 /// it lies over; anything thicker has a bed of its own.
-#[allow(dead_code)]
 const THIN: f32 = 0.5;
 
 /// How upward a prim's most upward face must look for the prim to hold pool
@@ -987,14 +986,20 @@ impl Effects {
                 // first request took, and that grid was baked from the old
                 // region's shores)
                 shore_tag: self.shore_tag,
+                // pools are prim water: they stay with the region water off,
+                // and keep their scan pace (`prim_at`)
+                prim: std::mem::take(&mut self.prim),
+                prim_at: self.prim_at,
                 ..Default::default()
             };
         }
+        // The pools follow their own switch alone (`refresh_prim` clears the
+        // list when it is off), independent of the region water.
+        refresh_prim(scene, world, eye, time, &mut self.prim_at, &mut self.prim, settings);
         let sea = self.sea.sea();
         if settings.flags() == 0 {
             return Default::default();
         }
-        refresh_prim(scene, world, eye, time, &mut self.prim_at, &mut self.prim, settings);
         self.geometry = (settings.waves || settings.interactions).then_some(settings.quality);
         let range = settings.range();
         let extent = range * 2.0;

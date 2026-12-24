@@ -100,8 +100,8 @@ pub struct Env<'a> {
     pub zoom_fraction: f32,
     /// The saved ShowPropertyLines switch, shared with both world menus.
     pub property_lines: &'a mut bool,
-    /// Preferences > Graphics > Aurora water: the Texture panel offers
-    /// "Render as water" only while the water effects are on.
+    /// Preferences > Graphics > Upgraded Prim Water: the Texture panel offers
+    /// "Render as water" only while the prim-water upgrade is on.
     pub water_effects: bool,
     pub demo: bool,
 }

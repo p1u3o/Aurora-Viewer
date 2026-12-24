@@ -609,8 +609,8 @@ fn footer(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut Worl
             tool.edit_faces(world, |f, _, _| f.texture = DEFAULT_TEXTURE);
         }
     }
-    // Aurora's water effects are what turns such a face into water: with them
-    // off the option would set a texture nothing draws with.
+    // The prim-water upgrade turns such a face into water: with it off the
+    // option would set a texture nothing draws with.
     if env.water_effects {
         let surface = sel
             .iter()
