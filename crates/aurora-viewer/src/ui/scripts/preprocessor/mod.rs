@@ -681,15 +681,15 @@ fn strip_markers(text: &str, files: &[String]) -> (String, Vec<Option<Origin>>) 
 /// A compile error of the uploaded text told where it is in the script: an
 /// error of the script itself moves to its own line (true: the click opens
 /// the source), one of an include names the file and its line. The server
-/// counts LSL lines from 0. Without an origin the error stays as it came.
+/// counts its lines from 1. Without an origin the error stays as it came.
 pub(super) fn map_error(error: &str, origins: &[Option<Origin>]) -> (String, bool) {
     let Some((line, column)) = super::editing::error_location(error) else {
         return (error.into(), false);
     };
-    match origins.get(line).cloned().flatten() {
+    match origins.get(line.saturating_sub(1)).cloned().flatten() {
         Some(Origin { file: None, line }) => {
             let rest = error.split_once(')').map_or("", |(_, rest)| rest);
-            (format!("({}, {column}){rest}", line.saturating_sub(1)), true)
+            (format!("({line}, {column}){rest}"), true)
         }
         Some(Origin { file: Some(file), line }) => (
             format!(
@@ -703,7 +703,9 @@ pub(super) fn map_error(error: &str, origins: &[Option<Origin>]) -> (String, boo
 }
 
 fn diagnostic(file: &str, line: usize, message: &str) -> String {
-    format!("({line}, 0) {file}: {message}")
+    // Callers pass the editor's 0-based line; diagnostics carry the
+    // compiler's 1-based one, like a server error.
+    format!("({}, 0) {file}: {message}", line + 1)
 }
 
 fn identifier(text: &str) -> bool {
@@ -842,17 +844,18 @@ mod tests {
         assert_eq!(output.origins.len(), output.uploaded.lines().count());
         let lines: Vec<&str> = output.uploaded.split('\n').collect();
         let at = |text: &str| lines.iter().rposition(|l| l.contains(text)).expect(text);
-        // main script: the error goes to its line in the editor (0-based)
+        // main script: the error goes to its line in the editor, in
+        // the compiler's 1-based counting like the error that came in
         let (error, in_source) = map_error(
-            &format!("({}, 20) : ERROR : Name not defined within scope", at("bad;")),
+            &format!("({}, 20) : ERROR : Name not defined within scope", at("bad;") + 1),
             &output.origins,
         );
         assert!(in_source);
-        assert_eq!(error, "(3, 20) : ERROR : Name not defined within scope");
+        assert_eq!(error, "(4, 20) : ERROR : Name not defined within scope");
         // include: the error names the file and its own line (1-based)
-        let (error, in_source) = map_error(&format!("({}, 4) : ERROR : Syntax error", at("oops;")), &output.origins);
+        let (error, in_source) = map_error(&format!("({}, 4) : ERROR : Syntax error", at("oops;") + 1), &output.origins);
         assert!(!in_source);
-        assert!(error.starts_with(&format!("({}, 4) : ERROR : Syntax error ", at("oops;"))));
+        assert!(error.starts_with(&format!("({}, 4) : ERROR : Syntax error ", at("oops;") + 1)));
         assert!(error.contains("lib.lsl") && error.contains('2'), "{error}");
         // the unprocessed copy and unknown lines stay as they came
         assert_eq!(

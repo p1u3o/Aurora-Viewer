@@ -531,9 +531,9 @@ impl Editors {
     }
 
     /// What a click in the output console asked for: empty the store,
-    /// or show the script a line names at the line it names (the line
-    /// counted as that editor counts its lines, so the caret lands
-    /// on it).
+    /// or show the script a line names at the line it names (the
+    /// compiler counts its lines from 1, so the caret lands on the
+    /// line it counted).
     fn apply_console_pick(&mut self, ctx: &egui::Context, pick: Option<view::ConsolePick>) {
         match pick {
             Some(view::ConsolePick::Clear) => self.console_lines.clear(),
@@ -542,7 +542,7 @@ impl Editors {
                 if let Some(line) = line
                     && let Some(e) = self.documents.iter_mut().find(|e| e.target == target)
                 {
-                    let index = line.saturating_sub(e.first_line());
+                    let index = line.saturating_sub(1);
                     let mut offset = 0usize;
                     for row in e.source.lines().take(index) {
                         offset += row.chars().count() + 1;
@@ -4651,6 +4651,28 @@ print(\"bye\")"
     }
 
     #[test]
+    fn a_console_error_opens_at_the_line_the_compiler_counted() {
+        // The compiler counts lines from 1; the LSL gutter counts
+        // from 0. A "(10, ...)" error is on the tenth line (index 9),
+        // where the gutter says 9.
+        let ctx = egui::Context::default();
+        let mut editors = Editors::default();
+        let target = target(48);
+        let source = "default\n{\n    state_entry()\n    {\n        llSay(0, \"Hello, Avatar!\");\n    }\n\n    touch_start(integer total_number)\n    {\n        llSay(0, \"Touched.\");fafa\n    }\n}\n";
+        open_loaded(&mut editors, target, "Gate", source);
+        let mut settings = settings::ScriptSettings::default();
+        settle_settings(&ctx, &mut editors, &mut settings);
+        editors.apply_console_pick(&ctx, Some(view::ConsolePick::OpenAt(target, Some(10))));
+        frame_settings(&ctx, &mut editors, &mut settings, vec![]);
+        let want: usize = source.lines().take(9).map(|l| l.chars().count() + 1).sum();
+        assert_eq!(
+            editing::cursor(&ctx, source_id(target)).primary.index.0,
+            want,
+            "the caret lands at the start of the tenth line"
+        );
+    }
+
+    #[test]
     fn reopening_a_script_keeps_the_target_it_was_saved_with() {
         let mut editors = Editors::default();
         let slua = target(1);
@@ -4933,7 +4955,7 @@ print(\"bye\")"
                 asset: Uuid::from_u128(43),
                 compiled: false,
                 checked: true,
-                errors: vec!["(2, 3) Syntax error".into()],
+                errors: vec!["(3, 3) Syntax error".into()],
             }),
         );
         for _ in 0..3 {
@@ -4947,12 +4969,12 @@ print(\"bye\")"
             "the readable message rides in the strip"
         );
         assert_eq!(
-            strip_word_count(&output, &aurora_i18n::tr!("script-top-diag-location", line = 2i64, column = 3i64)),
+            strip_word_count(&output, &aurora_i18n::tr!("script-top-diag-location", line = 3i64, column = 3i64)),
             1,
             "its place rides muted beside it"
         );
         assert_eq!(
-            strip_word_count(&output, "(2, 3) Syntax error"),
+            strip_word_count(&output, "(3, 3) Syntax error"),
             0,
             "the raw compiler line does not show"
         );
@@ -5076,7 +5098,7 @@ print(\"bye\")"
 
         // Under the pointer the panel goes half clear, so the source
         // behind it shows through; away from it, it is opaque again.
-        editors.documents[0].errors = vec!["(2, 3) Syntax error".into()];
+        editors.documents[0].errors = vec!["(3, 3) Syntax error".into()];
         for _ in 0..3 {
             output = frame_settings(&ctx, &mut editors, &mut settings, vec![]);
         }
@@ -5157,12 +5179,12 @@ print(\"bye\")"
                 compiled: false,
                 checked: true,
                 errors: vec![
-                    "(0, 1) first error".into(),
-                    "(0, 2) second error".into(),
-                    "(1, 1) third error".into(),
-                    "(1, 2) fourth error".into(),
-                    "(2, 1) fifth error".into(),
-                    "(2, 2) sixth error".into(),
+                    "(1, 1) first error".into(),
+                    "(1, 2) second error".into(),
+                    "(2, 1) third error".into(),
+                    "(2, 2) fourth error".into(),
+                    "(3, 1) fifth error".into(),
+                    "(3, 2) sixth error".into(),
                 ],
             }),
         );

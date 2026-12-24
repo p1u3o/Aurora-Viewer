@@ -2159,10 +2159,12 @@ fn top_strip(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, id: Id, actions: &m
     {
         let in_source = e.tools.error_in_source.get(index).copied().unwrap_or(false);
         e.tools.processed = !in_source && e.tools.diagnostics_processed && !e.tools.processed_source.is_empty();
-        // a Lua error's line counts from 1
+        // The compiler counts its lines from 1 in both languages;
+        // the editor's index is one less (the LSL gutter's 0-based
+        // numbering is display only, see first_line).
         let at = editing::line_cursor(
             if e.tools.processed { &e.tools.processed_source } else { &e.source },
-            line.saturating_sub(e.first_line()),
+            line.saturating_sub(1),
             column,
         );
         editing::select(&ctx, visible_id(id, e.tools.processed), at..at, true);
@@ -4205,7 +4207,7 @@ fn minimap<R>(
             processed == e.tools.processed
         })
         .filter_map(|(_, error)| editing::error_location(error))
-        .map(|(line, _)| line.saturating_sub(e.first_line()))
+        .map(|(line, _)| line.saturating_sub(1))
         .collect();
     let bar_width = (rect.width() - 4.0).max(0.0);
     let edge = rect.left() + bar_width;
