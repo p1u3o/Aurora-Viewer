@@ -2151,6 +2151,21 @@ impl Editors {
                 }
             }
             self.resolve_tab_drop(ctx);
+            // Torn out and over no bar (over the desktop): the
+            // carried tab still follows the pointer, on a
+            // foreground layer (a bar's own preview covers the
+            // pointer being over a bar).
+            if let Some(d) = self.drag_tab.as_ref().filter(|d| d.torn_off) {
+                let over_any_bar = ctx.input(|i| i.pointer.interact_pos()).is_some_and(|pointer| {
+                    self.windows
+                        .iter()
+                        .any(|w| w.tabs_state.bar_rect.is_some_and(|r| r.contains(pointer)))
+                });
+                if !over_any_bar {
+                    let panel_fill = settings.color(settings::ColorRole::Background, p);
+                    view::paint_tab_drag_preview(ctx, p, d, panel_fill);
+                }
+            }
             // The unsaved-changes prompt: one tab at a time. Cancel also
             // stops the close operation of that tab's window.
             let mut stop_close = false;

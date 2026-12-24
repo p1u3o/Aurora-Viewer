@@ -1451,6 +1451,65 @@ fn paint_document_tab(
     }
 }
 
+/// The carried tab torn out of its bar, following the pointer over
+/// the desktop as well as over a bar: painted on a foreground layer
+/// after every window has drawn, since a bar's own painter is
+/// clipped to its window. The bar under the pointer paints its own
+/// preview at the pointer; this covers everywhere else, so the tab
+/// never vanishes mid-drag.
+pub(super) fn paint_tab_drag_preview(ctx: &egui::Context, p: &Palette, d: &TabDrag, panel_fill: egui::Color32) {
+    let Some(pointer) = ctx.input(|i| i.pointer.interact_pos()) else {
+        return;
+    };
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(pointer.x - d.grab_dx, pointer.y - d.grab_dy),
+        Vec2::new(d.width, DOCUMENT_TAB_H - 6.0),
+    );
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::unique("script_tab_drag_preview"),
+    ));
+    let radius = ctx.global_style().visuals.window_corner_radius;
+    let mut top_radius = radius;
+    top_radius.sw = 0;
+    top_radius.se = 0;
+    painter.rect_filled(rect, top_radius, panel_fill);
+    let stroke = surface_stroke(p);
+    painter.rect_stroke(rect, top_radius, stroke, egui::StrokeKind::Inside);
+    let cover = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + stroke.width, rect.bottom() - stroke.width),
+        egui::pos2(rect.right() - stroke.width, rect.bottom()),
+    );
+    painter.rect_filled(cover, 0.0, panel_fill);
+    let mut left = rect.left() + 10.0;
+    if d.dirty {
+        painter.circle_filled(egui::pos2(left + 4.0, rect.center().y), 3.5, p.warn);
+        left += 14.0;
+    }
+    tab_icon(
+        &painter,
+        if d.object { "cube" } else { "folder-filled" },
+        if d.object { "▦" } else { "▤" },
+        egui::pos2(left + 6.0, rect.center().y),
+        12.0,
+        p.muted,
+    );
+    left += 18.0;
+    let name_w = (d.width - 10.0 - if d.dirty { 14.0 } else { 0.0 } - 18.0 - 6.0 - 18.0 - 8.0).max(0.0);
+    let font = ctx
+        .global_style()
+        .override_font_id
+        .clone()
+        .unwrap_or_else(|| egui::FontId::proportional(12.0));
+    let mut name = d.name.clone();
+    while !name.is_empty() && ctx.fonts_mut(|f| f.layout_no_wrap(name.clone(), font.clone(), egui::Color32::PLACEHOLDER).size().x) > name_w
+    {
+        name.pop();
+    }
+    let galley = ctx.fonts_mut(|f| f.layout_no_wrap(name, font, egui::Color32::PLACEHOLDER));
+    crate::ui::widgets::paint_row_text(&painter, galley, left, rect.center().y, p.ink);
+}
+
 /// The document tabs under the toolbar: one tab per open script, in the
 /// order they were opened, with the selected one lit like the shared tab
 /// strips (`widgets::tabs`) and a dot on an unsaved one. The bar scrolls
