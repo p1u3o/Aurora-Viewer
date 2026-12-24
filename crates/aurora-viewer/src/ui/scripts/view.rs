@@ -1325,6 +1325,8 @@ pub(super) enum TabPick {
     Close(aurora_net::scripts::ScriptTarget),
     CloseOthers(aurora_net::scripts::ScriptTarget),
     CloseAll,
+    /// Detach this tab into a window of its own.
+    Detach(aurora_net::scripts::ScriptTarget),
     /// A tab dragged to a new place: its index among the tabs without it.
     Reorder {
         target: aurora_net::scripts::ScriptTarget,
@@ -1628,6 +1630,9 @@ pub(super) fn document_tabs(
                 }
                 if menu::item_if(ui, p, "files", aurora_i18n::tr!("script-tab-close-others"), tabs.len() > 1) && pick.is_none() {
                     pick = Some(TabPick::CloseOthers(e.target));
+                }
+                if menu::item_if(ui, p, "unlink", aurora_i18n::tr!("script-tab-detach"), tabs.len() > 1) && pick.is_none() {
+                    pick = Some(TabPick::Detach(e.target));
                 }
                 if menu::item(ui, p, "stack-2", aurora_i18n::tr!("script-tab-close-all")) && pick.is_none() {
                     pick = Some(TabPick::CloseAll);

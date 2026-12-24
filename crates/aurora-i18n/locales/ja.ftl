@@ -10907,6 +10907,7 @@ script-tab-processed = プリプロセス済み
 script-tab-close = タブを閉じる
 script-tab-close-others = 他のタブを閉じる
 script-tab-close-all = すべてのタブを閉じる
+script-tab-detach = 新しいウィンドウに切り離す
 script-tab-kind-inventory = インベントリ
 script-tab-kind-object = オブジェクト
 script-tab-kind-name = { $name } · { $kind }

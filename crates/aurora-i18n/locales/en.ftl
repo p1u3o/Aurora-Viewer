@@ -11033,6 +11033,7 @@ script-tab-processed = Preprocessed
 script-tab-close = Close tab
 script-tab-close-others = Close other tabs
 script-tab-close-all = Close all tabs
+script-tab-detach = Detach to new window
 script-tab-kind-inventory = Inventory
 script-tab-kind-object = Object
 script-tab-kind-name = { $name } · { $kind }

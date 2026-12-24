@@ -463,6 +463,7 @@ impl App {
                     | "object-running"
                     | "tabs"
                     | "tabs-overflow"
+                    | "tabs-detach"
             ) {
                 crate::world::inventory::demo::seed(&mut self.world.inventory, self.world.agent_id);
                 let item = Uuid::from_u128(8102);
@@ -583,7 +584,7 @@ impl App {
                 // inventory that opened it from covering it.
                 self.panels.inventory = false;
             }
-            if matches!(mode.as_str(), "tabs" | "tabs-overflow") {
+            if matches!(mode.as_str(), "tabs" | "tabs-overflow" | "tabs-detach") {
                 // An inventory script, then a script of the plaza torus
                 // and of another object: all three take tabs in the one
                 // editor window, the last opened on show. The overflow
@@ -646,7 +647,7 @@ impl App {
                 }
             }
         }
-        if self.frame_count == 320 && matches!(mode.as_str(), "tabs" | "tabs-overflow") {
+        if self.frame_count == 320 && matches!(mode.as_str(), "tabs" | "tabs-overflow" | "tabs-detach") {
             // The inventory tab is left with an unsaved draft (its dot).
             let inv = ScriptTarget {
                 object: Uuid::nil(),
@@ -654,6 +655,13 @@ impl App {
             };
             self.script_editors
                 .demo_edit(inv, format!("{TABS_INV_SOURCE}// unsaved draft\n"), false);
+            if mode == "tabs-detach"
+                && let Some(target) = self.script_editors.documents.get(1).map(|e| e.target)
+            {
+                // The middle tab (the torus script) in a window of
+                // its own, beside the window holding the rest.
+                self.script_editors.detach_tab(&self.egui_ctx, target);
+            }
         }
         if self.frame_count == 320
             && matches!(

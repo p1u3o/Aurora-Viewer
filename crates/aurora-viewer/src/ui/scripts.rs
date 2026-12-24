@@ -273,32 +273,73 @@ impl Editor {
     }
 }
 
-pub struct Editors {
-    pub documents: Vec<Editor>,
-    /// Single window mode (the tabs preference, synced from the
-    /// settings each frame): every script shares one window as tabs;
-    /// off, each script keeps its own window as before.
-    single_window: bool,
-    /// The tab on show, by its document identity (object plus item):
-    /// two scripts of one name stay independent documents.
+/// One editor window in single-window mode: its tabs in order, the
+/// one on show, and that window's own tab-bar, focus and close state.
+/// Documents live in `Editors::documents` either way (identity is
+/// object plus item, so two scripts of one name stay independent);
+/// a window only holds targets in its chosen order.
+struct EditorWindow {
+    /// The floater's id: the shared `WINDOW_ID` for the first group,
+    /// `script_editor_group_<n>` for later ones (detached windows).
+    id: String,
+    tabs: Vec<ScriptTarget>,
+    /// The tab on show in this window.
     selected: Option<ScriptTarget>,
-    /// Give the keyboard to the selected document's source at its next
-    /// drawing, without moving its caret (a tab switch, a reopened
-    /// script, the neighbour of a closed tab).
+    /// Give the keyboard to this window's selected source at its
+    /// next drawing, without moving its caret (a tab switch, a
+    /// reopened script, the neighbour of a closed tab).
     focus_selected: bool,
-    /// The window's close cross was pressed while documents were still
-    /// unsaved: they are asked to save, discard or cancel one at a
-    /// time, and Cancel stops the whole operation.
-    closing_window: bool,
+    /// This window's close cross was pressed while its tabs were
+    /// still unsaved: they are asked one at a time, and Cancel
+    /// stops the whole operation.
+    closing: bool,
     /// The tab a close operation keeps ("Close other tabs"): it is
     /// neither prompted nor closed with the rest, and Cancel gives
     /// it the selection back.
     close_keep: Option<ScriptTarget>,
-    /// The document tab bar's kept state (scroll, rects, drag).
+    /// This window's tab bar state (scroll, rects, drag).
     tabs_state: view::TabBarState,
-    /// The tabs as last built for the bar, rebuilt only when a tab's
-    /// target, name or dirty state changes (no per-frame name clones).
+    /// Its tabs as last built for the bar, rebuilt only when a
+    /// tab's target, name or dirty state changes (no per-frame
+    /// name clones).
     tab_infos: Vec<view::TabInfo>,
+}
+
+impl EditorWindow {
+    fn new(id: String) -> Self {
+        Self {
+            id,
+            tabs: Vec::new(),
+            selected: None,
+            focus_selected: false,
+            closing: false,
+            close_keep: None,
+            tabs_state: view::TabBarState::default(),
+            tab_infos: Vec::new(),
+        }
+    }
+}
+
+pub struct Editors {
+    pub documents: Vec<Editor>,
+    /// Single window mode (the tabs preference, synced from the
+    /// settings each frame): every script shares one or more tabbed
+    /// windows (`windows`); off, each script keeps its own window
+    /// as before.
+    single_window: bool,
+    /// The tabbed editor windows (single-window mode only; empty
+    /// with separate windows). Every open document is in exactly
+    /// one window's `tabs`.
+    windows: Vec<EditorWindow>,
+    /// Index into `windows` of the window new scripts open in and
+    /// demo helpers drive: the last one selected in or focussed.
+    active_window: usize,
+    /// Counter for detached groups' floater ids.
+    next_group: u32,
+    /// The selection kept across separate-windows mode: with each
+    /// script in its own window it has no meaning while there, and
+    /// is the way back into single-window mode.
+    separate_selected: Option<ScriptTarget>,
     panels: dialogs::Panels,
     debug: debug::Debug,
     includes: std::collections::HashMap<Uuid, PendingInclude>,
@@ -329,12 +370,10 @@ impl Default for Editors {
         Self {
             documents: Vec::new(),
             single_window: settings::SINGLE_WINDOW_DEFAULT,
-            selected: None,
-            focus_selected: false,
-            closing_window: false,
-            close_keep: None,
-            tabs_state: view::TabBarState::default(),
-            tab_infos: Vec::new(),
+            windows: Vec::new(),
+            active_window: 0,
+            next_group: 1,
+            separate_selected: None,
             panels: dialogs::Panels::default(),
             debug: debug::Debug::default(),
             includes: std::collections::HashMap::new(),
@@ -470,10 +509,49 @@ impl Editors {
         std::mem::take(&mut self.compiled)
     }
 
-    /// The selected document's place in tab order.
+    /// The selected document's place in the documents list: the
+    /// active window's selection in single-window mode, the kept
+    /// selection in separate-windows mode.
     fn selected_index(&self) -> Option<usize> {
-        let want = self.selected?;
+        let want = if self.single_window {
+            self.windows.get(self.active_window).and_then(|w| w.selected)?
+        } else {
+            self.separate_selected?
+        };
         self.documents.iter().position(|e| e.target == want)
+    }
+
+    /// The index of the window holding `target`'s tab, if any.
+    fn window_of(&self, target: ScriptTarget) -> Option<usize> {
+        self.windows.iter().position(|w| w.tabs.contains(&target))
+    }
+
+    /// The active window, creating the shared one when there is
+    /// none yet (the first script opened, or the first after every
+    /// window closed).
+    fn ensure_window(&mut self) -> usize {
+        if self.windows.is_empty() {
+            self.windows.push(EditorWindow::new(WINDOW_ID.into()));
+            self.active_window = 0;
+        }
+        if self.active_window >= self.windows.len() {
+            self.active_window = self.windows.len() - 1;
+        }
+        self.active_window
+    }
+
+    /// The tab that takes `target`'s place within its window once
+    /// it is gone: its right neighbour in that window, else its
+    /// left one.
+    fn neighbor_in(&self, wi: usize, target: ScriptTarget) -> Option<ScriptTarget> {
+        let w = self.windows.get(wi)?;
+        let at = w.tabs.iter().position(|t| *t == target)?;
+        let alive = |t: &ScriptTarget| self.documents.iter().any(|e| e.target == *t && !e.closed);
+        w.tabs[at + 1..]
+            .iter()
+            .copied()
+            .find(|t| alive(t))
+            .or_else(|| w.tabs[..at].iter().rev().copied().find(|t| alive(t)))
     }
 
     /// The document the demo helpers drive: the selected one, or the
@@ -508,12 +586,16 @@ impl Editors {
         if !self.documents.iter().any(|e| e.target == target) {
             return;
         }
-        if self.selected == Some(target) {
-            self.focus_selected = true;
-            self.tabs_state.reveal = true;
+        let Some(wi) = self.window_of(target) else {
+            return;
+        };
+        self.active_window = wi;
+        if self.windows[wi].selected == Some(target) {
+            self.windows[wi].focus_selected = true;
+            self.windows[wi].tabs_state.reveal = true;
             return;
         }
-        if let Some(outgoing) = self.selected
+        if let Some(outgoing) = self.windows[wi].selected
             && let Some(e) = self.documents.iter_mut().find(|e| e.target == outgoing)
         {
             e.colors.cancel(&mut e.source);
@@ -521,10 +603,10 @@ impl Editors {
             // the prompt belongs to the tab on show.
             e.close_prompt = false;
         }
-        self.selected = Some(target);
+        self.windows[wi].selected = Some(target);
         self.panels.search.open = false;
-        self.focus_selected = true;
-        self.tabs_state.reveal = true;
+        self.windows[wi].focus_selected = true;
+        self.windows[wi].tabs_state.reveal = true;
         if let Some(e) = self.documents.iter_mut().find(|e| e.target == target) {
             e.tools.restore_scroll = true;
         }
@@ -631,58 +713,155 @@ impl Editors {
         }
     }
 
-    /// "Close other tabs": the clean ones close at once, the unsaved
-    /// ones are prompted in turn (the window-close machinery, keeping
-    /// this tab), and Cancel stops it with this tab shown again.
+    /// "Close other tabs" in `keep`'s window: the window's clean
+    /// ones close at once, the unsaved ones are prompted in turn
+    /// (the window-close machinery, keeping this tab), and Cancel
+    /// stops it with this tab shown again.
     fn request_close_others(&mut self, keep: ScriptTarget) {
+        let Some(wi) = self.window_of(keep) else {
+            return;
+        };
+        let tabs = self.windows[wi].tabs.clone();
         for e in &mut self.documents {
-            if e.target != keep && !e.dirty() && e.saving.is_none() {
+            if tabs.contains(&e.target) && e.target != keep && !e.dirty() && e.saving.is_none() {
                 e.closed = true;
             }
         }
-        self.closing_window = true;
-        self.close_keep = Some(keep);
-        self.advance_window_close();
+        self.windows[wi].closing = true;
+        self.windows[wi].close_keep = Some(keep);
+        self.advance_window_close(wi);
     }
 
-    /// "Close all tabs": the same turn-by-turn prompt over every tab.
-    fn request_close_all(&mut self) {
-        self.closing_window = true;
-        self.close_keep = None;
-        self.advance_window_close();
+    /// "Close all tabs" of one window: the same turn-by-turn prompt
+    /// over that window's tabs.
+    fn request_close_all(&mut self, wi: usize) {
+        if wi < self.windows.len() {
+            self.windows[wi].closing = true;
+            self.windows[wi].close_keep = None;
+            self.advance_window_close(wi);
+        }
     }
 
-    /// A tab dragged to `to` among the tabs without it takes that
-    /// place in tab order. Selection is by identity, so it already
-    /// follows the tab.
+    /// A tab dragged to `to` among its window's tabs without it
+    /// takes that place in that window's tab order. Selection is
+    /// by identity, so it already follows the tab.
     fn move_tab(&mut self, target: ScriptTarget, to: usize) {
-        let Some(from) = self.documents.iter().position(|e| e.target == target) else {
+        let Some(wi) = self.window_of(target) else {
             return;
         };
-        let e = self.documents.remove(from);
-        let to = to.min(self.documents.len());
-        self.documents.insert(to, e);
+        let tabs = &mut self.windows[wi].tabs;
+        let Some(from) = tabs.iter().position(|t| *t == target) else {
+            return;
+        };
+        let t = tabs.remove(from);
+        let to = to.min(tabs.len());
+        tabs.insert(to, t);
     }
 
-    /// The tab infos for the bar, rebuilt only when a tab's target,
-    /// name or dirty state actually changed (no name clones on the
-    /// frames in between).
-    fn refresh_tab_infos(&mut self) {
-        let stale = self.tab_infos.len() != self.documents.len()
-            || self
-                .tab_infos
-                .iter()
-                .zip(&self.documents)
-                .any(|(t, e)| t.target != e.target || t.name != e.name || t.dirty != e.dirty());
+    /// A fresh floater id for a detached window: the shared
+    /// `WINDOW_ID` while no window holds it, else a numbered group.
+    fn new_group_id(&mut self) -> String {
+        if self.windows.iter().all(|w| w.id != WINDOW_ID) {
+            return WINDOW_ID.into();
+        }
+        let id = format!("script_editor_group_{}", self.next_group);
+        self.next_group += 1;
+        id
+    }
+
+    /// Move `target`'s tab to window `wi` at `index` among that
+    /// window's tabs without it, selecting it there. The window it
+    /// left keeps its neighbour; left empty, it goes away. The
+    /// document itself does not move or reload.
+    #[allow(dead_code)] // cross-window drag lands with it (next step)
+    fn move_tab_to_window(&mut self, target: ScriptTarget, wi: usize, index: usize) {
+        if wi >= self.windows.len() || !self.single_window {
+            return;
+        }
+        let Some(from) = self.window_of(target) else {
+            return;
+        };
+        if from == wi {
+            self.move_tab(target, index);
+            self.select_tab(target);
+            return;
+        }
+        let dest_id = self.windows[wi].id.clone();
+        if let Some(at) = self.windows[from].tabs.iter().position(|t| *t == target) {
+            self.windows[from].tabs.remove(at);
+        }
+        if self.windows[from].tabs.is_empty() {
+            self.windows.remove(from);
+            if self.active_window >= self.windows.len() {
+                self.active_window = self.windows.len().saturating_sub(1);
+            }
+        } else {
+            self.repair_window_selection(from);
+        }
+        let Some(dest) = self.windows.iter().position(|w| w.id == dest_id) else {
+            return;
+        };
+        let at = index.min(self.windows[dest].tabs.len());
+        self.windows[dest].tabs.insert(at, target);
+        self.select_tab(target);
+    }
+
+    /// Detach `target`'s tab into a new window of its own, placed
+    /// a step past the window it left and sized like it: the
+    /// document itself does not move, reload or lose its place.
+    pub fn detach_tab(&mut self, ctx: &egui::Context, target: ScriptTarget) {
+        let Some(from) = self.window_of(target) else {
+            return;
+        };
+        let src_id = self.windows[from].id.clone();
+        let (pos, size) = match ctx.memory(|m| m.area_rect(egui::Id::unique(&src_id))) {
+            Some(r) => (r.min + Vec2::new(36.0, 36.0), r.size()),
+            None => (egui::pos2(160.0, 140.0), Vec2::new(660.0, 520.0)),
+        };
+        if let Some(at) = self.windows[from].tabs.iter().position(|t| *t == target) {
+            self.windows[from].tabs.remove(at);
+        }
+        if self.windows[from].tabs.is_empty() {
+            self.windows.remove(from);
+        } else {
+            self.repair_window_selection(from);
+        }
+        let id = self.new_group_id();
+        let mut w = EditorWindow::new(id.clone());
+        w.tabs = vec![target];
+        w.selected = Some(target);
+        w.focus_selected = true;
+        self.windows.push(w);
+        self.active_window = self.windows.len() - 1;
+        self.panels.search.open = false;
+        if let Some(e) = self.documents.iter_mut().find(|e| e.target == target) {
+            e.tools.restore_scroll = true;
+        }
+        super::widgets::place_floater(ctx, &id, pos, size);
+    }
+
+    /// One window's tab infos for its bar, rebuilt only when a
+    /// tab's target, name or dirty state actually changed (no
+    /// name clones on the frames in between).
+    fn refresh_tab_infos(&mut self, wi: usize) {
+        let stale = self.windows[wi].tab_infos.len() != self.windows[wi].tabs.len()
+            || self.windows[wi].tab_infos.iter().zip(&self.windows[wi].tabs).any(|(t, target)| {
+                self.documents
+                    .iter()
+                    .find(|e| e.target == *target)
+                    .is_none_or(|e| t.target != e.target || t.name != e.name || t.dirty != e.dirty())
+            });
         if stale {
-            self.tab_infos = self
-                .documents
+            self.windows[wi].tab_infos = self.windows[wi]
+                .tabs
                 .iter()
-                .map(|e| view::TabInfo {
-                    target: e.target,
-                    name: e.name.clone(),
-                    dirty: e.dirty(),
-                    object: !e.target.object.is_nil(),
+                .filter_map(|target| {
+                    self.documents.iter().find(|e| e.target == *target).map(|e| view::TabInfo {
+                        target: e.target,
+                        name: e.name.clone(),
+                        dirty: e.dirty(),
+                        object: !e.target.object.is_nil(),
+                    })
                 })
                 .collect();
         }
@@ -698,20 +877,42 @@ impl Editors {
             .map(|e| e.target)
     }
 
-    /// Keep a selection while documents come and go around it: if the
-    /// selected one is gone, its neighbour is shown instead.
+    /// Keep a selection while documents come and go around it: if
+    /// the selected one is gone, its neighbour is shown instead —
+    /// within its window in single-window mode, globally in
+    /// separate-windows mode (where the kept selection is the
+    /// way back into single-window mode).
     fn repair_selection(&mut self) {
-        if self.selected_index().is_some() {
+        if !self.single_window {
+            if self.selected_index().is_some() {
+                return;
+            }
+            let was = self.separate_selected;
+            self.separate_selected = was
+                .and_then(|target| self.documents.iter().position(|e| e.target == target))
+                .and_then(|index| self.neighbor_of(index))
+                .or_else(|| self.documents.iter().find(|e| !e.closed).map(|e| e.target));
             return;
         }
-        let was = self.selected;
-        self.selected = was
-            .and_then(|target| self.documents.iter().position(|e| e.target == target))
-            .and_then(|index| self.neighbor_of(index))
-            .or_else(|| self.documents.iter().find(|e| !e.closed).map(|e| e.target));
-        if let Some(target) = self.selected {
-            self.focus_selected = self.single_window;
-            self.tabs_state.reveal = self.single_window;
+        for wi in 0..self.windows.len() {
+            self.repair_window_selection(wi);
+        }
+    }
+
+    /// One window's repair (see `repair_selection`).
+    fn repair_window_selection(&mut self, wi: usize) {
+        let w = &self.windows[wi];
+        let alive = |t: &ScriptTarget| self.documents.iter().any(|e| e.target == *t && !e.closed);
+        if w.selected.is_some_and(|t| w.tabs.contains(&t) && alive(&t)) {
+            return;
+        }
+        let was = w.selected;
+        self.windows[wi].selected = was
+            .and_then(|target| self.neighbor_in(wi, target))
+            .or_else(|| self.windows[wi].tabs.iter().copied().find(|t| alive(t)));
+        if let Some(target) = self.windows[wi].selected {
+            self.windows[wi].focus_selected = true;
+            self.windows[wi].tabs_state.reveal = true;
             if let Some(e) = self.documents.iter_mut().find(|e| e.target == target) {
                 e.tools.restore_scroll = true;
             }
@@ -725,19 +926,31 @@ impl Editors {
         if !self.documents.iter().any(|e| e.closed) {
             return;
         }
-        if let Some(target) = self.selected
+        if self.single_window {
+            // A closed selected tab hands its window to the
+            // neighbour (the repair below would too, but the
+            // focus/reveal belong to the switch).
+            for wi in 0..self.windows.len() {
+                let was = self.windows[wi].selected;
+                if let Some(target) = was
+                    && self.documents.iter().any(|e| e.target == target && e.closed)
+                    && let Some(keep) = self.neighbor_in(wi, target)
+                {
+                    self.windows[wi].selected = Some(keep);
+                    self.windows[wi].focus_selected = true;
+                    self.windows[wi].tabs_state.reveal = true;
+                    if let Some(e) = self.documents.iter_mut().find(|e| e.target == keep) {
+                        e.tools.restore_scroll = true;
+                    }
+                }
+            }
+        } else if let Some(target) = self.separate_selected
             && let Some(index) = self.documents.iter().position(|e| e.target == target)
             && self.documents[index].closed
         {
-            self.selected = self.neighbor_of(index);
-            if let Some(keep) = self.selected {
-                self.focus_selected = self.single_window;
-                self.tabs_state.reveal = self.single_window;
-                if let Some(e) = self.documents.iter_mut().find(|e| e.target == keep) {
-                    e.tools.restore_scroll = true;
-                }
-            }
+            self.separate_selected = self.neighbor_of(index);
         }
+        let closed: Vec<ScriptTarget> = self.documents.iter().filter(|e| e.closed).map(|e| e.target).collect();
         self.documents.retain(|e| {
             if e.closed
                 && let Some(owner) = e.inventory_owner
@@ -746,38 +959,49 @@ impl Editors {
             }
             !e.closed
         });
+        if self.single_window {
+            for w in &mut self.windows {
+                w.tabs.retain(|t| !closed.contains(t));
+            }
+            // A window whose last tab closed goes away with it.
+            self.windows.retain(|w| !w.tabs.is_empty());
+            if self.active_window >= self.windows.len() {
+                self.active_window = self.windows.len().saturating_sub(1);
+            }
+        }
         self.repair_selection();
     }
 
-    /// One step of a window close in progress: prompt the first
-    /// unsaved document (in tab order), wait for a save already under
-    /// way, or, when none is left, close the window over its clean
-    /// documents. A prompt already on show keeps its turn.
-    fn advance_window_close(&mut self) {
-        if !self.closing_window || self.documents.iter().any(|e| e.close_prompt && !e.closed) {
+    /// One step of one window's close in progress: prompt its first
+    /// unsaved tab (in that window's tab order), wait for a save
+    /// already under way, or, when none is left, close the window
+    /// over its clean tabs. A prompt already on show keeps its turn.
+    fn advance_window_close(&mut self, wi: usize) {
+        if wi >= self.windows.len() || !self.windows[wi].closing || self.documents.iter().any(|e| e.close_prompt && !e.closed) {
             return;
         }
-        let keep = self.close_keep;
-        let Some(e) = self
-            .documents
-            .iter()
-            .find(|e| !e.closed && Some(e.target) != keep && (e.dirty() || e.saving.is_some()))
-        else {
+        let keep = self.windows[wi].close_keep;
+        let tabs = self.windows[wi].tabs.clone();
+        let next = tabs.iter().copied().find(|t| {
+            self.documents
+                .iter()
+                .any(|e| e.target == *t && !e.closed && Some(*t) != keep && (e.dirty() || e.saving.is_some()))
+        });
+        let Some(target) = next else {
             for e in &mut self.documents {
-                if Some(e.target) != keep {
+                if tabs.contains(&e.target) && Some(e.target) != keep {
                     e.closed = true;
                 }
             }
-            self.closing_window = false;
-            self.close_keep = None;
+            self.windows[wi].closing = false;
+            self.windows[wi].close_keep = None;
             return;
         };
-        let target = e.target;
-        let saving = e.saving.is_some();
+        let saving = self.documents.iter().any(|e| e.target == target && e.saving.is_some());
         // Only a real switch selects: while this tab's save is pending
         // advance runs every frame, and re-selecting it would request
         // the keyboard again and again.
-        if self.selected != Some(target) {
+        if self.windows[wi].selected != Some(target) {
             self.select_tab(target);
         }
         if !saving {
@@ -793,9 +1017,16 @@ impl Editors {
         self.backups.release();
         self.includes.clear();
         self.documents.retain(|e| e.dirty() || e.saving.is_some());
-        self.closing_window = false;
-        self.close_keep = None;
-        self.tabs_state.drag = None;
+        for w in &mut self.windows {
+            w.closing = false;
+            w.close_keep = None;
+            w.tabs_state.drag = None;
+            w.tabs.retain(|t| self.documents.iter().any(|e| e.target == *t));
+        }
+        self.windows.retain(|w| !w.tabs.is_empty());
+        if self.active_window >= self.windows.len() {
+            self.active_window = self.windows.len().saturating_sub(1);
+        }
         self.repair_selection();
         for e in &mut self.documents {
             e.colors.cancel(&mut e.source);
@@ -843,8 +1074,10 @@ impl Editors {
         // The close operation carries itself from tab to tab (the
         // caller is one-shot: without this the viewer would stall on
         // the first prompt and need exiting again per tab).
-        self.closing_window = true;
-        self.close_keep = None;
+        for w in &mut self.windows {
+            w.closing = true;
+            w.close_keep = None;
+        }
         self.select_tab(target);
         self.prompt_only(target);
         false
@@ -1218,8 +1451,21 @@ impl Editors {
         else {
             return false;
         };
-        if self.selected == Some(target) {
-            self.selected = self.neighbor_of(index);
+        if self.single_window {
+            if let Some(wi) = self.window_of(target) {
+                if self.windows[wi].selected == Some(target) {
+                    self.windows[wi].selected = self.neighbor_in(wi, target);
+                }
+                self.windows[wi].tabs.retain(|t| *t != target);
+                if self.windows[wi].tabs.is_empty() {
+                    self.windows.remove(wi);
+                    if self.active_window >= self.windows.len() {
+                        self.active_window = self.windows.len().saturating_sub(1);
+                    }
+                }
+            }
+        } else if self.separate_selected == Some(target) {
+            self.separate_selected = self.neighbor_of(index);
         }
         self.documents.remove(index);
         true
@@ -1288,6 +1534,10 @@ impl Editors {
             processing: None,
         });
         if self.single_window {
+            let wi = self.ensure_window();
+            if !self.windows[wi].tabs.contains(&target) {
+                self.windows[wi].tabs.push(target);
+            }
             self.select_tab(target);
         }
         request
@@ -1514,17 +1764,34 @@ impl Editors {
             // toggle or the preferences): a close operation of the
             // other mode does not carry over.
             self.single_window = settings.single_window;
-            self.closing_window = false;
-            self.close_keep = None;
-            self.tabs_state = view::TabBarState::default();
-            // Coming back to single window mode, the kept selection
-            // may sit past the bar's right edge at scroll zero:
-            // reveal it (without the keyboard grab a tab switch
-            // takes — toggling the mode must not steal it).
-            self.tabs_state.reveal = self.single_window;
-            self.focus_selected = false;
-            // The selected tab is kept as the way back into single
-            // window mode; with separate windows it has no meaning.
+            if self.single_window {
+                // Collapse into the one shared window, in documents
+                // order. Coming back, the kept selection may sit past
+                // the bar's right edge at scroll zero: reveal it
+                // (without the keyboard grab a tab switch takes —
+                // toggling the mode must not steal it).
+                let mut w = EditorWindow::new(WINDOW_ID.into());
+                w.tabs = self.documents.iter().filter(|e| !e.closed).map(|e| e.target).collect();
+                w.selected = self
+                    .separate_selected
+                    .filter(|t| w.tabs.contains(t))
+                    .or_else(|| w.tabs.first().copied());
+                w.tabs_state.reveal = true;
+                self.windows = vec![w];
+                self.active_window = 0;
+            } else {
+                // The active window's selection is kept as the way
+                // back into single-window mode; with separate
+                // windows it has no meaning.
+                self.separate_selected = self
+                    .windows
+                    .get(self.active_window)
+                    .and_then(|w| w.selected)
+                    .or_else(|| self.windows.first().and_then(|w| w.selected))
+                    .or_else(|| self.documents.iter().find(|e| !e.closed).map(|e| e.target));
+                self.windows.clear();
+                self.active_window = 0;
+            }
             for e in &mut self.documents {
                 e.close_prompt = false;
             }
@@ -1638,22 +1905,26 @@ impl Editors {
             // A save that should have closed its tab failed: the tab
             // stays open with its error, and a window close in
             // progress stops there instead of closing over it.
-            self.closing_window = false;
-            self.close_keep = None;
-        }
-        if !raised.is_empty() && self.single_window {
-            super::widgets::expand_floater(ctx, WINDOW_ID);
+            for w in &mut self.windows {
+                w.closing = false;
+                w.close_keep = None;
+            }
         }
         if self.single_window {
-            self.advance_window_close();
+            for wi in 0..self.windows.len() {
+                if self.windows[wi].selected.is_some_and(|t| raised.contains(&t)) {
+                    super::widgets::expand_floater(ctx, &self.windows[wi].id.clone());
+                }
+                self.advance_window_close(wi);
+            }
             // File jobs and external-editor watches keep running for the
             // documents in the background; their results land on their own
             // document without taking the keyboard, and a conflict waits
             // for its tab to be shown. (With separate windows every
             // document renders and polls its own below.)
-            let shown = self.selected;
             for e in &mut self.documents {
-                if e.closed || Some(e.target) == shown || (e.tools.file_job.is_none() && e.tools.external.is_none()) {
+                let shown = self.windows.iter().any(|w| w.selected == Some(e.target));
+                if e.closed || shown || (e.tools.file_job.is_none() && e.tools.external.is_none()) {
                     continue;
                 }
                 let key = format!("script_editor_{}_{}", e.target.object, e.target.item);
@@ -1662,18 +1933,24 @@ impl Editors {
             }
         }
         if self.single_window {
-            // One window for every open script: only the selected document
-            // renders, under the tab bar. The others keep their loads,
+            // Tabbed windows: in each, only its selected document
+            // renders, under its tab bar. The others keep their loads,
             // saves, preprocessing and file jobs running above, and their
             // replies still land on them without taking the keyboard.
             self.repair_selection();
-            if let Some(index) = self.selected_index() {
+            for wi in 0..self.windows.len() {
+                let Some(index) = self.windows[wi]
+                    .selected
+                    .and_then(|t| self.documents.iter().position(|e| e.target == t && !e.closed))
+                else {
+                    continue;
+                };
                 let target = self.documents[index].target;
                 let key = format!("script_editor_{}_{}", target.object, target.item);
                 let source_id = egui::Id::unique((&key, "source_text"));
                 // The keyboard goes to this source, caret unmoved — unless
                 // Find already owns it on this document.
-                if std::mem::take(&mut self.focus_selected) && !self.panels.search.owns(source_id) {
+                if std::mem::take(&mut self.windows[wi].focus_selected) && !self.panels.search.owns(source_id) {
                     let visible = if self.documents[index].tools.processed {
                         source_id.with("processed")
                     } else {
@@ -1689,21 +1966,26 @@ impl Editors {
                         e.can_edit && e.loaded && e.saving.is_none() && e.loading.is_none(),
                     )
                 };
-                focus::claim(ctx, egui::LayerId::new(egui::Order::Middle, egui::Id::unique(WINDOW_ID)), source_id);
-                self.refresh_tab_infos();
-                let tabs = &self.tab_infos;
+                focus::claim(
+                    ctx,
+                    egui::LayerId::new(egui::Order::Middle, egui::Id::unique(self.windows[wi].id.clone())),
+                    source_id,
+                );
+                self.refresh_tab_infos(wi);
                 let mut open = true;
                 let mut tab_pick = None;
                 let mut console_pick = None;
                 {
                     let documents = &mut self.documents;
-                    let selected = &mut self.selected;
-                    let tabs_state = &mut self.tabs_state;
                     let panels = &mut self.panels;
                     let console_panel = &mut self.console_panel;
                     let console_lines = &self.console_lines;
+                    let win = &mut self.windows[wi];
+                    let tabs = &win.tab_infos;
+                    let selected = &win.selected;
+                    let tabs_state = &mut win.tabs_state;
                     Floater::new(
-                        WINDOW_ID,
+                        &win.id,
                         title,
                         ctx.content_rect().center() - Vec2::new(330.0, 260.0),
                         Vec2::new(660.0, 520.0),
@@ -1730,7 +2012,7 @@ impl Editors {
                         console_pick = console;
                     });
                 }
-                if let Some(name) = super::widgets::take_title_rename(ctx, WINDOW_ID) {
+                if let Some(name) = super::widgets::take_title_rename(ctx, &self.windows[wi].id.clone()) {
                     let e = &self.documents[index];
                     if e.can_edit && e.loaded && e.saving.is_none() && e.loading.is_none() && name != e.name {
                         actions.push(Action::Rename { target, name });
@@ -1740,24 +2022,28 @@ impl Editors {
                     Some(view::TabPick::Select(picked)) => self.select_tab(picked),
                     Some(view::TabPick::Close(picked)) => self.request_close(picked),
                     Some(view::TabPick::CloseOthers(picked)) => self.request_close_others(picked),
-                    Some(view::TabPick::CloseAll) => self.request_close_all(),
+                    Some(view::TabPick::CloseAll) => self.request_close_all(wi),
+                    Some(view::TabPick::Detach(picked)) => self.detach_tab(ctx, picked),
                     Some(view::TabPick::Reorder { target, to }) => self.move_tab(target, to),
                     None => {}
                 }
                 self.apply_console_pick(ctx, console_pick);
                 if !open {
-                    // The window's close cross: every unsaved tab is asked
+                    // The window's close cross: its unsaved tabs are asked
                     // in turn (advance_window_close), clean ones close
                     // with the window, and Cancel stops the operation.
                     let e = &mut self.documents[index];
                     e.colors.cancel(&mut e.source);
-                    self.closing_window = true;
-                    self.close_keep = None;
-                    self.advance_window_close();
+                    self.windows[wi].closing = true;
+                    self.windows[wi].close_keep = None;
+                    self.advance_window_close(wi);
                 }
-                // The selected document's own dialogs and colour picker:
-                // the prompt below belongs to whichever tab asked for it.
-                if let Some(index) = self.selected_index() {
+                // The window's selected document's own dialogs and colour
+                // picker: the prompt below belongs to whichever tab asked.
+                if let Some(index) = self.windows[wi]
+                    .selected
+                    .and_then(|t| self.documents.iter().position(|e| e.target == t && !e.closed))
+                {
                     let target = self.documents[index].target;
                     let key = format!("script_editor_{}_{}", target.object, target.item);
                     let sid = egui::Id::unique((&key, "source_text"));
@@ -1767,7 +2053,8 @@ impl Editors {
                     if !e.closed {
                         view::dialogs(ctx, p, e, sid, settings, panels, &mut actions);
                         if let Some(literal) = e.colors.clicked.take() {
-                            e.colors.open(&mut e.source, ctx, sid, egui::Id::unique(WINDOW_ID), literal);
+                            e.colors
+                                .open(&mut e.source, ctx, sid, egui::Id::unique(self.windows[wi].id.clone()), literal);
                         }
                         e.colors.show(
                             ctx,
@@ -1780,19 +2067,27 @@ impl Editors {
                 }
             }
             // The unsaved-changes prompt: one tab at a time. Cancel also
-            // stops a close operation in progress.
+            // stops the close operation of that tab's window.
             let mut stop_close = false;
+            let mut prompt_window: Option<usize> = None;
             if let Some(index) = self.documents.iter().position(|e| e.close_prompt && !e.closed) {
-                stop_close = Self::close_prompt_dialog(ctx, p, &mut self.documents[index], &mut actions, &format!("{WINDOW_ID}_close"));
+                let target = self.documents[index].target;
+                prompt_window = self.window_of(target);
+                let floater_id = prompt_window
+                    .map(|wi| format!("{}_close", self.windows[wi].id))
+                    .unwrap_or_else(|| format!("{WINDOW_ID}_close"));
+                stop_close = Self::close_prompt_dialog(ctx, p, &mut self.documents[index], &mut actions, &floater_id);
             }
-            if stop_close {
-                self.closing_window = false;
-                if let Some(keep) = self.close_keep.take() {
+            if stop_close && let Some(wi) = prompt_window {
+                self.windows[wi].closing = false;
+                if let Some(keep) = self.windows[wi].close_keep.take() {
                     self.select_tab(keep);
                 }
             }
             self.reap_closed(ctx);
-            self.advance_window_close();
+            for wi in 0..self.windows.len() {
+                self.advance_window_close(wi);
+            }
             self.reap_closed(ctx);
         } else {
             // Separate windows, the way it was before tabs: each script
@@ -1896,21 +2191,30 @@ impl Editors {
         // commands. In single window mode Find belongs to the tab on
         // show and stops following a document the moment its tab is
         // left; with separate windows it follows its owner window.
-        let bound_index = self.selected_index();
         let single = self.single_window;
         let search = &mut self.panels.search;
         let mut bound = false;
         if single {
-            if let Some(index) = bound_index {
+            // The owning window is the one whose selected tab the
+            // search follows; it stops following the moment its
+            // tab is left, here as in the one-window days.
+            for wi in 0..self.windows.len() {
+                let Some(index) = self.windows[wi]
+                    .selected
+                    .and_then(|t| self.documents.iter().position(|e| e.target == t && !e.closed))
+                else {
+                    continue;
+                };
                 let target = self.documents[index].target;
                 let key = format!("script_editor_{}_{}", target.object, target.item);
                 let id = egui::Id::unique((&key, "source_text"));
                 if search.owns(id) {
                     bound = true;
+                    let win_id = self.windows[wi].id.clone();
                     let minimized = ctx
-                        .data_mut(|d| d.get_persisted::<bool>(egui::Id::unique((WINDOW_ID, "minimized"))))
+                        .data_mut(|d| d.get_persisted::<bool>(egui::Id::unique((&win_id, "minimized"))))
                         .unwrap_or(false);
-                    if !minimized && let Some(parent) = ctx.memory(|m| m.area_rect(egui::Id::unique(WINDOW_ID))) {
+                    if !minimized && let Some(parent) = ctx.memory(|m| m.area_rect(egui::Id::unique(&win_id))) {
                         let e = &mut self.documents[index];
                         view::search(
                             ctx,
@@ -1918,10 +2222,11 @@ impl Editors {
                             e,
                             id,
                             search,
-                            (egui::Id::unique(WINDOW_ID), parent),
+                            (egui::Id::unique(&win_id), parent),
                             settings.search_prefer_left,
                         );
                     }
+                    break;
                 }
             }
         } else {
@@ -3455,22 +3760,22 @@ print(\"bye\")"
         }
         assert_eq!(editors.documents.len(), 2);
         // One window, the last script opened on show, both tabs drawn.
-        assert_eq!(editors.selected, Some(targets[1]));
+        assert_eq!(editors.windows[0].selected, Some(targets[1]));
         assert!(
             ctx.memory(|m| m.area_rect(egui::Id::unique(WINDOW_ID))).is_some(),
             "the shared window"
         );
         assert!(ctx.read_response(source_id(targets[1])).is_some(), "the selected script renders");
         assert!(ctx.read_response(source_id(targets[0])).is_none(), "the other tab does not render");
-        let first_tab = editors.tabs_state.rects[&targets[0]];
-        let second_tab = editors.tabs_state.rects[&targets[1]];
+        let first_tab = editors.windows[0].tabs_state.rects[&targets[0]];
+        let second_tab = editors.windows[0].tabs_state.rects[&targets[1]];
         assert!(first_tab.right() <= second_tab.left(), "tabs keep opening order");
         // Reopening the inventory script selects its tab, same name and
         // all, without replacing the object's draft or its own.
         editors.documents[0].source.push_str("\n// Unsaved draft");
         assert!(editors.open(targets[0], "Script".into(), true, true, 0).is_none());
         assert_eq!(editors.documents.len(), 2);
-        assert_eq!(editors.selected, Some(targets[0]));
+        assert_eq!(editors.windows[0].selected, Some(targets[0]));
         assert!(editors.documents[0].dirty());
         assert!(editors.documents[0].source.ends_with("// Unsaved draft"));
         assert!(!editors.documents[1].dirty());
@@ -3541,12 +3846,12 @@ print(\"bye\")"
         // Switch to the other tab and back by reopening it.
         editors.open(second, "Other".into(), true, true, 0);
         settle_settings(&ctx, &mut editors, &mut settings);
-        assert_eq!(editors.selected, Some(second));
+        assert_eq!(editors.windows[0].selected, Some(second));
         assert!(ctx.read_response(source_id(second)).is_some());
         assert!(ctx.read_response(source_id(first)).is_none(), "only the shown document renders");
         editors.open(first, "Long".into(), true, true, 0);
         settle_settings(&ctx, &mut editors, &mut settings);
-        assert_eq!(editors.selected, Some(first));
+        assert_eq!(editors.windows[0].selected, Some(first));
         let e = doc(&editors, first);
         assert!(
             e.source.starts_with("// draft\ninteger count"),
@@ -3602,7 +3907,7 @@ print(\"bye\")"
         open_loaded(&mut editors, first, "First", "original\n");
         open_loaded(&mut editors, second, "Second", "other\n");
         settle_settings(&ctx, &mut editors, &mut settings);
-        assert_eq!(editors.selected, Some(second));
+        assert_eq!(editors.windows[0].selected, Some(second));
         // Edit the background tab and save it there.
         doc_mut(&mut editors, first).source = "edited\n".into();
         let Action::Save { request, .. } = doc_mut(&mut editors, first).save().expect("save") else {
@@ -3620,7 +3925,7 @@ print(\"bye\")"
         );
         assert!(!doc(&editors, first).dirty(), "the acknowledgement landed on its tab");
         assert_eq!(doc(&editors, second).source, "other\n");
-        assert_eq!(editors.selected, Some(second), "no tab switch");
+        assert_eq!(editors.windows[0].selected, Some(second), "no tab switch");
         settle_settings(&ctx, &mut editors, &mut settings);
         assert!(ctx.memory(|m| m.has_focus(source_id(second))), "no focus stolen");
         // A refused save keeps the background tab dirty, banner and all.
@@ -3631,7 +3936,7 @@ print(\"bye\")"
         editors.saved(request, first, &Err("offline".into()));
         assert!(doc(&editors, first).dirty());
         assert_eq!(doc(&editors, first).status, "offline");
-        assert_eq!(editors.selected, Some(second));
+        assert_eq!(editors.windows[0].selected, Some(second));
         // A save that should close its tab closes it only once compiled:
         // shown again as dirty here, the tab stays open.
         let Action::Save { request, .. } = doc_mut(&mut editors, first).save().expect("save") else {
@@ -3661,7 +3966,7 @@ print(\"bye\")"
         assert!(doc(&editors, first).closed);
         settle_settings(&ctx, &mut editors, &mut settings);
         assert_eq!(editors.documents.len(), 1);
-        assert_eq!(editors.selected, Some(second));
+        assert_eq!(editors.windows[0].selected, Some(second));
     }
 
     #[test]
@@ -3682,24 +3987,24 @@ print(\"bye\")"
             open_loaded(&mut editors, target, name, "default {}\n");
         }
         settle_settings(&ctx, &mut editors, &mut settings);
-        assert_eq!(editors.selected, Some(gamma));
+        assert_eq!(editors.windows[0].selected, Some(gamma));
         // A clean background tab closes at once, selection unmoved.
-        let beta_close = editors.tabs_state.close_rects[&beta].center();
-        let beta_tab = editors.tabs_state.rects[&beta].center();
+        let beta_close = editors.windows[0].tabs_state.close_rects[&beta].center();
+        let beta_tab = editors.windows[0].tabs_state.rects[&beta].center();
         hover_at(&ctx, &mut editors, &mut settings, beta_tab);
         click_at(&ctx, &mut editors, &mut settings, beta_close);
         settle_settings(&ctx, &mut editors, &mut settings);
         assert_eq!(editors.documents.len(), 2);
-        assert_eq!(editors.selected, Some(gamma));
+        assert_eq!(editors.windows[0].selected, Some(gamma));
         // A dirty tab's close button shows it and prompts; Cancel keeps it.
         doc_mut(&mut editors, alpha).source.push_str("// unsaved\n");
         settle_settings(&ctx, &mut editors, &mut settings);
-        let alpha_close = editors.tabs_state.close_rects[&alpha].center();
-        let alpha_tab = editors.tabs_state.rects[&alpha].center();
+        let alpha_close = editors.windows[0].tabs_state.close_rects[&alpha].center();
+        let alpha_tab = editors.windows[0].tabs_state.rects[&alpha].center();
         hover_at(&ctx, &mut editors, &mut settings, alpha_tab);
         click_at(&ctx, &mut editors, &mut settings, alpha_close);
         settle_settings(&ctx, &mut editors, &mut settings);
-        assert_eq!(editors.selected, Some(alpha));
+        assert_eq!(editors.windows[0].selected, Some(alpha));
         assert!(doc(&editors, alpha).close_prompt);
         let out = frame_settings(&ctx, &mut editors, &mut settings, vec![]);
         click_at(
@@ -3712,8 +4017,8 @@ print(\"bye\")"
         assert!(!doc(&editors, alpha).close_prompt);
         assert_eq!(editors.documents.len(), 2);
         // Discard closes it and shows its neighbour.
-        let alpha_close = editors.tabs_state.close_rects[&alpha].center();
-        let alpha_tab = editors.tabs_state.rects[&alpha].center();
+        let alpha_close = editors.windows[0].tabs_state.close_rects[&alpha].center();
+        let alpha_tab = editors.windows[0].tabs_state.rects[&alpha].center();
         hover_at(&ctx, &mut editors, &mut settings, alpha_tab);
         click_at(&ctx, &mut editors, &mut settings, alpha_close);
         settle_settings(&ctx, &mut editors, &mut settings);
@@ -3727,7 +4032,7 @@ print(\"bye\")"
         );
         settle_settings(&ctx, &mut editors, &mut settings);
         assert_eq!(editors.documents.len(), 1);
-        assert_eq!(editors.selected, Some(gamma));
+        assert_eq!(editors.windows[0].selected, Some(gamma));
         // The window close cross runs through unsaved tabs one at a
         // time: Gamma (dirty, first) is prompted alone, Cancel stops
         // the operation, then Discard leaves Delta to be prompted.
@@ -3744,8 +4049,8 @@ print(\"bye\")"
         let close_pos = egui::pos2(collapse.right() + 6.0 + 8.0, collapse.center().y);
         click_at(&ctx, &mut editors, &mut settings, close_pos);
         settle_settings(&ctx, &mut editors, &mut settings);
-        assert!(editors.closing_window, "the window close is in progress");
-        assert_eq!(editors.selected, Some(gamma));
+        assert!(editors.windows[0].closing, "the window close is in progress");
+        assert_eq!(editors.windows[0].selected, Some(gamma));
         assert!(doc(&editors, gamma).close_prompt);
         assert!(!doc(&editors, delta).close_prompt, "one prompt at a time");
         let out = frame_settings(&ctx, &mut editors, &mut settings, vec![]);
@@ -3756,11 +4061,11 @@ print(\"bye\")"
             text_center(&out, aurora_i18n::tr!("common-cancel")),
         );
         settle_settings(&ctx, &mut editors, &mut settings);
-        assert!(!editors.closing_window, "Cancel stopped the window close");
+        assert!(!editors.windows[0].closing, "Cancel stopped the window close");
         assert_eq!(editors.documents.len(), 2);
         // Again, discarding through both leaves no window at all.
-        editors.closing_window = true;
-        editors.advance_window_close();
+        editors.windows[0].closing = true;
+        editors.advance_window_close(0);
         settle_settings(&ctx, &mut editors, &mut settings);
         assert!(doc(&editors, gamma).close_prompt);
         let out = frame_settings(&ctx, &mut editors, &mut settings, vec![]);
@@ -3821,10 +4126,10 @@ print(\"bye\")"
             open_loaded(&mut editors, target, name, "default {}\n");
         }
         settle_settings(&ctx, &mut editors, &mut settings);
-        let order = |editors: &Editors| editors.documents.iter().map(|e| e.target).collect::<Vec<_>>();
+        let order = |editors: &Editors| editors.windows[0].tabs.clone();
         // Carry Beta past Gamma and let go: it lands last, selected.
-        let start = editors.tabs_state.rects[&beta].center();
-        let past_gamma = editors.tabs_state.rects[&gamma].right() + 20.0;
+        let start = editors.windows[0].tabs_state.rects[&beta].center();
+        let past_gamma = editors.windows[0].tabs_state.rects[&gamma].right() + 20.0;
         for events in [
             vec![
                 egui::Event::PointerMoved(start),
@@ -3848,10 +4153,10 @@ print(\"bye\")"
         }
         settle_settings(&ctx, &mut editors, &mut settings);
         assert_eq!(order(&editors), [alpha, gamma, beta]);
-        assert_eq!(editors.selected, Some(beta), "the carried tab is shown");
+        assert_eq!(editors.windows[0].selected, Some(beta), "the carried tab is shown");
         // And back to the front.
-        let start = editors.tabs_state.rects[&beta].center();
-        let before_alpha = editors.tabs_state.rects[&alpha].left() - 10.0;
+        let start = editors.windows[0].tabs_state.rects[&beta].center();
+        let before_alpha = editors.windows[0].tabs_state.rects[&alpha].left() - 10.0;
         for events in [
             vec![
                 egui::Event::PointerMoved(start),
@@ -3875,7 +4180,56 @@ print(\"bye\")"
         }
         settle_settings(&ctx, &mut editors, &mut settings);
         assert_eq!(order(&editors), [beta, alpha, gamma]);
-        assert_eq!(editors.selected, Some(beta));
+        assert_eq!(editors.windows[0].selected, Some(beta));
+    }
+
+    #[test]
+    fn detaching_a_tab_moves_it_to_its_own_window_without_losing_its_place() {
+        let ctx = egui::Context::default();
+        let mut editors = Editors::default();
+        let mut settings = settings::ScriptSettings::default();
+        let alpha = target(141);
+        let beta = ScriptTarget {
+            object: Uuid::from_u128(8),
+            item: Uuid::from_u128(142),
+        };
+        let gamma = ScriptTarget {
+            object: Uuid::from_u128(9),
+            item: Uuid::from_u128(143),
+        };
+        for (target, name) in [(alpha, "Alpha"), (beta, "Beta"), (gamma, "Gamma")] {
+            open_loaded(&mut editors, target, name, "default\n{\n    llSay(0, \"hi\");\n}\n");
+        }
+        settle_settings(&ctx, &mut editors, &mut settings);
+        // Beta carries a draft and a caret in the middle of its line.
+        doc_mut(&mut editors, beta).source.push_str("// beta draft\n");
+        editors.select_tab(beta);
+        settle_settings(&ctx, &mut editors, &mut settings);
+        let caret = 5usize;
+        editing::select(&ctx, source_id(beta), caret..caret, false);
+        editors.detach_tab(&ctx, beta);
+        settle_settings(&ctx, &mut editors, &mut settings);
+        assert_eq!(editors.windows.len(), 2, "the detached tab has its own window");
+        assert_eq!(editors.windows[0].tabs, [alpha, gamma], "the first window keeps the rest, in order");
+        assert_eq!(editors.windows[1].tabs, [beta]);
+        assert_eq!(editors.windows[1].selected, Some(beta), "the detached tab is shown in its window");
+        assert!(doc(&editors, beta).dirty(), "the draft survived the detach");
+        assert_eq!(
+            editing::cursor(&ctx, source_id(beta)).primary.index.0,
+            caret,
+            "the caret survived the detach"
+        );
+        // Reopening it finds its window instead of a second copy.
+        assert!(editors.open(beta, "Beta".into(), true, true, 0).is_none());
+        settle_settings(&ctx, &mut editors, &mut settings);
+        assert_eq!(editors.windows.len(), 2, "reopening opened no new window");
+        assert_eq!(editors.windows[1].selected, Some(beta));
+        // Moving it back dissolves the second window.
+        editors.move_tab_to_window(beta, 0, 0);
+        settle_settings(&ctx, &mut editors, &mut settings);
+        assert_eq!(editors.windows.len(), 1, "the emptied window went away");
+        assert_eq!(editors.windows[0].tabs, [beta, alpha, gamma]);
+        assert_eq!(editors.windows[0].selected, Some(beta));
     }
 
     #[test]
@@ -3900,7 +4254,7 @@ print(\"bye\")"
         settle_settings(&ctx, &mut editors, &mut settings);
         // Close the others from Beta's menu: Alpha (clean) goes at
         // once, Gamma (dirty) is prompted, Beta stays throughout.
-        let beta_tab = editors.tabs_state.rects[&beta].center();
+        let beta_tab = editors.windows[0].tabs_state.rects[&beta].center();
         right_click_at(&ctx, &mut editors, &mut settings, beta_tab);
         let out = frame_settings(&ctx, &mut editors, &mut settings, vec![]);
         click_at(
@@ -3911,7 +4265,7 @@ print(\"bye\")"
         );
         settle_settings(&ctx, &mut editors, &mut settings);
         assert_eq!(editors.documents.iter().map(|e| e.target).collect::<Vec<_>>(), [beta, gamma]);
-        assert_eq!(editors.selected, Some(gamma));
+        assert_eq!(editors.windows[0].selected, Some(gamma));
         assert!(doc(&editors, gamma).close_prompt);
         // Cancel stops it and shows the tab that was kept.
         let out = frame_settings(&ctx, &mut editors, &mut settings, vec![]);
@@ -3922,11 +4276,11 @@ print(\"bye\")"
             text_center(&out, aurora_i18n::tr!("common-cancel")),
         );
         settle_settings(&ctx, &mut editors, &mut settings);
-        assert!(!editors.closing_window);
-        assert_eq!(editors.selected, Some(beta));
+        assert!(!editors.windows[0].closing);
+        assert_eq!(editors.windows[0].selected, Some(beta));
         assert_eq!(editors.documents.len(), 2);
         // Close all from Beta's menu prompts each unsaved tab in turn.
-        let beta_tab = editors.tabs_state.rects[&beta].center();
+        let beta_tab = editors.windows[0].tabs_state.rects[&beta].center();
         right_click_at(&ctx, &mut editors, &mut settings, beta_tab);
         let out = frame_settings(&ctx, &mut editors, &mut settings, vec![]);
         click_at(
@@ -3990,7 +4344,7 @@ print(\"bye\")"
         open_loaded(&mut editors, second, "Second", "default {}\n");
         settle_settings(&ctx, &mut editors, &mut settings);
         assert!(!editors.single_window, "the setting switched the mode");
-        assert!(editors.tabs_state.bar_rect.is_none(), "no tab bar with separate windows");
+        assert!(editors.windows.is_empty(), "no tabbed windows with separate windows");
         assert!(ctx.read_response(source_id(first)).is_some(), "the first window renders");
         assert!(ctx.read_response(source_id(second)).is_some(), "the second window renders too");
         assert!(ctx.memory(|m| m.area_rect(egui::Id::unique(window(first)))).is_some());
@@ -4018,12 +4372,16 @@ print(\"bye\")"
         settings.single_window = true;
         settle_settings(&ctx, &mut editors, &mut settings);
         assert!(editors.single_window);
-        assert!(editors.tabs_state.bar_rect.is_some(), "the tab bar is back");
+        assert!(editors.windows[0].tabs_state.bar_rect.is_some(), "the tab bar is back");
         assert!(
             ctx.read_response(source_id(first)).is_some() != ctx.read_response(source_id(second)).is_some(),
             "exactly one tab renders"
         );
-        assert_eq!(editors.selected, Some(second), "the tab selected for single mode is shown");
+        assert_eq!(
+            editors.windows[0].selected,
+            Some(second),
+            "the tab selected for single mode is shown"
+        );
     }
 
     #[test]
@@ -4070,27 +4428,31 @@ print(\"bye\")"
         );
         settle_settings(&ctx, &mut editors, &mut settings);
         assert!(
-            editors.tabs_state.scroll < 10.0,
+            editors.windows[0].tabs_state.scroll < 10.0,
             "revealed back at the start: {}",
-            editors.tabs_state.scroll
+            editors.windows[0].tabs_state.scroll
         );
-        let right = editors.tabs_state.scroll_right.expect("chevrons when overflowing").center();
+        let right = editors.windows[0]
+            .tabs_state
+            .scroll_right
+            .expect("chevrons when overflowing")
+            .center();
         click_at(&ctx, &mut editors, &mut settings, right);
         click_at(&ctx, &mut editors, &mut settings, right);
         settle_settings(&ctx, &mut editors, &mut settings);
-        let scrolled = editors.tabs_state.scroll;
+        let scrolled = editors.windows[0].tabs_state.scroll;
         assert!(scrolled > 0.0, "the chevron scrolled: {scrolled}");
-        assert_eq!(editors.selected, Some(targets[0]), "scrolling does not select");
+        assert_eq!(editors.windows[0].selected, Some(targets[0]), "scrolling does not select");
         settle_settings(&ctx, &mut editors, &mut settings);
-        assert_eq!(editors.tabs_state.scroll, scrolled, "the offset sticks");
+        assert_eq!(editors.windows[0].tabs_state.scroll, scrolled, "the offset sticks");
         // A tab that was off-screen is in view now and clickable.
-        let bar = editors.tabs_state.bar_rect.expect("tab bar");
-        let tab = editors.tabs_state.rects[&targets[8]];
+        let bar = editors.windows[0].tabs_state.bar_rect.expect("tab bar");
+        let tab = editors.windows[0].tabs_state.rects[&targets[8]];
         let visible = tab.intersect(bar);
         assert!(visible.width() > 20.0, "tab 8 in view: {tab:?} in {bar:?}");
         click_at(&ctx, &mut editors, &mut settings, visible.center());
         settle_settings(&ctx, &mut editors, &mut settings);
-        assert_eq!(editors.selected, Some(targets[8]));
+        assert_eq!(editors.windows[0].selected, Some(targets[8]));
     }
 
     #[test]
@@ -4117,16 +4479,16 @@ print(\"bye\")"
                 .is_none()
         );
         settle_settings(&ctx, &mut editors, &mut settings);
-        let bar = editors.tabs_state.bar_rect.expect("tab bar");
-        let tab = editors.tabs_state.rects[&targets[11]];
+        let bar = editors.windows[0].tabs_state.bar_rect.expect("tab bar");
+        let tab = editors.windows[0].tabs_state.rects[&targets[11]];
         assert!(tab.intersect(bar).width() > 20.0, "the last tab is in view: {tab:?} in {bar:?}");
         settings.single_window = false;
         settle_settings(&ctx, &mut editors, &mut settings);
         settings.single_window = true;
         settle_settings(&ctx, &mut editors, &mut settings);
-        assert_eq!(editors.selected, Some(targets[11]), "the selection survives the toggles");
-        let bar = editors.tabs_state.bar_rect.expect("tab bar");
-        let tab = editors.tabs_state.rects[&targets[11]];
+        assert_eq!(editors.windows[0].selected, Some(targets[11]), "the selection survives the toggles");
+        let bar = editors.windows[0].tabs_state.bar_rect.expect("tab bar");
+        let tab = editors.windows[0].tabs_state.rects[&targets[11]];
         assert!(
             tab.intersect(bar).width() > 20.0,
             "the selected tab is revealed again: {tab:?} in {bar:?}"
@@ -4158,8 +4520,8 @@ print(\"bye\")"
         };
         doc_mut(&mut editors, alpha).close_after_save = true;
         // Pick Beta up and carry it past Gamma.
-        let start = editors.tabs_state.rects[&beta].center();
-        let past_gamma = editors.tabs_state.rects[&gamma].right() + 20.0;
+        let start = editors.windows[0].tabs_state.rects[&beta].center();
+        let past_gamma = editors.windows[0].tabs_state.rects[&gamma].right() + 20.0;
         for events in [
             vec![
                 egui::Event::PointerMoved(start),
@@ -4205,11 +4567,11 @@ print(\"bye\")"
         );
         settle_settings(&ctx, &mut editors, &mut settings);
         assert_eq!(
-            editors.documents.iter().map(|e| e.target).collect::<Vec<_>>(),
+            editors.windows[0].tabs,
             [gamma, beta],
             "Beta (not Gamma, and no panic) took the drop place"
         );
-        assert_eq!(editors.selected, Some(beta));
+        assert_eq!(editors.windows[0].selected, Some(beta));
     }
 
     #[test]
@@ -4227,8 +4589,8 @@ print(\"bye\")"
         doc_mut(&mut editors, beta).source.push_str("// beta draft\n");
         settle_settings(&ctx, &mut editors, &mut settings);
         assert!(!editors.prepare_exit());
-        assert!(editors.closing_window, "the exit close carries from tab to tab");
-        assert_eq!(editors.selected, Some(alpha));
+        assert!(editors.windows[0].closing, "the exit close carries from tab to tab");
+        assert_eq!(editors.windows[0].selected, Some(alpha));
         assert!(doc(&editors, alpha).close_prompt);
         // Discard Alpha: Beta is prompted next without prepare_exit again.
         settle_settings(&ctx, &mut editors, &mut settings);
@@ -4242,7 +4604,7 @@ print(\"bye\")"
         settle_settings(&ctx, &mut editors, &mut settings);
         assert_eq!(editors.documents.len(), 1);
         assert!(doc(&editors, beta).close_prompt, "Beta prompted automatically");
-        assert_eq!(editors.selected, Some(beta));
+        assert_eq!(editors.windows[0].selected, Some(beta));
         // Saving Beta from the prompt and failing keeps it, banner and
         // all, and stops the close operation.
         let out = frame_settings(&ctx, &mut editors, &mut settings, vec![]);
@@ -4259,7 +4621,7 @@ print(\"bye\")"
         assert_eq!(editors.documents.len(), 1, "the tab stayed open");
         assert!(doc(&editors, beta).dirty());
         assert_eq!(doc(&editors, beta).status, "offline", "its error banner word");
-        assert!(!editors.closing_window, "the close operation aborted");
+        assert!(!editors.windows[0].closing, "the close operation aborted");
     }
 
     #[test]
@@ -4275,7 +4637,7 @@ print(\"bye\")"
         open_loaded(&mut editors, first, "First", "original\n");
         open_loaded(&mut editors, second, "Second", "other\n");
         settle_settings(&ctx, &mut editors, &mut settings);
-        assert_eq!(editors.selected, Some(second));
+        assert_eq!(editors.windows[0].selected, Some(second));
         // A file job finishes for the hidden tab (its snapshot still
         // matches its source): the result lands there, selection and
         // keyboard stay with the shown tab.
@@ -4287,7 +4649,7 @@ print(\"bye\")"
         settle_settings(&ctx, &mut editors, &mut settings);
         assert!(doc(&editors, first).source.starts_with("// from file"), "landed on its own tab");
         assert_eq!(doc(&editors, second).source, "other\n");
-        assert_eq!(editors.selected, Some(second));
+        assert_eq!(editors.windows[0].selected, Some(second));
         assert!(ctx.memory(|m| m.has_focus(source_id(second))), "no focus stolen");
     }
 
@@ -4306,15 +4668,15 @@ print(\"bye\")"
             open_loaded(&mut editors, target, &format!("A very long script name {n}"), "default {}\n");
         }
         settle_settings(&ctx, &mut editors, &mut settings);
-        let bar = editors.tabs_state.bar_rect.expect("tab bar");
+        let bar = editors.windows[0].tabs_state.bar_rect.expect("tab bar");
         let visible = |editors: &Editors, target: ScriptTarget| {
-            let rect = editors.tabs_state.rects[&target];
+            let rect = editors.windows[0].tabs_state.rects[&target];
             rect.left() >= bar.left() - 0.5 && rect.right() <= bar.right() + 0.5
         };
         assert!(
             visible(&editors, targets[11]),
             "the last tab is in view: {:?}",
-            editors.tabs_state.rects[&targets[11]]
+            editors.windows[0].tabs_state.rects[&targets[11]]
         );
         assert!(
             editors
@@ -4769,7 +5131,7 @@ print(\"bye\")"
         // One prompt at a time, on the first unsaved tab (shown).
         assert!(editors.documents[0].close_prompt);
         assert!(!editors.documents[1].close_prompt);
-        assert_eq!(editors.selected, Some(inventory));
+        assert_eq!(editors.windows[0].selected, Some(inventory));
         let Action::Save { request, .. } = editors.documents[0].save().expect("save inventory") else {
             panic!("save action")
         };

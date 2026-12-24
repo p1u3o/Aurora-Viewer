@@ -11038,6 +11038,7 @@ script-tab-processed = Prétraité
 script-tab-close = Fermer l’onglet
 script-tab-close-others = Fermer les autres onglets
 script-tab-close-all = Fermer tous les onglets
+script-tab-detach = Détacher dans une nouvelle fenêtre
 script-tab-kind-inventory = Inventaire
 script-tab-kind-object = Objet
 script-tab-kind-name = { $name } · { $kind }
