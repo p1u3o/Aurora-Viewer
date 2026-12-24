@@ -687,6 +687,8 @@ pub(super) fn body(
     tabs: &[TabInfo],
     selected: &Option<aurora_net::scripts::ScriptTarget>,
     tabs_state: &mut TabBarState,
+    drag: &mut Option<TabDrag>,
+    group: usize,
     console: &mut ConsolePanelState,
     console_lines: &std::collections::VecDeque<super::ConsoleEntry>,
 ) -> (Option<TabPick>, Option<ConsolePick>) {
@@ -735,7 +737,7 @@ pub(super) fn body(
     let tab_pick = if tabs.is_empty() {
         None
     } else {
-        document_tabs(ui, p, tabs, selected, tabs_state, panel_fill)
+        document_tabs(ui, p, tabs, selected, tabs_state, drag, group, panel_fill)
     };
     // Measure the actual controls: the tabs and diagnostics.
     // Repaint after a width/status change, without replaying
@@ -1276,7 +1278,6 @@ pub(super) struct TabBarState {
     pub(super) bar_rect: Option<egui::Rect>,
     pub(super) scroll_left: Option<egui::Rect>,
     pub(super) scroll_right: Option<egui::Rect>,
-    pub(super) drag: Option<TabDrag>,
     /// Reveal the selected tab at the next drawing, once: set when
     /// the selection changes, so chevron scrolling is not fought
     /// back to the selected tab every frame.
@@ -1327,22 +1328,27 @@ pub(super) enum TabPick {
     CloseAll,
     /// Detach this tab into a window of its own.
     Detach(aurora_net::scripts::ScriptTarget),
-    /// A tab dragged to a new place: its index among the tabs without it.
-    Reorder {
-        target: aurora_net::scripts::ScriptTarget,
-        to: usize,
-    },
 }
 
-/// A tab being dragged to a new place: where it was picked up, how far
-/// into it the pointer grabbed, and the place it would take now among
-/// the tabs without it.
-#[derive(Clone, Copy)]
+/// A tab being dragged (kept by the editors, across windows): where
+/// it was picked up, how far into it the pointer grabbed, its width,
+/// the place it would take now among the tabs without it, and —
+/// once torn out of its own bar — the window it hovers and a
+/// snapshot for painting it there.
+#[derive(Clone)]
 pub(super) struct TabDrag {
-    target: aurora_net::scripts::ScriptTarget,
-    grab_dx: f32,
-    from: usize,
-    insert_at: usize,
+    pub(super) target: aurora_net::scripts::ScriptTarget,
+    pub(super) grab_dx: f32,
+    pub(super) grab_dy: f32,
+    pub(super) width: f32,
+    pub(super) from: usize,
+    pub(super) from_window: usize,
+    pub(super) insert_at: usize,
+    pub(super) torn_off: bool,
+    pub(super) over_window: Option<usize>,
+    pub(super) name: String,
+    pub(super) dirty: bool,
+    pub(super) object: bool,
 }
 
 fn tab_icon(painter: &egui::Painter, name: &str, fallback: &str, center: egui::Pos2, size: f32, color: egui::Color32) {
@@ -1459,6 +1465,8 @@ pub(super) fn document_tabs(
     tabs: &[TabInfo],
     selected: &Option<aurora_net::scripts::ScriptTarget>,
     state: &mut TabBarState,
+    drag: &mut Option<TabDrag>,
+    group: usize,
     panel_fill: egui::Color32,
 ) -> Option<TabPick> {
     state.rects.clear();
@@ -1466,15 +1474,17 @@ pub(super) fn document_tabs(
     state.scroll_left = None;
     state.scroll_right = None;
     // A tab reaped mid-drag (its save-close acknowledgement) must not
-    // leave the carried index pointing at another tab: re-derive it
-    // from the carried target, or drop the drag if it is gone.
-    if let Some(d) = state.drag.as_mut() {
-        match tabs.iter().position(|t| t.target == d.target) {
+    // leave the carried index pointing at another tab: in its own
+    // bar re-derive it from the carried target, or drop the drag
+    // if it is gone.
+    if drag.as_ref().is_some_and(|d| d.from_window == group) {
+        match tabs.iter().position(|t| t.target == drag.as_ref().expect("drag checked").target) {
             Some(i) => {
+                let d = drag.as_mut().expect("drag checked");
                 d.from = i;
                 d.insert_at = d.insert_at.min(tabs.len().saturating_sub(1));
             }
-            None => state.drag = None,
+            None => *drag = None,
         }
     }
     let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), DOCUMENT_TAB_H), egui::Sense::hover());
@@ -1566,21 +1576,45 @@ pub(super) fn document_tabs(
             at += w + DOCUMENT_TAB_GAP;
         }
     }
-    if let Some(d) = state.drag.as_mut()
+    // The carried tab's place: in its own bar while it is only
+    // being reordered there, in the bar under the pointer once it
+    // is torn out of its own (the pointer leaving the bar tears
+    // it off, coming back puts it back).
+    if let Some(d) = drag.as_mut()
         && let Some(pointer) = ui.ctx().input(|i| i.pointer.interact_pos())
     {
-        let centre = pointer.x - d.grab_dx + widths[d.from] / 2.0;
-        let mut before = 0;
-        for (i, t) in tabs.iter().enumerate() {
-            if t.target != d.target && base_lefts[i] + widths[i] / 2.0 < centre {
-                before += 1;
+        if d.from_window == group {
+            // Only leaving the bar up or down tears the tab out:
+            // dragging past either end is an ordinary reorder.
+            d.torn_off = pointer.y < bar.top() - 4.0 || pointer.y > bar.bottom() + 4.0;
+            if !d.torn_off {
+                d.over_window = Some(group);
+                let centre = pointer.x - d.grab_dx + widths[d.from] / 2.0;
+                let mut before = 0;
+                for (i, t) in tabs.iter().enumerate() {
+                    if t.target != d.target && base_lefts[i] + widths[i] / 2.0 < centre {
+                        before += 1;
+                    }
+                }
+                d.insert_at = before;
             }
+        } else if d.torn_off && bar.contains(pointer) {
+            d.over_window = Some(group);
+            let centre = pointer.x - d.grab_dx + d.width / 2.0;
+            let mut before = 0;
+            for (i, _) in tabs.iter().enumerate() {
+                if base_lefts[i] + widths[i] / 2.0 < centre {
+                    before += 1;
+                }
+            }
+            d.insert_at = before;
         }
-        d.insert_at = before;
     }
     // While a tab is carried the others close ranks behind it (it is
     // painted last, under the pointer) and a line shows its place.
-    let drag_target = state.drag.as_ref().map(|d| d.target);
+    // In another window's bar the carried tab is not among the tabs
+    // at all: only the line (and the preview below) shows.
+    let drag_target = drag.as_ref().filter(|d| d.from_window == group).map(|d| d.target);
     let order: Vec<usize> = (0..tabs.len()).filter(|&i| Some(tabs[i].target) != drag_target).collect();
     let pointer_x = ui.ctx().input(|i| i.pointer.interact_pos()).map(|pos| pos.x);
     // The paint clip reaches the source panel's top: the selected
@@ -1589,7 +1623,10 @@ pub(super) fn document_tabs(
     let painter = ui.painter().with_clip_rect(paint_clip);
     let mut pick = None;
     let mut x = bar.left() + pad - state.scroll;
-    let insert_at = state.drag.as_ref().map(|d| d.insert_at);
+    let insert_at = drag.as_ref().and_then(|d| {
+        let show = d.over_window == Some(group) && (!d.torn_off || d.from_window != group);
+        show.then_some(d.insert_at)
+    });
     let mut flow_count = 0;
     let mut line_x: Option<f32> = None;
     for &index in &order {
@@ -1639,30 +1676,41 @@ pub(super) fn document_tabs(
                 }
             });
             if resp.drag_started_by(egui::PointerButton::Primary) {
-                let grab_dx = ui
-                    .ctx()
-                    .input(|i| i.pointer.interact_pos())
-                    .map_or(0.0, |pos| (pos.x - base_lefts[index]).clamp(0.0, *w));
-                state.drag = Some(TabDrag {
+                // The drop is resolved centrally once every window
+                // has drawn (see Editors::resolve_tab_drop): which
+                // bar is under the pointer decides reorder, move
+                // or detach.
+                // From the press origin, not the current pointer:
+                // egui reports the drag started on a later move, by
+                // which the pointer may already be off this tab
+                // (in another window entirely).
+                let (grab_dx, grab_dy) = ui.ctx().input(|i| {
+                    i.pointer
+                        .press_origin()
+                        .or_else(|| i.pointer.interact_pos())
+                        .map_or((0.0, 0.0), |pos| {
+                            (
+                                (pos.x - base_lefts[index]).clamp(0.0, *w),
+                                (pos.y - (bar.top() + 3.0)).clamp(0.0, DOCUMENT_TAB_H - 6.0),
+                            )
+                        })
+                });
+                *drag = Some(TabDrag {
                     target: e.target,
                     grab_dx,
+                    grab_dy,
+                    width: *w,
                     from: index,
+                    from_window: group,
                     insert_at: index,
+                    torn_off: false,
+                    over_window: Some(group),
+                    name: e.name.clone(),
+                    dirty: e.dirty,
+                    object: e.object,
                 });
                 if !sel && pick.is_none() {
                     pick = Some(TabPick::Select(e.target));
-                }
-            } else if resp.drag_stopped_by(egui::PointerButton::Primary) {
-                match state.drag.take() {
-                    Some(d) if d.target == e.target => {
-                        if d.insert_at != d.from && pick.is_none() {
-                            pick = Some(TabPick::Reorder {
-                                target: e.target,
-                                to: d.insert_at,
-                            });
-                        }
-                    }
-                    other => state.drag = other,
                 }
             }
             if resp.clicked() && !sel && pick.is_none() {
@@ -1715,64 +1763,100 @@ pub(super) fn document_tabs(
         x += w + DOCUMENT_TAB_GAP;
         flow_count += 1;
     }
-    // The carried tab, last and under the pointer: the others have
-    // closed ranks, the line marks the place it would take, clamped
-    // to the bar so its own drag keeps reporting.
-    if let Some(d) = state.drag.as_ref().copied() {
-        let e = &tabs[d.from];
-        let w = widths[d.from];
-        if line_x.is_none() && insert_at == Some(flow_count) {
-            line_x = Some(x - DOCUMENT_TAB_GAP / 2.0);
-        }
-        if let Some(line) = line_x {
-            painter.rect_filled(
-                egui::Rect::from_min_size(egui::pos2(line - 1.0, bar.top() + 3.0), Vec2::new(2.0, DOCUMENT_TAB_H - 6.0)),
-                0.0,
-                p.ink,
-            );
-        }
-        let fx = pointer_x
-            .map(|px| (px - d.grab_dx).clamp(bar.left(), (bar.right() - w).max(bar.left())))
-            .unwrap_or(base_lefts[d.from]);
-        let rect = egui::Rect::from_min_size(egui::pos2(fx, bar.top() + 3.0), Vec2::new(w, attach_bottom - bar.top() - 3.0));
-        state.rects.insert(e.target, rect);
-        let close = egui::Rect::from_center_size(egui::pos2(rect.right() - 8.0 - 9.0, rect.center().y), Vec2::splat(18.0));
-        state.close_rects.insert(e.target, close);
-        let sel = selected.as_ref() == Some(&e.target);
-        let mut hovered = false;
-        let visible = rect.intersect(view_rect);
-        if visible.width() >= 8.0 {
-            let mut resp = ui.interact(
-                visible,
-                egui::Id::unique(("script_document_tab", e.target.object, e.target.item)),
-                egui::Sense::click_and_drag(),
-            );
-            hovered = resp.hovered();
-            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, sel, e.name.clone()));
-            if collides[d.from] {
-                let kind: &str = if e.object {
-                    aurora_i18n::tr!("script-tab-kind-object")
-                } else {
-                    aurora_i18n::tr!("script-tab-kind-inventory")
-                };
-                resp = resp.on_hover_text(aurora_i18n::tr!("script-tab-kind-name", name = e.name.as_str(), kind = kind));
-            } else if truncated[d.from] {
-                resp = resp.on_hover_text(e.name.clone());
-            }
-            if resp.drag_stopped_by(egui::PointerButton::Primary) {
-                state.drag = None;
-                if d.insert_at != d.from && pick.is_none() {
-                    pick = Some(TabPick::Reorder {
-                        target: e.target,
-                        to: d.insert_at,
-                    });
+    // The carried tab, last and under the pointer: in its own bar
+    // the others have closed ranks and it previews clamped to the
+    // bar; torn out, the bar it hovers previews it at the pointer
+    // instead (the source bar then shows neither preview nor line).
+    // The drop itself is resolved centrally after every window has
+    // drawn (Editors::resolve_tab_drop).
+    if let Some(d) = drag.as_ref().cloned() {
+        if d.from_window == group {
+            if !d.torn_off {
+                let e = &tabs[d.from];
+                let w = widths[d.from];
+                if line_x.is_none() && insert_at == Some(flow_count) {
+                    line_x = Some(x - DOCUMENT_TAB_GAP / 2.0);
                 }
+                if let Some(line) = line_x {
+                    painter.rect_filled(
+                        egui::Rect::from_min_size(egui::pos2(line - 1.0, bar.top() + 3.0), Vec2::new(2.0, DOCUMENT_TAB_H - 6.0)),
+                        0.0,
+                        p.ink,
+                    );
+                }
+                let fx = pointer_x
+                    .map(|px| (px - d.grab_dx).clamp(bar.left(), (bar.right() - w).max(bar.left())))
+                    .unwrap_or(base_lefts[d.from]);
+                let rect = egui::Rect::from_min_size(egui::pos2(fx, bar.top() + 3.0), Vec2::new(w, attach_bottom - bar.top() - 3.0));
+                state.rects.insert(e.target, rect);
+                let close = egui::Rect::from_center_size(egui::pos2(rect.right() - 8.0 - 9.0, rect.center().y), Vec2::splat(18.0));
+                state.close_rects.insert(e.target, close);
+                let sel = selected.as_ref() == Some(&e.target);
+                let mut hovered = false;
+                let visible = rect.intersect(view_rect);
+                if visible.width() >= 8.0 {
+                    let resp = ui.interact(
+                        visible,
+                        egui::Id::unique(("script_document_tab", e.target.object, e.target.item)),
+                        egui::Sense::click_and_drag(),
+                    );
+                    hovered = resp.hovered();
+                    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, sel, e.name.clone()));
+                    if collides[d.from] {
+                        let kind: &str = if e.object {
+                            aurora_i18n::tr!("script-tab-kind-object")
+                        } else {
+                            aurora_i18n::tr!("script-tab-kind-inventory")
+                        };
+                        resp.on_hover_text(aurora_i18n::tr!("script-tab-kind-name", name = e.name.as_str(), kind = kind));
+                    } else if truncated[d.from] {
+                        resp.on_hover_text(e.name.clone());
+                    }
+                }
+                paint_document_tab(
+                    &painter, p, &font, e, w, rect, radius, panel_fill, sel, hovered, false, true, close, ui,
+                );
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            }
+        } else if d.torn_off && d.over_window == Some(group) {
+            if let Some(line) = line_x {
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(egui::pos2(line - 1.0, bar.top() + 3.0), Vec2::new(2.0, DOCUMENT_TAB_H - 6.0)),
+                    0.0,
+                    p.ink,
+                );
+            }
+            if let Some(pointer) = ui.ctx().input(|i| i.pointer.interact_pos()) {
+                let info = TabInfo {
+                    target: d.target,
+                    name: d.name.clone(),
+                    dirty: d.dirty,
+                    object: d.object,
+                };
+                let rect = egui::Rect::from_min_size(
+                    egui::pos2(pointer.x - d.grab_dx, pointer.y - d.grab_dy),
+                    Vec2::new(d.width, DOCUMENT_TAB_H - 6.0),
+                );
+                let preview_painter = ui.painter().with_clip_rect(ui.clip_rect());
+                paint_document_tab(
+                    &preview_painter,
+                    p,
+                    &font,
+                    &info,
+                    d.width,
+                    rect,
+                    radius,
+                    panel_fill,
+                    false,
+                    false,
+                    false,
+                    true,
+                    rect,
+                    ui,
+                );
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
             }
         }
-        paint_document_tab(
-            &painter, p, &font, e, w, rect, radius, panel_fill, sel, hovered, false, true, close, ui,
-        );
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     }
     if chevrons {
         // Outside the tabs' viewport clipping, over the track's end.
@@ -5213,6 +5297,8 @@ mod tests {
             &[],
             &selected,
             &mut tabs_state,
+            &mut None,
+            0,
             &mut ConsolePanelState::default(),
             &std::collections::VecDeque::new(),
         );

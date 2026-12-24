@@ -340,6 +340,8 @@ pub struct Editors {
     /// script in its own window it has no meaning while there, and
     /// is the way back into single-window mode.
     separate_selected: Option<ScriptTarget>,
+    /// A tab being dragged, across windows (see `resolve_tab_drop`).
+    drag_tab: Option<view::TabDrag>,
     panels: dialogs::Panels,
     debug: debug::Debug,
     includes: std::collections::HashMap<Uuid, PendingInclude>,
@@ -374,6 +376,7 @@ impl Default for Editors {
             active_window: 0,
             next_group: 1,
             separate_selected: None,
+            drag_tab: None,
             panels: dialogs::Panels::default(),
             debug: debug::Debug::default(),
             includes: std::collections::HashMap::new(),
@@ -773,7 +776,6 @@ impl Editors {
     /// window's tabs without it, selecting it there. The window it
     /// left keeps its neighbour; left empty, it goes away. The
     /// document itself does not move or reload.
-    #[allow(dead_code)] // cross-window drag lands with it (next step)
     fn move_tab_to_window(&mut self, target: ScriptTarget, wi: usize, index: usize) {
         if wi >= self.windows.len() || !self.single_window {
             return;
@@ -806,17 +808,24 @@ impl Editors {
         self.select_tab(target);
     }
 
-    /// Detach `target`'s tab into a new window of its own, placed
-    /// a step past the window it left and sized like it: the
-    /// document itself does not move, reload or lose its place.
-    pub fn detach_tab(&mut self, ctx: &egui::Context, target: ScriptTarget) {
+    /// Detach `target`'s tab into a new window of its own at `at`
+    /// (or a step past the window it left), sized like that window:
+    /// the document itself does not move, reload or lose its place.
+    pub fn detach_tab(&mut self, ctx: &egui::Context, target: ScriptTarget, at: Option<egui::Pos2>) {
         let Some(from) = self.window_of(target) else {
             return;
         };
         let src_id = self.windows[from].id.clone();
-        let (pos, size) = match ctx.memory(|m| m.area_rect(egui::Id::unique(&src_id))) {
-            Some(r) => (r.min + Vec2::new(36.0, 36.0), r.size()),
-            None => (egui::pos2(160.0, 140.0), Vec2::new(660.0, 520.0)),
+        let (pos, size) = match at {
+            Some(p) => (
+                p,
+                ctx.memory(|m| m.area_rect(egui::Id::unique(&src_id)))
+                    .map_or(Vec2::new(660.0, 520.0), |r| r.size()),
+            ),
+            None => match ctx.memory(|m| m.area_rect(egui::Id::unique(&src_id))) {
+                Some(r) => (r.min + Vec2::new(36.0, 36.0), r.size()),
+                None => (egui::pos2(160.0, 140.0), Vec2::new(660.0, 520.0)),
+            },
         };
         if let Some(at) = self.windows[from].tabs.iter().position(|t| *t == target) {
             self.windows[from].tabs.remove(at);
@@ -838,6 +847,79 @@ impl Editors {
             e.tools.restore_scroll = true;
         }
         super::widgets::place_floater(ctx, &id, pos, size);
+    }
+
+    /// Resolve a tab drag once every window has drawn this frame:
+    /// Escape cancels; the primary button going up drops the tab
+    /// where the pointer is — reorder in its own bar, move into
+    /// the bar under the pointer, append to the window under the
+    /// pointer, or detach into a new window at the pointer.
+    fn resolve_tab_drop(&mut self, ctx: &egui::Context) {
+        if self.drag_tab.is_none() {
+            return;
+        }
+        let (pointer, down, escaped) =
+            ctx.input(|i| (i.pointer.interact_pos(), i.pointer.primary_down(), i.key_pressed(egui::Key::Escape)));
+        if escaped {
+            self.drag_tab = None;
+            return;
+        }
+        if down {
+            return;
+        }
+        let d = self.drag_tab.take().expect("drag checked above");
+        let Some(pointer) = pointer else {
+            return;
+        };
+        // Recompute the drop from the pointer and this frame's bar
+        // and tab rects, not the drag's carried hover state: a bar
+        // drawn before the source bar in this frame's loop has not
+        // seen torn_off yet, so its recorded hover can lag a frame
+        // behind the release (the rects, drawn before this runs,
+        // have not).
+        let insert_at = |wi: usize| {
+            let centre = pointer.x - d.grab_dx + d.width / 2.0;
+            self.windows[wi]
+                .tabs
+                .iter()
+                .filter(|t| **t != d.target && self.windows[wi].tabs_state.rects.get(t).is_some_and(|r| r.center().x < centre))
+                .count()
+        };
+        let torn_now = self
+            .windows
+            .get(d.from_window)
+            .and_then(|w| w.tabs_state.bar_rect)
+            .is_some_and(|r| pointer.y < r.top() - 4.0 || pointer.y > r.bottom() + 4.0);
+        if !torn_now {
+            // Never left the bar vertically: a reorder in place,
+            // wherever horizontally it was let go.
+            let at = insert_at(d.from_window);
+            self.move_tab(d.target, at);
+            return;
+        }
+        if let Some(wi) = self
+            .windows
+            .iter()
+            .rposition(|w| w.tabs_state.bar_rect.is_some_and(|r| r.contains(pointer)))
+            && wi != d.from_window
+        {
+            let at = insert_at(wi);
+            self.move_tab_to_window(d.target, wi, at);
+            return;
+        }
+        // Over another window's body (its bar missed): append
+        // there. Over the source window's own body the tab was
+        // torn out of its bar, so it detaches below instead.
+        if let Some(wi) = self.windows.iter().rposition(|w| {
+            ctx.memory(|m| m.area_rect(egui::Id::unique(&w.id)))
+                .is_some_and(|r| r.contains(pointer))
+        }) && wi != d.from_window
+        {
+            let at = self.windows[wi].tabs.len();
+            self.move_tab_to_window(d.target, wi, at);
+            return;
+        }
+        self.detach_tab(ctx, d.target, Some(pointer - Vec2::new(d.grab_dx, d.grab_dy)));
     }
 
     /// One window's tab infos for its bar, rebuilt only when a
@@ -1017,10 +1099,10 @@ impl Editors {
         self.backups.release();
         self.includes.clear();
         self.documents.retain(|e| e.dirty() || e.saving.is_some());
+        self.drag_tab = None;
         for w in &mut self.windows {
             w.closing = false;
             w.close_keep = None;
-            w.tabs_state.drag = None;
             w.tabs.retain(|t| self.documents.iter().any(|e| e.target == *t));
         }
         self.windows.retain(|w| !w.tabs.is_empty());
@@ -1980,6 +2062,7 @@ impl Editors {
                     let panels = &mut self.panels;
                     let console_panel = &mut self.console_panel;
                     let console_lines = &self.console_lines;
+                    let drag_tab = &mut self.drag_tab;
                     let win = &mut self.windows[wi];
                     let tabs = &win.tab_infos;
                     let selected = &win.selected;
@@ -2005,6 +2088,8 @@ impl Editors {
                             tabs,
                             selected,
                             tabs_state,
+                            drag_tab,
+                            wi,
                             console_panel,
                             console_lines,
                         );
@@ -2023,8 +2108,7 @@ impl Editors {
                     Some(view::TabPick::Close(picked)) => self.request_close(picked),
                     Some(view::TabPick::CloseOthers(picked)) => self.request_close_others(picked),
                     Some(view::TabPick::CloseAll) => self.request_close_all(wi),
-                    Some(view::TabPick::Detach(picked)) => self.detach_tab(ctx, picked),
-                    Some(view::TabPick::Reorder { target, to }) => self.move_tab(target, to),
+                    Some(view::TabPick::Detach(picked)) => self.detach_tab(ctx, picked, None),
                     None => {}
                 }
                 self.apply_console_pick(ctx, console_pick);
@@ -2066,6 +2150,7 @@ impl Editors {
                     }
                 }
             }
+            self.resolve_tab_drop(ctx);
             // The unsaved-changes prompt: one tab at a time. Cancel also
             // stops the close operation of that tab's window.
             let mut stop_close = false;
@@ -2118,6 +2203,7 @@ impl Editors {
                     let panels = &mut self.panels;
                     let console_panel = &mut self.console_panel;
                     let console_lines = &self.console_lines;
+                    let drag_tab = &mut self.drag_tab;
                     let mut tabs_state = view::TabBarState::default();
                     Floater::new(
                         &key,
@@ -2140,6 +2226,8 @@ impl Editors {
                             &[],
                             &None,
                             &mut tabs_state,
+                            drag_tab,
+                            0,
                             console_panel,
                             console_lines,
                         );
@@ -4207,7 +4295,7 @@ print(\"bye\")"
         settle_settings(&ctx, &mut editors, &mut settings);
         let caret = 5usize;
         editing::select(&ctx, source_id(beta), caret..caret, false);
-        editors.detach_tab(&ctx, beta);
+        editors.detach_tab(&ctx, beta, None);
         settle_settings(&ctx, &mut editors, &mut settings);
         assert_eq!(editors.windows.len(), 2, "the detached tab has its own window");
         assert_eq!(editors.windows[0].tabs, [alpha, gamma], "the first window keeps the rest, in order");
@@ -4230,6 +4318,163 @@ print(\"bye\")"
         assert_eq!(editors.windows.len(), 1, "the emptied window went away");
         assert_eq!(editors.windows[0].tabs, [beta, alpha, gamma]);
         assert_eq!(editors.windows[0].selected, Some(beta));
+    }
+
+    #[test]
+    fn dragging_between_windows_moves_the_tab() {
+        let ctx = egui::Context::default();
+        let mut editors = Editors::default();
+        let mut settings = settings::ScriptSettings::default();
+        let alpha = target(151);
+        let beta = ScriptTarget {
+            object: Uuid::from_u128(8),
+            item: Uuid::from_u128(152),
+        };
+        let gamma = ScriptTarget {
+            object: Uuid::from_u128(9),
+            item: Uuid::from_u128(153),
+        };
+        for (target, name) in [(alpha, "Alpha"), (beta, "Beta"), (gamma, "Gamma")] {
+            open_loaded(&mut editors, target, name, "default {}\n");
+        }
+        settle_settings(&ctx, &mut editors, &mut settings);
+        editors.detach_tab(&ctx, beta, None);
+        settle_settings(&ctx, &mut editors, &mut settings);
+        assert_eq!(editors.windows.len(), 2, "Beta starts in its own window");
+        // Press Beta in its window, drag to Alpha's left edge in the
+        // first window's bar, release there.
+        let start = editors.windows[1].tabs_state.rects[&beta].center();
+        let dest = editors.windows[0].tabs_state.rects[&alpha];
+        let drop = egui::pos2(dest.left() + 4.0, dest.center().y);
+        for events in [
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            vec![egui::Event::PointerMoved(drop)],
+            vec![egui::Event::PointerButton {
+                pos: drop,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        ] {
+            frame_settings(&ctx, &mut editors, &mut settings, events);
+        }
+        settle_settings(&ctx, &mut editors, &mut settings);
+        assert_eq!(editors.windows.len(), 1, "Beta's old window went away");
+        assert_eq!(editors.windows[0].tabs, [beta, alpha, gamma], "Beta took the drop place");
+        assert_eq!(editors.windows[0].selected, Some(beta), "the moved tab is shown");
+        assert!(editors.drag_tab.is_none(), "the drag is over");
+    }
+
+    #[test]
+    fn dragging_out_of_the_bar_detaches_the_tab() {
+        let ctx = egui::Context::default();
+        let mut editors = Editors::default();
+        let mut settings = settings::ScriptSettings::default();
+        let alpha = target(161);
+        let beta = ScriptTarget {
+            object: Uuid::from_u128(8),
+            item: Uuid::from_u128(162),
+        };
+        let gamma = ScriptTarget {
+            object: Uuid::from_u128(9),
+            item: Uuid::from_u128(163),
+        };
+        for (target, name) in [(alpha, "Alpha"), (beta, "Beta"), (gamma, "Gamma")] {
+            open_loaded(&mut editors, target, name, "default\n{\n    llSay(0, \"hi\");\n}\n");
+        }
+        settle_settings(&ctx, &mut editors, &mut settings);
+        doc_mut(&mut editors, beta).source.push_str("// beta draft\n");
+        editors.select_tab(beta);
+        settle_settings(&ctx, &mut editors, &mut settings);
+        let caret = 5usize;
+        editing::select(&ctx, source_id(beta), caret..caret, false);
+        // Press Beta, drag it below the bar (over the source), release.
+        let start = editors.windows[0].tabs_state.rects[&beta].center();
+        let bar = editors.windows[0].tabs_state.bar_rect.expect("tab bar");
+        let drop = egui::pos2(start.x, bar.bottom() + 90.0);
+        for events in [
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            vec![egui::Event::PointerMoved(drop)],
+            vec![egui::Event::PointerButton {
+                pos: drop,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        ] {
+            frame_settings(&ctx, &mut editors, &mut settings, events);
+        }
+        settle_settings(&ctx, &mut editors, &mut settings);
+        assert_eq!(editors.windows.len(), 2, "the torn-off tab has its own window");
+        assert_eq!(editors.windows[0].tabs, [alpha, gamma]);
+        assert_eq!(editors.windows[1].tabs, [beta]);
+        assert_eq!(editors.windows[1].selected, Some(beta));
+        assert!(doc(&editors, beta).dirty(), "the draft survived the tear-off");
+        assert_eq!(
+            editing::cursor(&ctx, source_id(beta)).primary.index.0,
+            caret,
+            "the caret survived the tear-off"
+        );
+    }
+
+    #[test]
+    fn escape_cancels_a_tab_drag() {
+        let ctx = egui::Context::default();
+        let mut editors = Editors::default();
+        let mut settings = settings::ScriptSettings::default();
+        let alpha = target(171);
+        let beta = ScriptTarget {
+            object: Uuid::from_u128(8),
+            item: Uuid::from_u128(172),
+        };
+        for (target, name) in [(alpha, "Alpha"), (beta, "Beta")] {
+            open_loaded(&mut editors, target, name, "default {}\n");
+        }
+        settle_settings(&ctx, &mut editors, &mut settings);
+        let start = editors.windows[0].tabs_state.rects[&beta].center();
+        let bar = editors.windows[0].tabs_state.bar_rect.expect("tab bar");
+        let below = egui::pos2(start.x, bar.bottom() + 90.0);
+        for events in [
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            vec![egui::Event::PointerMoved(below)],
+            vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+            vec![egui::Event::PointerButton {
+                pos: below,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        ] {
+            frame_settings(&ctx, &mut editors, &mut settings, events);
+        }
+        settle_settings(&ctx, &mut editors, &mut settings);
+        assert_eq!(editors.windows.len(), 1, "Escape detached nothing");
+        assert_eq!(editors.windows[0].tabs, [alpha, beta], "the order is untouched");
+        assert!(editors.drag_tab.is_none(), "the drag is over");
     }
 
     #[test]

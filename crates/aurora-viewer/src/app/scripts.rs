@@ -660,7 +660,7 @@ impl App {
             {
                 // The middle tab (the torus script) in a window of
                 // its own, beside the window holding the rest.
-                self.script_editors.detach_tab(&self.egui_ctx, target);
+                self.script_editors.detach_tab(&self.egui_ctx, target, None);
             }
         }
         if self.frame_count == 320
