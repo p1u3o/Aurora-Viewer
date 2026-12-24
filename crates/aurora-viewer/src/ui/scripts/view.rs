@@ -2681,12 +2681,20 @@ fn console_panel(
     // status bar below: top and side strokes at the bar's own
     // width, square corners, and the bottom segment covered back
     // over below so the bar's top stroke closes it (as the
-    // source's top stroke closes a tab).
+    // source's top stroke closes a tab). The left margin is
+    // widened so the title's left padding matches its top
+    // padding: centred in the buttons' row, its glyphs sat 16pt
+    // from the top edge against 8pt from the side edge.
     let framed = egui::Frame::new()
         .fill(settings.color(ColorRole::Background, p))
         .stroke(surface_stroke(p))
         .corner_radius(egui::CornerRadius::ZERO)
-        .inner_margin(egui::Margin::symmetric(8, 6))
+        .inner_margin(egui::Margin {
+            left: 15,
+            right: 8,
+            top: 6,
+            bottom: 6,
+        })
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = spacing_y;
             // The frame is the dragged height, whatever the lines
@@ -2711,7 +2719,11 @@ fn console_panel(
                     // filter icon (closing it clears the filter),
                     // and the scope is the icon beside that one.
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(aurora_i18n::tr!("script-console-title")).small().strong());
+                        // Slightly above the small style, so the
+                        // title reads as the panel's heading next
+                        // to the 20pt icon buttons.
+                        let title_size = ui.style().text_styles.get(&egui::TextStyle::Small).map_or(11.0, |font| font.size) + 2.0;
+                        ui.label(RichText::new(aurora_i18n::tr!("script-console-title")).size(title_size).strong());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if bare_icon_button(ui, p, "x", aurora_i18n::tr!("common-close"), true, false, 20.0) {
                                 state.open = false;
