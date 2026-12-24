@@ -305,7 +305,12 @@ impl App {
             .index_of_uuid(&self.world.agent_id)
             .and_then(|i| self.world.objects.get(i))
             .is_some_and(|o| o.parent_id != 0);
-        let water = self.world.main_water_height();
+        // A pool's surface swims like the region's plane: the highest slab
+        // holding the avatar, else the region's height.
+        let water = self
+            .scene
+            .pool_water_at(self.world.agent.position)
+            .unwrap_or_else(|| self.world.main_water_height());
         let mut swim_input = self.input;
         swim_input.run |= self.always_run;
         if self.demo

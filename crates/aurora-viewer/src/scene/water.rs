@@ -15,7 +15,7 @@
 //! (LLVOWater / LLVOVoidWater).
 
 use crate::world::World;
-use aurora_render::{DrawCmd, DrawRecord, MeshAlloc, Renderer, Vertex};
+use aurora_render::{DrawCmd, DrawRecord, MeshAlloc, PoolSlab, Renderer, Vertex, flags};
 use glam::{Mat4, Vec2, Vec3};
 
 /// Void water: region-sized cells within this many regions of the main
@@ -374,6 +374,232 @@ impl WaterGpu {
     }
 }
 
+/// Tessellated tops of "render as water" pools: one shared unit grid,
+/// each slab its own record mapping the grid onto its rect. Ported from
+/// `feat/wip/water-prims` (f9f5d9a094, d84c447454, 397d0cce16): station
+/// joins for seamless same-level lakes, tiled pieces for wide slabs.
+const POOL_GRID_N: usize = 24;
+
+/// Sides of `pools[i]` the water continues across, so a lake built from
+/// several prims has no calm strip at its seams: three stations per side
+/// (+u/-u/+v/-v, bit `side * 3 + station`), each probed just past the edge.
+/// A station joins to another slab at the same level over it, or to open
+/// region water at the same level (`sea`); anything else stays a shore.
+fn pool_join_mask(pools: &[PoolSlab], i: usize, sea: &dyn Fn(Vec2) -> Option<f32>) -> u32 {
+    const SAME_LEVEL: f32 = 0.05;
+    const STATIONS: [f32; 3] = [-2.0 / 3.0, 0.0, 2.0 / 3.0];
+    let s = pools[i];
+    let (a, b) = (Vec2::from_array(s.a), Vec2::from_array(s.b));
+    let (la, lb) = (a.length(), b.length());
+    if la <= 0.0 || lb <= 0.0 {
+        return 0;
+    }
+    let c = Vec2::from_array(s.center);
+    let (na, nb) = (a / la, b / lb);
+    let sides = [
+        (0u32, c + a, b, na),
+        (1u32, c - a, b, -na),
+        (2u32, c + b, a, nb),
+        (3u32, c - b, a, -nb),
+    ];
+    let mut mask = 0u32;
+    for (side, mid, tangent, n) in sides {
+        for (k, t) in STATIONS.iter().enumerate() {
+            let probe = mid + tangent * *t + n * 0.05;
+            let slab = pools
+                .iter()
+                .enumerate()
+                .any(|(j, o)| j != i && (o.level - s.level).abs() <= SAME_LEVEL && o.contains(probe));
+            let open = slab || (pools.iter().all(|o| !o.contains(probe)) && sea(probe).is_some_and(|w| (w - s.level).abs() <= SAME_LEVEL));
+            if open {
+                mask |= 1 << (side * 3 + k as u32);
+            }
+        }
+    }
+    mask
+}
+
+/// A slab wider than this many metres draws in pieces: with the shared
+/// 24-cell grid, wider pieces would leave the swell coarser than the sea's
+/// own cells beside it.
+const POOL_PIECE_MAX: f32 = 12.0;
+
+/// How many grid pieces `s` draws as, per axis: one for ordinary pools.
+#[allow(dead_code)]
+fn pool_pieces(s: &PoolSlab) -> (usize, usize) {
+    let nu = ((2.0 * Vec2::from_array(s.a).length() / POOL_PIECE_MAX).ceil() as usize).max(1);
+    let nv = ((2.0 * Vec2::from_array(s.b).length() / POOL_PIECE_MAX).ceil() as usize).max(1);
+    (nu, nv)
+}
+
+/// One axis of a piece window in slab coordinates (-1..1): exact abutment,
+/// full coverage.
+fn piece_window(i: usize, n: usize) -> (f32, f32) {
+    let lo = -1.0 + 2.0 * i as f32 / n as f32;
+    (lo, lo + 2.0 / n as f32)
+}
+
+/// Pieces over all gridded pools, in record order.
+#[allow(dead_code)]
+fn piece_count(pools: &[PoolSlab], gridable: &[bool]) -> usize {
+    pools
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| gridable.get(*i).copied().unwrap_or(false))
+        .map(|(_, s)| {
+            let (nu, nv) = pool_pieces(s);
+            nu * nv
+        })
+        .sum()
+}
+
+#[derive(Default)]
+pub struct PoolGrids {
+    mesh: Option<MeshAlloc>,
+    records: Vec<(u32, usize, [f32; 4])>,
+    key: Vec<[f32; 12]>,
+}
+
+impl PoolGrids {
+    #[allow(dead_code)]
+    pub fn clear(&mut self, renderer: &mut Renderer) {
+        for (record, _, _) in self.records.drain(..) {
+            renderer.records.free(record);
+        }
+        if let Some(mesh) = self.mesh.take() {
+            renderer.free_mesh(mesh);
+        }
+        self.key.clear();
+    }
+
+    fn grid_mesh(renderer: &mut Renderer) -> Option<MeshAlloc> {
+        let n = POOL_GRID_N;
+        let mut vertices = Vec::with_capacity((n + 1) * (n + 1));
+        for y in 0..=n {
+            for x in 0..=n {
+                vertices.push(Vertex::new(
+                    [-1.0 + 2.0 * x as f32 / n as f32, -1.0 + 2.0 * y as f32 / n as f32, 0.0],
+                    [0.0, 0.0, 1.0],
+                    [x as f32 / n as f32, y as f32 / n as f32],
+                ));
+            }
+        }
+        let mut indices = Vec::with_capacity(n * n * 6);
+        for row in 0..n {
+            for col in 0..n {
+                let i = (row * (n + 1) + col) as u16;
+                let j = i + (n + 1) as u16;
+                indices.extend_from_slice(&[i, i + 1, j + 1, i, j + 1, j]);
+            }
+        }
+        renderer.upload_mesh(&vertices, &indices)
+    }
+
+    pub fn sync(&mut self, renderer: &mut Renderer, pools: &[PoolSlab], gridable: &[bool], world: &World) {
+        let masks: Vec<u32> = pools
+            .iter()
+            .enumerate()
+            .map(|(i, _)| pool_join_mask(pools, i, &|p| super::water_effects::sea_level_at(world, p)))
+            .collect();
+        let key: Vec<[f32; 12]> = pools
+            .iter()
+            .zip(gridable.iter().copied().chain(std::iter::repeat(false)))
+            .zip(masks.iter().copied())
+            .map(|((s, g), m)| {
+                [
+                    s.center[0],
+                    s.center[1],
+                    s.level,
+                    s.a[0],
+                    s.a[1],
+                    s.b[0],
+                    s.b[1],
+                    s.tint[0],
+                    s.tint[1],
+                    s.tint[2],
+                    if g { 1.0 } else { 0.0 },
+                    m as f32,
+                ]
+            })
+            .collect();
+        if key == self.key {
+            return;
+        }
+        for (record, _, _) in self.records.drain(..) {
+            renderer.records.free(record);
+        }
+        self.key = key;
+        if self.mesh.is_none() {
+            self.mesh = Self::grid_mesh(renderer);
+        }
+        let Some(_) = self.mesh else {
+            return;
+        };
+        for (i, s) in pools.iter().enumerate() {
+            if !gridable.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            let mask = masks[i] as f32;
+            let (nu, nv) = pool_pieces(s);
+            let (sa, sb) = (Vec2::from_array(s.a), Vec2::from_array(s.b));
+            let (c, column, tint, level) = (Vec2::from_array(s.center), s.column, s.tint, s.level);
+            for iu in 0..nu {
+                for iv in 0..nv {
+                    let (ulo, uhi) = piece_window(iu, nu);
+                    let (vlo, vhi) = piece_window(iv, nv);
+                    let (fu, fv) = ((uhi - ulo) / 2.0, (vhi - vlo) / 2.0);
+                    let (cu, cv) = ((ulo + uhi) / 2.0, (vlo + vhi) / 2.0);
+                    let pc = c + sa * cu + sb * cv;
+                    let model = Mat4::from_cols_array_2d(&[
+                        [sa.x * fu, sa.y * fu, 0.0, 0.0],
+                        [sb.x * fv, sb.y * fv, 0.0, 0.0],
+                        [0.0, 0.0, 1.0, 0.0],
+                        [pc.x, pc.y, level, 1.0],
+                    ]);
+                    let record = renderer.records.alloc(DrawRecord {
+                        model: model.to_cols_array_2d(),
+                        base_color: [tint[0], tint[1], tint[2], 1.0],
+                        uv_st: [s.a[0], s.a[1], s.b[0], s.b[1]],
+                        params: [column.max(0.02), mask, c.x, c.y],
+                        flags: [0, 0, flags::POOL_SURFACE, 0],
+                        ..Default::default()
+                    });
+                    let radius = sa.length() * fu + sb.length() * fv + 1.0;
+                    self.records.push((record, i, [pc.x, pc.y, level, radius]));
+                }
+            }
+        }
+    }
+
+    /// Whether every gridded pool has live grid draws (the mesh built and a
+    /// record per piece): only then do the slabs' own top quads stay out of
+    /// the water list.
+    #[allow(dead_code)]
+    pub fn covers_all(&self, pools: &[PoolSlab], gridable: &[bool]) -> bool {
+        self.mesh.is_some() && self.records.len() == piece_count(pools, gridable) && self.key.len() == pools.len()
+    }
+
+    pub fn draws<'a>(&'a self, pools: &'a [PoolSlab]) -> impl Iterator<Item = (usize, DrawCmd, [f32; 4])> + 'a {
+        let mesh = self.mesh;
+        self.records.iter().filter_map(move |(record, i, sphere)| {
+            pools.get(*i)?;
+            mesh.map(|a| {
+                (
+                    *i,
+                    DrawCmd {
+                        index_count: a.index_count,
+                        first_index: a.index_offset,
+                        base_vertex: a.vertex_offset as i32,
+                        record: *record,
+                        bounds: [0.0; 4],
+                    },
+                    *sphere,
+                )
+            })
+        })
+    }
+}
+
 /// The side of the water's patches (m): a quarter of a region, on the
 /// lattice every region and void cell lies on.
 const PATCH: f32 = 64.0;
@@ -549,6 +775,57 @@ mod tests {
     use super::*;
 
     const EARTH: Option<f32> = Some(aurora_render::curvature::EARTH_RADIUS);
+
+    fn slab(center: [f32; 2], a: [f32; 2], b: [f32; 2], level: f32) -> PoolSlab {
+        PoolSlab {
+            center,
+            a,
+            b,
+            level,
+            normal: [0.0, 0.0, 1.0],
+            depth: 1.0,
+            hole: 0.0,
+            tint: [1.0; 3],
+            column: 1.0,
+            bed: None,
+        }
+    }
+
+    #[test]
+    fn neighbouring_slabs_open_the_rim_at_their_seam() {
+        let pools = [
+            slab([0.0, 0.0], [3.0, 0.0], [0.0, 3.0], 20.0),
+            slab([6.0, 0.0], [3.0, 0.0], [0.0, 3.0], 20.0),
+        ];
+        let dry = |_: Vec2| None;
+        assert_eq!(pool_join_mask(&pools, 0, &dry), 0b111);
+        assert_eq!(pool_join_mask(&pools, 1, &dry), 0b111000);
+    }
+
+    #[test]
+    fn a_step_is_no_seam_and_a_gap_is_a_shore() {
+        let step = [
+            slab([0.0, 0.0], [3.0, 0.0], [0.0, 3.0], 20.0),
+            slab([6.0, 0.0], [3.0, 0.0], [0.0, 3.0], 22.0),
+        ];
+        let dry = |_: Vec2| None;
+        assert_eq!(pool_join_mask(&step, 0, &dry), 0);
+        assert_eq!(pool_join_mask(&step, 1, &dry), 0);
+        let gap = [
+            slab([0.0, 0.0], [3.0, 0.0], [0.0, 3.0], 20.0),
+            slab([7.0, 0.0], [3.0, 0.0], [0.0, 3.0], 20.0),
+        ];
+        assert_eq!(pool_join_mask(&gap, 0, &dry), 0);
+        assert_eq!(pool_join_mask(&gap, 1, &dry), 0);
+    }
+
+    #[test]
+    fn wide_slabs_draw_in_pieces() {
+        let wide = slab([0.0, 0.0], [20.0, 0.0], [0.0, 3.0], 20.0);
+        assert_eq!(pool_pieces(&wide), (4, 1));
+        assert_eq!(piece_window(0, 4), (-1.0, -0.5));
+        assert_eq!(piece_window(3, 4), (0.5, 1.0));
+    }
 
     /// The finest grid by the camera, each level out to its reach, coarser
     /// with the distance, none past the waves' reach (a flat quad).

@@ -204,6 +204,18 @@ pub fn update(
             panels.ao = false;
         }
         settings.water_effects.enabled = mode.split(':').next() != Some("off");
+        // `:no-prim-water` shows the flagged faces as ordinary prims again.
+        settings.water_effects.upgraded_prim_water = !mode.contains("no-prim-water");
+        // The land pool demo leaves the camera free: framed once here (and
+        // again once the loading camera is done), never held after.
+        if mode.contains("prim-pool-land") && (frame == 0 || frame == 720) {
+            let g = super::height(120.0, 112.0);
+            let eye = Vec3::new(120.0, 105.5, g + 1.4);
+            let target = Vec3::new(120.0, 112.0, g + 0.2);
+            camera.set_view(eye, target, &mut world.agent, &settings.camera);
+            camera.position = eye;
+            camera.target = target;
+        }
         settings.water_effects.waves = !mode.contains("no-waves");
         // the fixtures' sea is the demo's wind as it is: what a `:sea-panel`
         // run left in the demo's settings (a preset set here) is undone
@@ -258,6 +270,10 @@ pub fn update(
             // rain on open water.
             (Vec3::new(30.0, 104.0, 22.5), Vec3::new(50.0, 124.0, 19.5))
         } else if mode.contains("exclusion") {
+            (Vec3::new(48.0, 111.0, 28.0), Vec3::new(48.0, 127.0, 19.0))
+        } else if mode.contains("prim-pool") {
+            // Down at the flagged slabs: two at the region's own level (one
+            // dyed) and one raised above it, beside an unflagged control.
             (Vec3::new(48.0, 111.0, 28.0), Vec3::new(48.0, 127.0, 19.0))
         } else if mode.contains("alpha-layers") || mode.contains("alpha-cross") {
             (Vec3::new(46.0, 117.0, 24.0), Vec3::new(56.0, 130.0, 19.5))
@@ -397,9 +413,12 @@ pub fn update(
         } else {
             (Vec3::new(39.0, 108.0, 25.0), Vec3::new(60.0, 131.0, 19.4))
         };
-        camera.set_view(eye, target, &mut world.agent, &settings.camera);
-        camera.position = eye;
-        camera.target = target;
+        // The land pool demo is framed once above and left free to move in.
+        if !mode.contains("prim-pool-land") {
+            camera.set_view(eye, target, &mut world.agent, &settings.camera);
+            camera.position = eye;
+            camera.target = target;
+        }
     }
     if mode.split(':').next() == Some("cycle") {
         let step = (frame / 60) % 13;
@@ -473,6 +492,82 @@ pub fn update(
                 "",
             ));
         }
+        if let Some(handle) = world.main_region {
+            world.apply(NetEvent::ObjectUpdates { handle, objects });
+        }
+        return changed;
+    }
+    if mode.contains("prim-pool") {
+        let land = mode.contains("prim-pool-land");
+        let level = world.main_water_height();
+        let mut setup: Vec<(u32, f32, f32, f32, f32, Option<[f32; 3]>, bool, bool, f32, f32)> = Vec::new();
+        if land {
+            for (id, x, y, over, thick, dye, flagged, hollow) in [
+                (99660u32, 120.0, 112.0, 1.0, 2.0, None, true, false),
+                (99661, 128.0, 112.0, 1.0, 2.0, Some([0.35, 0.9, 0.45]), true, false),
+                (99662, 124.0, 118.0, 2.0, 3.0, Some([0.3, 0.55, 0.9]), true, false),
+                (99663, 124.0, 105.0, 1.0, 1.2, None, false, false),
+                (99664, 132.0, 118.0, 1.0, 2.0, Some([0.9, 0.45, 0.15]), true, true),
+            ] {
+                setup.push((id, x, y, super::height(x, y) + over, thick, dye, flagged, hollow, 6.0, 7.0));
+            }
+        } else {
+            for (id, x, y, dy, dye, flagged, hollow, sx, sy) in [
+                (99650u32, 44.0, 127.0, 0.0, None, true, false, 6.0, 7.0),
+                (99651, 50.0, 127.0, 0.0, Some([0.35, 0.9, 0.45]), true, false, 6.0, 7.0),
+                (99652, 48.0, 120.0, 2.0, Some([0.3, 0.55, 0.9]), true, false, 6.0, 7.0),
+                (99653, 62.0, 134.0, 0.0, None, false, false, 6.0, 7.0),
+                (99654, 58.0, 120.0, 0.0, None, true, true, 6.0, 7.0),
+                (99666, 50.0, 132.0, 0.0, None, true, false, 3.0, 3.0),
+                (99667, 48.0, 158.0, 0.0, None, true, false, 40.0, 40.0),
+            ] {
+                setup.push((id, x, y, level + dy, 0.3, dye, flagged, hollow, sx, sy));
+            }
+        }
+        let ring_shape = super::shape(
+            aurora_prim::params::LL_PCODE_PATH_LINE,
+            aurora_prim::params::LL_PCODE_PROFILE_SQUARE,
+            100,
+            25000,
+            0,
+        );
+        for (id, x, y, top, thick, dye, flagged, hollow, sx, sy) in setup {
+            let mut te = super::te([1.0; 4], 0, false, 0.0);
+            for face in Arc::make_mut(&mut te).faces.iter_mut() {
+                if !flagged {
+                    continue;
+                }
+                face.texture = aurora_prim::te::RENDER_AS_WATER_TEXTURE;
+                if let Some(dye) = dye {
+                    face.color[..3].copy_from_slice(&dye[..3]);
+                }
+            }
+            objects.push(super::prim(
+                id,
+                Vec3::new(x, y, top - thick / 2.0),
+                Quat::IDENTITY,
+                Vec3::new(sx, sy, thick),
+                if hollow { ring_shape } else { box_shape },
+                te,
+                Default::default(),
+                "",
+            ));
+        }
+        let post = if land {
+            (Vec3::new(121.5, 112.0, super::height(120.0, 112.0) + 1.1), 99665u32)
+        } else {
+            (Vec3::new(45.5, 127.0, level + 0.1), 99665u32)
+        };
+        objects.push(super::prim(
+            post.1,
+            post.0,
+            Quat::IDENTITY,
+            Vec3::new(1.0, 1.0, 1.2),
+            box_shape,
+            super::te([0.5, 0.45, 0.35, 1.0], 0, false, 0.0),
+            Default::default(),
+            "",
+        ));
         if let Some(handle) = world.main_region {
             world.apply(NetEvent::ObjectUpdates { handle, objects });
         }

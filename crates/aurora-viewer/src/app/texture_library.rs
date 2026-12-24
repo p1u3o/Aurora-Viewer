@@ -1312,6 +1312,7 @@ impl App {
                 scene: &mut self.scene,
                 zoom_fraction: self.camera.zoom_fraction(),
                 property_lines: &mut self.settings.world_overlays.property_lines,
+                water_effects: self.settings.water_effects.enabled,
                 demo: self.demo,
             };
             self.build.apply_inventory_surface_with(

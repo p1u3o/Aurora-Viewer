@@ -167,6 +167,11 @@ pub mod flags {
     pub const PICK_IGNORES_ALPHA: u32 = 1 << 28;
     /// Bit 27 of flags[3]. World clicks skip this volume outside Build.
     pub const IGNORE_OBJECT_PICK: u32 = 1 << 27;
+    /// Draw record flags[2]: the draw is a pool's tessellated water surface
+    /// grid. Only pool grids reach the water pass this way, and neither is
+    /// ever skinned or terrain, so the skinning base and paintmap slot that
+    /// field otherwise carries cannot collide. Ported from `feat/wip/water-prims`.
+    pub const POOL_SURFACE: u32 = 1;
 }
 
 pub const PORTAL_HALF_WIDTH: f32 = 1.0;
@@ -2731,6 +2736,9 @@ pub struct FrameParams {
     pub clear_color: Vec4,
     pub sky: SkyParams,
     pub water: WaterParams,
+    /// Flat "render as water" pools at their own level (no rivers). Ported
+    /// from `feat/wip/water-prims`; the wind-driven sea shades them.
+    pub water_pools: Vec<crate::PoolSlab>,
     pub mirror: Option<MirrorParams>,
     pub probes: ProbeFrame,
     /// Debug: triangle edges over the scene.

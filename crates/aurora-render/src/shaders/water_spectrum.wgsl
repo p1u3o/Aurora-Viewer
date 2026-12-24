@@ -570,3 +570,61 @@ fn water_micro_curvature(p:vec2<f32>,time:f32,quality:u32)->vec3<f32> {
     curvature-=water_micro_curvature_term(p,time,15u,WATER_MICRO_MODES[15],WATER_MICRO_AMPLITUDES[15]);
     return curvature;
 }
+
+// Depth-limited swell for pool surfaces (flat "render as water" slabs; the
+// region keeps `water_swell` above untouched).
+const SWELL_BASE_DIR = vec2<f32>(1.05, -0.42);
+fn wave_turn(dir: vec2<f32>) -> f32 {
+    if (dot(dir, dir) < 1e-8) { return 0.0; }
+    let d = normalize(dir);
+    return atan2(d.y, d.x) - atan2(SWELL_BASE_DIR.y, SWELL_BASE_DIR.x);
+}
+fn wave_rot(v: vec2<f32>, angle: f32) -> vec2<f32> {
+    let c = cos(angle); let s = sin(angle);
+    return vec2<f32>(c * v.x - s * v.y, s * v.x + c * v.y);
+}
+const WATER_SWELL_FETCH: f32 = 33.0;
+const WATER_SWELL_AMPLITUDE: f32 = 0.435;
+fn water_basin_scale(fetch: f32, depth: f32) -> vec2<f32> {
+    let k = clamp(WATER_SWELL_FETCH / max(fetch, 1.0), 1.0, 64.0);
+    let a = min(1.0 / k, 0.25 * max(depth, 0.02) / WATER_SWELL_AMPLITUDE);
+    return vec2<f32>(k, a);
+}
+const WATER_BREAKER: f32 = 0.78;
+fn water_swell_kn(k0: f32, omega2: f32, g: f32, h: f32) -> f32 {
+    var k = max(k0, omega2 / max(g * h, 1e-4));
+    for (var i = 0u; i < 2u; i++) {
+        let t = tanh(k * h);
+        let slope = g * (t + k * h * (1.0 - t * t));
+        k = max(k - (g * k * t - omega2) / max(slope, 1e-3), k0);
+    }
+    return k;
+}
+fn water_swell_depth(p: vec2<f32>, time: f32, quality: u32, g: f32, basin: vec2<f32>, depth: f32, reference: f32, k_cap: f32, dir: vec2<f32>) -> WaterSwell {
+    let directions = array<vec2<f32>,4>(vec2<f32>(0.88,0.475),vec2<f32>(0.62,0.785),vec2<f32>(-0.22,0.975),vec2<f32>(0.97,-0.243));
+    let frequencies = array<f32,4>(0.19,0.32,0.48,0.71);
+    let amplitudes = array<f32,4>(0.24,0.115,0.055,0.025);
+    var offset=vec3<f32>(0.0);var gradient=vec2<f32>(0.0);
+    var jacobian=vec3<f32>(1.0,0.0,1.0);
+    let omega=sqrt(max(g,0.05));
+    let h=max(depth,0.02);
+    let green=pow(max(reference,h)/h,0.25);
+    let breaker=WATER_BREAKER*h/(2.0*WATER_SWELL_AMPLITUDE*max(basin.y,1e-4));
+    let shoal=select(1.0,min(green,breaker),depth>0.0);
+    let shorter=depth>0.0&&depth<reference;
+    let turn=wave_turn(dir);
+    for(var i=0u;i<min(quality+2u,4u);i++) {
+        let d=wave_rot(directions[i],turn);let k0=frequencies[i]*basin.x;let a=amplitudes[i]*basin.y*shoal;
+        let k=select(k0,min(water_swell_kn(k0,omega*omega*k0,g,h),k0*k_cap),shorter);
+        let phase=dot(p,d)*k-time*omega*sqrt(k)+f32(i)*1.73;
+        let s=sin(phase);let c=cos(phase);
+        offset+=vec3<f32>(d*c*a*0.85,s*a);
+        gradient+=d*c*a*k;
+        jacobian-=a*k*0.85*s*vec3<f32>(d.x*d.x,d.x*d.y,d.y*d.y);
+    }
+    let determinant=max(jacobian.x*jacobian.z-jacobian.y*jacobian.y,0.25);
+    var out:WaterSwell;out.offset=offset;
+    out.gradient=vec2<f32>(jacobian.z*gradient.x-jacobian.y*gradient.y,jacobian.x*gradient.y-jacobian.y*gradient.x)/determinant;
+    out.compression=1.0-determinant;
+    return out;
+}

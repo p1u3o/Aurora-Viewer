@@ -1615,6 +1615,9 @@ struct Inspector {
     profile: Option<crate::ui::context::ObjectProfileUi>,
     /// The camera's zoom the Focus tool's slider shows.
     zoom_fraction: f32,
+    /// The Aurora water effects switch the Texture panel reads (Build >
+    /// Texture only offers "Render as water" while they are on).
+    water_effects: bool,
 }
 
 impl Inspector {
@@ -1648,6 +1651,7 @@ impl Inspector {
             contents_delete_dialog: false,
             mods: Mods::default(),
             zoom_fraction: 0.0,
+            water_effects: true,
             native_pixels_per_point: 1.0,
             screen: egui::vec2(1280.0, 900.0),
             text_fonts: Vec::new(),
@@ -1688,6 +1692,7 @@ impl Inspector {
                 scene: &mut self.scene,
                 zoom_fraction: self.zoom_fraction,
                 property_lines: &mut false,
+                water_effects: self.water_effects,
                 demo: false,
             };
             super::super::show(
@@ -1997,6 +2002,37 @@ fn material_inspector() -> Inspector {
     inspector.settings.transform_expanded = false;
     crate::ui::widgets::size_floater(&inspector.ctx, super::super::INSPECTOR_ID, vec2(350.0, 1500.0));
     inspector
+}
+
+/// Aurora water: a "Render as water" face is only water while the effects
+/// are on, so the Texture panel offers the option then alone, in both
+/// interface styles.
+#[test]
+fn render_as_water_is_offered_only_with_the_water_effects_on() {
+    let _inline = crate::scene::jobs::execute_inline_on_this_thread();
+    let has = |texts: &[(String, egui::Rect)], key: &'static str| texts.iter().any(|(text, _)| text == aurora_i18n::text(key));
+    for legacy in [false, true] {
+        let mut inspector = material_inspector();
+        inspector.settings.legacy_window = legacy;
+        inspector.tool.tab = 3;
+        inspector.tool.ui.tex_tab = 0;
+        for _ in 0..4 {
+            inspector.show(vec![]);
+        }
+        let on = inspector.show(vec![]).1;
+        assert!(has(&on, "build-ui-texture-render-as-water"), "water effects on, legacy {legacy}");
+        assert!(
+            has(&on, "build-ui-texture-occlude-water"),
+            "the other face options are always offered, legacy {legacy}"
+        );
+        inspector.water_effects = false;
+        let off = inspector.show(vec![]).1;
+        assert!(!has(&off, "build-ui-texture-render-as-water"), "water effects off, legacy {legacy}");
+        assert!(
+            has(&off, "build-ui-texture-occlude-water"),
+            "hiding one row leaves the others, legacy {legacy}"
+        );
+    }
 }
 
 #[test]

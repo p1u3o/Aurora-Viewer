@@ -452,6 +452,7 @@ mod tests {
             scene: &mut scene,
             zoom_fraction: 0.0,
             property_lines: &mut false,
+            water_effects: true,
             demo: true,
         };
         tool.color_event(&mut world, Event::Preview([1.0, 0.0, 0.0]));

@@ -7876,7 +7876,12 @@ impl App {
             rain: self.weather_now.rain(),
             sky: self.scene.sound_reverb.sky,
             forward: (self.camera.target - self.camera.position).normalize_or(Vec3::X),
-            underwater: (self.world.main_water_height() - self.camera.position.z).max(0.0),
+            underwater: self
+                .scene
+                .pool_water_at(self.camera.position)
+                .map_or(0.0, |pool| pool - self.camera.position.z)
+                .max(self.world.main_water_height() - self.camera.position.z)
+                .max(0.0),
             // (not over the game of gaming mode: the weather is silent with it)
             audible: matches!(self.screen, Screen::World) && !demo_silent && !self.gaming_mode_pauses(),
         };
@@ -7955,7 +7960,11 @@ impl App {
             // the 3D sound for headphones, as the world sounds have it
             binaural: crate::scene::sounds::binaural_forced().unwrap_or(self.settings.audio.sound_hrtf),
             sky: self.scene.sound_reverb.sky,
-            underwater: self.camera.position.z < self.world.main_water_height(),
+            underwater: self.camera.position.z < self.world.main_water_height()
+                || self
+                    .scene
+                    .pool_water_at(self.camera.position)
+                    .is_some_and(|pool| self.camera.position.z < pool),
             // (not over the game of gaming mode; its flash goes with the
             // paused frame, `thunder_light` is skipped then)
             audible: matches!(self.screen, Screen::World) && !demo_silent && !self.gaming_mode_pauses(),
@@ -15302,6 +15311,7 @@ impl App {
                 ..env.sky
             },
             water: env.water,
+            water_pools: self.scene.pool_slabs(),
             mirror,
             probes,
             wireframe: self.settings.debug.wireframe && !self.world.rlva.has("viewwireframe") && !self.world.rlva_has_locked_hud(),
@@ -23023,6 +23033,7 @@ impl App {
                         scene: &mut self.scene,
                         zoom_fraction: self.camera.zoom_fraction(),
                         property_lines: &mut self.settings.world_overlays.property_lines,
+                        water_effects: self.settings.water_effects.enabled,
                         demo: self.demo,
                     };
                     self.settings.build.show_parcel_owners = self.settings.world_overlays.land_owners;

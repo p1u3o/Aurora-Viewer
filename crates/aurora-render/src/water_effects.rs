@@ -5,7 +5,7 @@ use crate::compute_modules::ComputeModules;
 use crate::pipeline_cache::CachedPipelines;
 use crate::water_sea::{Sea, SeaPoint, SwellPoint};
 use bytemuck::{Pod, Zeroable};
-use glam::Vec2;
+use glam::{Vec2, Vec3};
 
 pub const MAX_WATER_EVENTS: usize = 256;
 pub const WATER_GROUND_SIZE: u32 = 64;
@@ -66,6 +66,11 @@ pub(crate) fn crest_mist(sea: &Sea, spray: f32, quality: u8, on: bool) -> u32 {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WaterEffects {
     pub enabled: bool,
+    /// Faces set to render as water shade as water (the upgraded prim
+    /// water); off, they are ordinary textured prims again. Port of the
+    /// pool-slab work from `feat/wip/water-prims` (ca944c1d9a) onto the
+    /// wind-driven sea.
+    pub upgraded_prim_water: bool,
     pub quality: u8,
     /// Share the viewer particle budget with scripted particles.
     pub particle_budget: u32,
@@ -109,6 +114,7 @@ impl Default for WaterEffects {
     fn default() -> Self {
         Self {
             enabled: true,
+            upgraded_prim_water: true,
             quality: 1,
             particle_budget: 4096,
             waves: true,
@@ -424,6 +430,11 @@ pub struct WaterGround {
     pub extent: f32,
     /// ground height, water height; unknown cells are deep void water.
     pub heights: std::sync::Arc<[[f32; 2]]>,
+    /// The slabs' own water over the cells they cover: the sim admits an
+    /// event whose height matches the cell's own water or a slab over it, so
+    /// pool entries ripple instead of being dropped as off-level (a raised
+    /// pool, or one on dry land with no region water at all).
+    pub pools: Vec<PoolSlab>,
     /// What the waves read, `SEA_GRID` cells a side over `sea_extent` m
     /// from `sea_origin` (scene/water_shelter.rs): per cell the wave depth
     /// (the depth smoothed over a few metres, land below 0 down to
@@ -682,6 +693,155 @@ impl WaterGround {
     }
 }
 
+/// Water surfaces besides the region's plane: flat "render as water" pools
+/// at their own level. Port of `feat/wip/water-prims` (ca944c1d9a) onto the
+/// wind-driven sea. No rivers: slab sides neither join nor ramp into other
+/// water, and a tilted prim keeps only its top (it gets no slab).
+pub const MAX_POOL_SLABS: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PoolSlab {
+    /// Centre of the water face.
+    pub center: [f32; 2],
+    /// Height of the face's plane at its centre.
+    pub level: f32,
+    /// The face's own up direction (unit, near +Z: only flat faces).
+    pub normal: [f32; 3],
+    /// Half extent along the prim's own X axis, in world XY.
+    pub a: [f32; 2],
+    /// Half extent along its own Y axis.
+    pub b: [f32; 2],
+    /// Thickness through the face, along the normal: the prim's own bed.
+    /// Zero is a thin sheet (the shader keeps a 2 cm bed).
+    pub depth: f32,
+    /// Hollow fraction of a flagged top ring; always 0 here (solid slabs).
+    pub hole: f32,
+    /// Linear RGB tint of the water face: the flagged face's colour, white
+    /// by default, so untinted slabs shade exactly like region water.
+    pub tint: [f32; 3],
+    /// The pool's own water column, surface to the ground under its centre:
+    /// the depth its swell is damped by.
+    pub column: f32,
+    /// The ground under the whole face where one height holds it.
+    pub bed: Option<f32>,
+}
+
+impl PoolSlab {
+    /// The face's plane, `n . p = d`: its unit normal and its offset.
+    fn plane(&self) -> (Vec3, f32) {
+        let n = Vec3::from_array(self.normal).normalize_or(Vec3::Z);
+        let center = Vec3::new(self.center[0], self.center[1], self.level);
+        (n, n.dot(center))
+    }
+
+    /// The face's corners, for bounds and the cell overlap.
+    fn corners(&self) -> [Vec2; 4] {
+        let (c, a, b) = (Vec2::from_array(self.center), Vec2::from_array(self.a), Vec2::from_array(self.b));
+        [c - a - b, c + a - b, c + a + b, c - a + b]
+    }
+
+    /// World XY strictly inside the face: the point in the slab's own frame.
+    pub fn contains(&self, xy: Vec2) -> bool {
+        let (a, b) = (Vec2::from_array(self.a), Vec2::from_array(self.b));
+        let det = a.x * b.y - a.y * b.x;
+        if det.abs() < 1e-8 {
+            return false;
+        }
+        let d = xy - Vec2::from_array(self.center);
+        let along = (d.x * b.y - d.y * b.x) / det;
+        let across = (a.x * d.y - a.y * d.x) / det;
+        let open = self.hole > 0.0 && along.abs() < self.hole && across.abs() < self.hole;
+        along.abs() <= 1.0 && across.abs() <= 1.0 && !open
+    }
+
+    /// The slab's water over a ground cell's centre, if the slab covers it:
+    /// the sim admits an event whose height matches the cell's own water or
+    /// a slab over the cell, so pool entries ripple on a raised pool or on
+    /// dry land instead of being dropped as off-level.
+    pub fn level_over(&self, xy: Vec2) -> Option<f32> {
+        self.contains(xy).then_some(self.level)
+    }
+
+    /// Grid cells the slab's stamp can reach, mirroring the rule the scene's
+    /// stamp uses, so the camera query and the stamp cannot disagree about
+    /// which cells a slab owns.
+    pub fn covered_cells(&self, origin: [f32; 2], extent: f32) -> Option<(glam::UVec2, glam::UVec2)> {
+        if !extent.is_finite() || extent <= 0.0 {
+            return None;
+        }
+        let origin = Vec2::from_array(origin);
+        let cell = extent / 64.0;
+        let corners = self.corners();
+        let lo = corners.iter().fold(corners[0], |m, p| m.min(*p));
+        let hi = corners.iter().fold(corners[0], |m, p| m.max(*p));
+        if hi.x < origin.x || lo.x > origin.x + extent || hi.y < origin.y || lo.y > origin.y + extent {
+            return None;
+        }
+        let lo = ((lo - origin) / cell).floor().clamp(Vec2::ZERO, Vec2::splat(63.0));
+        let hi = ((hi - origin) / cell).ceil().clamp(Vec2::ZERO, Vec2::splat(63.0));
+        Some((lo.as_uvec2(), hi.as_uvec2()))
+    }
+
+    /// Whether the stamp writes this cell: its square lies inside the face,
+    /// or the face's centre is in the cell (a pool smaller than a cell).
+    pub fn covers_cell(&self, x: u32, y: u32, origin: [f32; 2], extent: f32) -> bool {
+        if !extent.is_finite() || extent <= 0.0 {
+            return false;
+        }
+        let cell = extent / 64.0;
+        let min = Vec2::from_array(origin) + Vec2::new(x as f32, y as f32) * cell;
+        let max = min + Vec2::splat(cell);
+        let square = [min, Vec2::new(max.x, min.y), max, Vec2::new(min.x, max.y)];
+        let centre = Vec2::from_array(self.center);
+        square.iter().all(|p| self.contains(*p)) || (self.contains(centre) && centre.cmpge(min).all() && centre.cmple(max).all())
+    }
+}
+
+/// The frame uniform's slabs, nearest the camera first, zero extents where
+/// there are fewer.
+pub struct SlabUniforms {
+    pub rect: [[f32; 4]; MAX_POOL_SLABS],
+    pub level: [[f32; 4]; MAX_POOL_SLABS],
+    pub plane: [[f32; 4]; MAX_POOL_SLABS],
+    pub hole: [[f32; 4]; MAX_POOL_SLABS],
+    pub tint: [[f32; 4]; MAX_POOL_SLABS],
+}
+
+/// The frame uniform's slabs in `pools` order, nearest the camera first.
+pub fn pack_pool_slabs(pools: &[PoolSlab], camera: Vec3) -> SlabUniforms {
+    let mut rect = [[0.0; 4]; MAX_POOL_SLABS];
+    let mut level = [[0.0; 4]; MAX_POOL_SLABS];
+    let mut plane = [[0.0; 4]; MAX_POOL_SLABS];
+    let mut hole = [[0.0; 4]; MAX_POOL_SLABS];
+    let mut tint = [[0.0; 4]; MAX_POOL_SLABS];
+    let mut order: Vec<(f32, usize)> = pools
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let mid = Vec2::from_array(s.center);
+            ((mid - camera.truncate()).length_squared(), i)
+        })
+        .collect();
+    order.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (slot, (_, i)) in order.into_iter().take(MAX_POOL_SLABS).enumerate() {
+        let s = pools[i];
+        let (n, d) = s.plane();
+        rect[slot] = [s.center[0], s.center[1], s.a[0], s.a[1]];
+        let z_thick = if s.depth > 0.0 { s.depth / n.z.abs().max(0.1) } else { 0.0 };
+        level[slot] = [s.level, s.b[0], s.b[1], z_thick];
+        plane[slot] = [n.x, n.y, d, n.z];
+        hole[slot] = [s.hole, 0.0, s.column, i as f32];
+        tint[slot] = [s.tint[0], s.tint[1], s.tint[2], 1.0];
+    }
+    SlabUniforms {
+        rect,
+        level,
+        plane,
+        hole,
+        tint,
+    }
+}
+
 /// The swell's way and how much shorter it is than in open water, from its
 /// travel's gradient (same as `water_travel_wave`).
 fn travel_wave(grad: Vec2, d0: Vec2) -> Vec2 {
@@ -862,6 +1022,7 @@ pub(crate) struct WaterGpu {
     pub snow_bank: wgpu::Texture,
     pub snow_bank_view: wgpu::TextureView,
     ground_snapshot: Option<std::sync::Arc<[[f32; 2]]>>,
+    pool_snapshot: Option<Vec<PoolSlab>>,
     sea_snapshot: Option<std::sync::Arc<[[f32; 8]]>>,
     sea_prev_snapshot: Option<std::sync::Arc<[[f32; 8]]>>,
     ocean_snapshot: Option<std::sync::Arc<crate::water_fft::OceanMaps>>,
@@ -1341,6 +1502,7 @@ impl WaterGpu {
             snow_bank,
             snow_bank_view,
             ground_snapshot: None,
+            pool_snapshot: None,
             sea_snapshot: None,
             sea_prev_snapshot: None,
             ocean_snapshot: None,
@@ -1426,6 +1588,7 @@ impl WaterGpu {
             ground: _,
             ground_view: _,
             ground_snapshot: _,
+            pool_snapshot: _,
             sea_snapshot: _,
             sea_prev_snapshot: _,
             ocean_snapshot: _,
@@ -1581,13 +1744,32 @@ impl WaterGpu {
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
         if valid_ground
             && flags != 0
-            && self
+            && (self
                 .ground_snapshot
                 .as_ref()
                 .is_none_or(|old| !std::sync::Arc::ptr_eq(old, &ground.heights))
+                || self.pool_snapshot.as_ref() != Some(&ground.pools))
         {
             self.ground_snapshot = Some(ground.heights.clone());
-            let texels: Vec<[f32; 4]> = ground.heights.iter().map(|&[g, w]| [g, w, 0.0, 0.0]).collect();
+            self.pool_snapshot = Some(ground.pools.clone());
+            // A pool's own level rides the bed channel's unused half: the
+            // sim admits an event whose height matches the cell's own water
+            // or a slab over it, so pool entries ripple on a raised pool or
+            // on dry land (the cell's own water stands in where no slab
+            // does, and the ground field itself is untouched).
+            let cell = extent / WATER_GROUND_SIZE as f32;
+            let texels: Vec<[f32; 4]> = ground
+                .heights
+                .iter()
+                .enumerate()
+                .map(|(i, &[g, w])| {
+                    let xy = origin
+                        + (Vec2::new((i % WATER_GROUND_SIZE as usize) as f32, (i / WATER_GROUND_SIZE as usize) as f32) + Vec2::splat(0.5))
+                            * cell;
+                    let pool = ground.pools.iter().find_map(|s| s.level_over(xy)).unwrap_or(w);
+                    [g, w, pool, 0.0]
+                })
+                .collect();
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &self.ground,

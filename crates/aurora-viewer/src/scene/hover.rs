@@ -1349,6 +1349,8 @@ mod tests {
             repeats: 1.0,
             glow: false,
             pass: crate::scene::Pass::Opaque,
+            in_water_prim: false,
+            te_color: [1.0; 3],
             glow_pool: false,
             rez_glow: false,
             system: None,

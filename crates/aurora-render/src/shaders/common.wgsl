@@ -146,6 +146,11 @@ struct Frame {
     water_air_inv_vp: mat4x4<f32>,
     water_air: vec4<f32>,       // x: exterior capture available, y: water rendering type hidden, z: the water's height past water_void
     water_void: vec4<f32>,      // the connected regions' water (min x, min y, max x, max y), past it water_air.z
+    pool_rect: array<vec4<f32>, 16>,
+    pool_level: array<vec4<f32>, 16>,
+    pool_plane: array<vec4<f32>, 16>,
+    pool_hole: array<vec4<f32>, 16>,
+    pool_tint: array<vec4<f32>, 16>,
     mirror_plane: vec4<f32>,    // n.xyz, d (0 normal = no mirror)
     mirror_box: mat4x4<f32>,    // world -> mirror probe box ([-0.5, 0.5]^3)
     mirror_view_proj: mat4x4<f32>, // the mirror pass's camera (mirror_tex)
@@ -1703,6 +1708,138 @@ fn water_level_over(p: vec2<f32>) -> f32 {
     return select(frame_water_air().z, frame.params.y, in_water_area(p));
 }
 
+// Flat "render as water" pools at their own level (no rivers: slab sides
+// neither join nor ramp, and tilted prims get no slab). Ported from
+// `feat/wip/water-prims` (ca944c1d9a) onto the wind-driven sea.
+const POOL_SLABS: u32 = 16u;
+const POOL_SAME_LEVEL: f32 = 0.01;
+
+struct PoolCover {
+    found: f32,
+    level: f32,
+    plane: vec4<f32>,
+    bed: f32,
+    center: vec2<f32>,
+    tint: vec3<f32>,
+    rect: vec4<f32>,
+    lvl: vec4<f32>,
+    column: f32,
+    key: f32,
+};
+
+fn pool_cover_from(xy: vec2<f32>, highest: bool) -> PoolCover {
+    var hit: PoolCover;
+    hit.found = 0.0;
+    hit.level = 0.0;
+    hit.plane = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    hit.bed = 0.0;
+    hit.center = vec2<f32>(0.0);
+    hit.tint = vec3<f32>(1.0);
+    hit.rect = vec4<f32>(0.0);
+    hit.lvl = vec4<f32>(0.0);
+    hit.column = 0.0;
+    hit.key = 1e9;
+    if (frame.pool_rect[0].z == 0.0 && frame.pool_rect[0].w == 0.0) { return hit; }
+    for (var i = 0u; i < POOL_SLABS; i++) {
+        if (frame.pool_tint[i].w == 0.0) { break; }
+        let r = frame.pool_rect[i];
+        let l = frame.pool_level[i];
+        let det = r.z * l.z - r.w * l.y;
+        if (abs(det) < 1e-8) { continue; }
+        let d = xy - r.xy;
+        let along = (d.x * l.z - d.y * l.y) / det;
+        let across = (r.z * d.y - r.w * d.x) / det;
+        if (abs(along) > 1.0 || abs(across) > 1.0) { continue; }
+        let hole = frame.pool_hole[i].x;
+        if (hole > 0.0 && abs(along) < hole && abs(across) < hole) { continue; }
+        let pl = frame.pool_plane[i];
+        var level = l.x;
+        if (abs(pl.w) > 1e-4) { level = (pl.z - pl.x * xy.x - pl.y * xy.y) / pl.w; }
+        let rank = frame.pool_hole[i].w;
+        let same = abs(level - hit.level) <= POOL_SAME_LEVEL;
+        let better = select((level > hit.level) == highest, rank < hit.key, same);
+        if (hit.found < 0.5 || better) {
+            hit.found = 1.0;
+            hit.level = level;
+            hit.plane = pl;
+            hit.bed = level - max(l.w, 0.02);
+            hit.center = r.xy;
+            hit.tint = frame.pool_tint[i].rgb;
+            hit.rect = r;
+            hit.lvl = l;
+            hit.column = frame.pool_hole[i].z;
+            hit.key = rank;
+        }
+    }
+    return hit;
+}
+
+fn pool_cover(xy: vec2<f32>) -> PoolCover {
+    return pool_cover_from(xy, true);
+}
+
+fn pool_surface(xy: vec2<f32>) -> vec2<f32> {
+    let hit = pool_cover(xy);
+    return vec2<f32>(hit.found, hit.level);
+}
+
+fn pool_water_column(frag: vec3<f32>, view: vec3<f32>, cover: PoolCover, from_outside: bool) -> f32 {
+    let dir = select(view, -view, from_outside);
+    let r = cover.rect;
+    let l = cover.lvl;
+    let det = r.z * l.z - r.w * l.y;
+    if (abs(det) < 1e-8) { return 0.0; }
+    let d0 = frag.xy - r.xy;
+    let along0 = (d0.x * l.z - d0.y * l.y) / det;
+    let across0 = (r.z * d0.y - r.w * d0.x) / det;
+    let ra = (dir.x * l.z - dir.y * l.y) / det;
+    let rc = (r.z * dir.y - r.w * dir.x) / det;
+    var back = 1e5;
+    if (abs(ra) > 1e-6) {
+        let t1 = (along0 - 1.0) / ra;
+        let t2 = (along0 + 1.0) / ra;
+        if (t1 < -0.02) { back = min(back, -t1); }
+        if (t2 < -0.02) { back = min(back, -t2); }
+    }
+    if (abs(rc) > 1e-6) {
+        let t3 = (across0 - 1.0) / rc;
+        let t4 = (across0 + 1.0) / rc;
+        if (t3 < -0.02) { back = min(back, -t3); }
+        if (t4 < -0.02) { back = min(back, -t4); }
+    }
+    let pl = cover.plane;
+    let denom = pl.x * dir.x + pl.y * dir.y + pl.w * dir.z;
+    if (abs(denom) > 1e-4) {
+        let s = (pl.z - pl.x * frag.x - pl.y * frag.y - pl.w * frag.z) / denom;
+        if (s < -0.02) { back = min(back, -s); }
+    }
+    if (abs(dir.z) > 1e-4) {
+        let s_bed = (cover.bed - frag.z) / dir.z;
+        if (s_bed < -0.02) { back = min(back, -s_bed); }
+    }
+    var column = clamp(back, 0.0, 40.0);
+    if (!from_outside) { column = min(column, length(frag - frame.camera_pos.xyz)); }
+    return column;
+}
+
+fn camera_in_pool_water() -> bool {
+    let cover = pool_cover(frame.camera_pos.xy);
+    return cover.found > 0.5 && frame.camera_pos.z < cover.level - 0.02
+        && frame.camera_pos.z > cover.bed - 0.05;
+}
+
+fn water_level_at(xy: vec2<f32>) -> f32 {
+    let pool = pool_surface(xy);
+    if (pool.x > 0.5) { return pool.y; }
+    return frame.params.y;
+}
+
+fn over_pool_slab(uv: vec2<f32>) -> bool {
+    let depth = scene_depth_at(uv);
+    if (depth <= 0.0) { return false; }
+    return pool_surface(world_from_depth(uv, depth).xy).x > 0.5;
+}
+
 // A submerged optical interval. Callers with an actual interface hit pass
 // that segment directly; only opaque source shading needs an air-plane clip.
 fn legacy_water_fog_segment(delta:vec3<f32>,kd:f32,depth:f32)->vec4<f32> {
@@ -1754,11 +1891,15 @@ fn water_fog_segment(delta:vec3<f32>,kd:f32,start_depth:f32,end_depth:f32)->Wate
 }
 
 fn water_fog_view(pos_rel:vec3<f32>,kd:f32)->WaterFog {
+    return water_fog_view_at(pos_rel, kd, camera_water_level());
+}
+
+fn water_fog_view_at(pos_rel:vec3<f32>,kd:f32,level:f32)->WaterFog {
     if(!water_fx_on(256u)) {
         let legacy=legacy_water_fog_view(pos_rel,kd);
         return WaterFog(legacy.rgb,vec3<f32>(legacy.a));
     }
-    let depth=camera_water_level()-frame.camera_pos.z;
+    let depth=level-frame.camera_pos.z;
     var start=vec3<f32>(0.0);
     var end=pos_rel;
     if(depth>0.0) {
@@ -1781,6 +1922,18 @@ fn camera_underwater() -> bool {
     // above-water materials need no additional texture fetch for this test.
     if(abs(depth)>0.16 || !water_fx_on(16u)) { return depth>0.0; }
     return frame.camera_pos.z < camera_water_level();
+}
+
+fn camera_in_water() -> bool {
+    if (in_reflection_pass()) { return false; }
+    return camera_underwater() || camera_in_pool_water();
+}
+
+fn camera_water_surface() -> f32 {
+    if (camera_in_pool_water()) {
+        return pool_cover(frame.camera_pos.xy).level;
+    }
+    return camera_water_level();
 }
 
 // LLDrawPoolWaterExclusion: the nearest front-facing exclusion surface
@@ -2103,6 +2256,15 @@ fn weather_fog(col_in: vec3<f32>, world_pos: vec3<f32>) -> vec3<f32> {
 // it: where a faint blended face lay just under the surface, the bed behind
 // it lost its fog, and a sheet crossing the water plane showed its triangles.
 fn water_fogs_source(world_pos: vec3<f32>) -> bool {
+    // A pool's own surface fogs what is under it, and from inside it.
+    let pool = pool_surface(world_pos.xy);
+    if (pool.x > 0.5) {
+        return world_pos.z < pool.y || frame.camera_pos.z < pool.y;
+    }
+    // The eye in a tank sees everything through that water.
+    if (camera_in_pool_water()) {
+        return true;
+    }
     if (frame_water_air().y >= 0.5) { return false; }
     if (camera_underwater()) { return true; }
     // (with the wind's waves, under the surface drawn here:
@@ -2123,7 +2285,7 @@ fn water_fogs_source(world_pos: vec3<f32>) -> bool {
 // absorption, which is tuned on it), the plain one from above, as
 // LLSettingsVOWater::getModifiedWaterFogDensity(underwater).
 fn water_source_density() -> f32 {
-    return select(frame.water_fog.w, frame.water_normal.w, camera_underwater() || water_fx_on(256u));
+    return select(frame.water_fog.w, frame.water_normal.w, camera_in_water() || water_fx_on(256u));
 }
 
 fn apply_fog(col: vec3<f32>, world_pos: vec3<f32>) -> vec3<f32> {
@@ -2136,9 +2298,15 @@ fn apply_fog(col: vec3<f32>, world_pos: vec3<f32>) -> vec3<f32> {
 // the compiled shader, which the drivers' compilers pay for (an Apple GPU's
 // gave up on the impostors' cards, which asked twice).
 fn apply_fog_known(col: vec3<f32>, world_pos: vec3<f32>, in_water: bool) -> vec3<f32> {
+    // the surface over the point, not the eye's: a pool's water fogs what is
+    // under it and nothing beside it
     if (in_water) {
-        if(!camera_underwater() && water_excluded(world_pos)){return apply_air_fog(col,world_pos);}
-        let wf=water_fog_view(world_pos-frame.camera_pos.xyz,water_source_density());
+        if(!camera_underwater() && !camera_in_pool_water() && water_excluded(world_pos)){return apply_air_fog(col,world_pos);}
+        // the waterline the path is measured from: the eye's, where it stands
+        // in a tank (the ray leaves the water at its glass, not at the
+        // region's plane), else the surface over the point
+        let level=select(water_level_at(world_pos.xy),camera_water_surface(),camera_in_pool_water());
+        let wf=water_fog_view_at(world_pos-frame.camera_pos.xyz,water_source_density(),level);
         return col*wf.transmission+wf.color;
     }
     return apply_air_fog(col,world_pos);
@@ -4307,15 +4475,15 @@ struct WaterFxEvent { position: vec4<f32>, motion: vec4<f32>, params: vec4<f32> 
 @group(0) @binding(45) var water_fine: texture_2d_array<f32>;
 fn water_fx_on(bit: u32) -> bool { return WATER_FX_PATH && (water_fx.counts.z & bit) != 0u; }
 fn water_fx_uv(p: vec2<f32>) -> vec2<f32> { return (p - water_fx.area.xy) / max(water_fx.area.z,1.0); }
-fn water_fx_bed(p: vec2<f32>) -> vec2<f32> {
+fn water_fx_bed(p: vec2<f32>) -> vec3<f32> {
     let uv = water_fx_uv(p);
     // (off the grid, deep water at the level there: past the connected
     // regions, the void water's own, water_level_over)
-    if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) { let l = water_level_over(p); return vec2<f32>(l - 20.0, l); }
+    if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) { let l = water_level_over(p); return vec3<f32>(l - 20.0, l, l); }
     let pos = clamp(uv * 64.0 - 0.5,vec2<f32>(0.0),vec2<f32>(63.0));
     let i = vec2<i32>(floor(pos)); let j = min(i + vec2<i32>(1),vec2<i32>(63)); let f = fract(pos);
-    return mix(mix(textureLoad(water_ground,i,0).xy,textureLoad(water_ground,vec2<i32>(j.x,i.y),0).xy,f.x),
-        mix(textureLoad(water_ground,vec2<i32>(i.x,j.y),0).xy,textureLoad(water_ground,j,0).xy,f.x),f.y);
+    return mix(mix(textureLoad(water_ground,i,0).xyz,textureLoad(water_ground,vec2<i32>(j.x,i.y),0).xyz,f.x),
+        mix(textureLoad(water_ground,vec2<i32>(i.x,j.y),0).xyz,textureLoad(water_ground,j,0).xyz,f.x),f.y);
 }
 // One texel of the sea grid (water_effects.rs `WaterGround::sea`, 128 a
 // side under the 64 bathymetry rows): x the wave depth, y the shelter
@@ -4892,12 +5060,12 @@ fn water_atlas_uv(uv:vec2<f32>)->vec2<f32> {
 }
 fn water_wake_sample(p:vec2<f32>,level:f32)->vec4<f32> {
     if(!water_fx_on(16u)){return vec4<f32>(0.0);}
-    return water_wake_at(p,level,water_fx_bed(p).y);
+    return water_wake_at(p,level,water_fx_bed(p));
 }
-// The same, for a caller that already read the water's own level at `p`
-// (water_fx_bed(p).y).
-fn water_wake_at(p:vec2<f32>,level:f32,native_level:f32)->vec4<f32> {
-    if(!water_fx_on(16u) || abs(level-native_level)>0.2){return vec4<f32>(0.0);}
+// The same, for a caller that already read the bed at `p`
+// (water_fx_bed(p): ground, the water's own level, a pool's own level over it).
+fn water_wake_at(p:vec2<f32>,level:f32,bed:vec3<f32>)->vec4<f32> {
+    if(!water_fx_on(16u) || (abs(level-bed.y)>0.2 && abs(level-bed.z)>0.2)){return vec4<f32>(0.0);}
     let origin=water_fx.clock.zw;
     let uv=(p-origin)/32.0;
     if(any(uv<vec2<f32>(0.0)) || any(uv>vec2<f32>(1.0))){return vec4<f32>(0.0);}
@@ -5053,7 +5221,13 @@ fn water_caustic_combine(a:vec3<f32>,b:f32)->vec3<f32> {
 fn water_caustic_light(pos:vec3<f32>,normal:vec3<f32>)->vec3<f32> {
     if(!water_fx_on(32u) || frame_misc().w>0.5){return vec3<f32>(0.0);}
     if(!camera_underwater() && water_excluded(pos)){return vec3<f32>(0.0);}
-    let bed=water_fx_bed(pos.xy);let depth=bed.y-pos.z;
+    // The covering slab's own level, not the 64-cell stamp: the stamp blends
+    // to the region plane at rims, which would cut the caustics in a band
+    // inside every raised pool (slabs take their level the same way; tilt
+    // refraction stays out of this simplified port).
+    let hit=pool_cover(pos.xy);
+    let water=select(water_fx_bed(pos.xy).y,hit.level,hit.found>0.5);
+    let depth=water-pos.z;
     if(depth<0.03 || depth>18.0 || frame.sky_sun.z<0.05 || frame.sun_dir.w<0.01){return vec3<f32>(0.0);}
     let light=normalize(frame.sun_dir.xyz);
     let ray=refract(-light,vec3<f32>(0.0,0.0,1.0),0.7501875);

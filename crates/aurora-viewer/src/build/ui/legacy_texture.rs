@@ -609,6 +609,27 @@ fn footer(ui: &mut egui::Ui, p: &Palette, tool: &mut BuildTool, world: &mut Worl
             tool.edit_faces(world, |f, _, _| f.texture = DEFAULT_TEXTURE);
         }
     }
+    // Aurora's water effects are what turns such a face into water: with them
+    // off the option would set a texture nothing draws with.
+    if env.water_effects {
+        let surface = sel
+            .iter()
+            .all(|x| is_render_as_water(&x.te, tool.face_legacy(env, world, x.idx, x.face, &x.te).as_ref()));
+        if let Some(value) = check(
+            &mut right,
+            p,
+            surface,
+            false,
+            aurora_i18n::tr!("build-ui-texture-render-as-water"),
+            !has_pbr && tool.ui.tex_tab != 2,
+        ) {
+            if value {
+                tool.ui.confirm = Some(Confirm::RenderAsWater);
+            } else {
+                tool.edit_faces(world, |f, _, _| f.texture = DEFAULT_TEXTURE);
+            }
+        }
+    }
     let (value, mixed) = same(sel.iter().map(|x| x.te.media_flags & TEM_TEX_GEN_MASK));
     if let Some(value) = combo(
         &mut right,

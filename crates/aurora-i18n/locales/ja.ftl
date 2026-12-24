@@ -6381,6 +6381,8 @@ ui-options-ray-tracing-needs-ssr = スクリーンスペース反射が必要で
 ui-perf-ambient-occlusion-reflections-water-mirrors-probes-screen-space-reflections = アンビエントオクルージョン、反射（水面、ミラー、プローブ）、スクリーンスペース反射
 build-ui-texture-occlude-water = 水面を遮蔽
 build-ui-floaters-occlude-water = 水面を遮蔽
+build-ui-texture-render-as-water = 水として描画
+build-ui-floaters-render-as-water = 水として描画
 ui-sound-friendship-offer = フレンド申請
 ui-sound-teleport-offer = テレポートのオファー
 common-teleport-offer-sent = { $name }{ "にテレポートのオファーを送信しました" }
@@ -7510,6 +7512,8 @@ ui-land-options-when-checked-residents-can-move-their-objects-from-other = オ�
 ui-land-options-when-checked-residents-can-run-scripts-on-your-parcel = オンにすると、住人が装着物のスクリプトを含め、あなたの区画でスクリプトを実行できます。
 ui-sound-when-the-conversation-is-not-in-the-foreground = 会話が前面にないとき
 build-ui-floaters-checking-hide-water-overrides-texture-bumpiness-and-shininess-choices = 「水面を隠す」をオンにすると、テクスチャ、凹凸、光沢の選択が上書きされます。
+build-ui-floaters-checking-render-as-water-overrides-texture-bumpiness-and-shininess-choices = 「水として描画」をオンにすると、テクスチャ、凹凸、光沢の選択が上書きされます。
+build-ui-floaters-render-as-water-has-no-effect-on-attachments = 「水として描画」はアタッチメントには適用されません。
 build-ui-floaters-if-you-deed-this-object-the-group-will-receive = { "このオブジェクトを譲渡すると、グループは次のことができるようになります：\u000A* オブジェクトに支払われたL$を受け取る\u000A* 編集・販売する\u000Aオブジェクトを譲渡しますか？" }
 cmdline-dice-to-use-a-modifier-provide-a-valid-number-and = 修正値を使うには、有効な数値と修正の種類を指定してください。修正値は-1000から1000の間である必要があります。有効な種類は「+」（ボーナス）、「-」（ペナルティ）、「>」「<」（成功数）、「r>」「r<」「r」（振り直し）、「!p>」「!p<」「!p」（貫通）、「!>」「!<」「!」（爆発）です。1回のロールで使える修正の種類は１つだけです。例：「{ $command }{ " 1 20 + 5」、「" }{ $command }{ " 5 40 > 15」、「" }{ $command }{ " 10 25 ! 25」、「" }{ $command }{ " 15 25 !< 10」。" }
 ui-land-media-selecting-this-option-automatically-scales-the-content-of-this = このオプションを選択すると、この区画のコンテンツが自動的に拡大縮小されます。画質が下がる場合がありますが、それ以上の拡大縮小や位置合わせは不要になります。
@@ -14532,6 +14536,8 @@ water-effects-splashes = 水しぶき
 water-effects-bubbles = 水中の泡
 water-effects-wet-avatars = 濡れたアバター
 water-effects-wet-avatars-help = 水に浸かった部分のアバターが濡れたままになります。暗く艶やかになり、1分ほどで乾きます。
+water-effects-upgraded-prim-water = プリムの水を強化
+water-effects-upgraded-prim-water-help = 「水として描画」に設定した面を、波・コースティクス・泡・霞を備えた水面として描画します。オフでは通常のテクスチャ面になります。
 
 water-effects-medium = 中
 

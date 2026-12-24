@@ -5,8 +5,8 @@ use super::{Scene, anchors, anim, water_contacts};
 use crate::frame_par::Grain;
 use crate::world::World;
 use aurora_render::water_effects::SEA_EXTENT;
-use aurora_render::{WaterEffects, WaterEvent, WaterGround};
-use glam::{Mat4, Vec2, Vec3};
+use aurora_render::{MAX_POOL_SLABS, PoolSlab, WaterEffects, WaterEvent, WaterGround};
+use glam::{Mat4, Quat, Vec2, Vec3};
 use std::collections::HashMap;
 use std::time::Instant;
 use uuid::Uuid;
@@ -84,6 +84,11 @@ pub struct Effects {
     /// out and came back, a new grid each time).
     shelter_boxes: HashMap<Uuid, (usize, super::water_shelter::ShelterBox)>,
     shelter_pinned: HashMap<Uuid, (usize, super::water_shelter::ShelterBox, f32)>,
+    /// Flat "render as water" pools: one per flagged prim whose top looks
+    /// up. Ported from `feat/wip/water-prims`; slab extraction only, no
+    /// rivers.
+    pub prim: Vec<PrimWater>,
+    prim_at: Option<f32>,
 }
 
 /// The sea grid baked last (water_shelter.rs) and the one before it,
@@ -262,6 +267,14 @@ fn water_at(world: &World, p: Vec3) -> Option<f32> {
     })
 }
 
+/// Open region water at `p`: the region's level, but only where the ground
+/// lies far enough under it to be wet rather than damp sand. Ported from
+/// `feat/wip/water-prims` for station joins with the sea.
+pub fn sea_level_at(world: &World, p: Vec2) -> Option<f32> {
+    let w = water_at(world, p.extend(0.0))?;
+    world.ground_height(p.extend(w)).filter(|g| *g + 0.1 <= w)
+}
+
 /// The prims near the water ground (`origin`, `extent`) that may shelter
 /// it: what stands still (`Scene::moves_for_shelter`, as for the rain's
 /// shelter map: a boat rides the sea, it must not calm it), neither an
@@ -354,6 +367,258 @@ fn shelter_key(b: &super::water_shelter::ShelterBox) -> [i32; 10] {
 /// the last scan found some or none.
 fn scan_due(last: Option<f32>, time: f32) -> bool {
     last.is_none_or(|last| time - last > 0.35)
+}
+
+/// A flat "render as water" pool: the scan fills one per flagged prim whose
+/// top looks up. Ported from `feat/wip/water-prims` (slab extraction only).
+/// A slab at most this thick is a plane, and its water reaches the ground
+/// it lies over; anything thicker has a bed of its own.
+#[allow(dead_code)]
+const THIN: f32 = 0.5;
+
+/// How upward a prim's most upward face must look for the prim to hold pool
+/// water: flat faces keep their tank sides, tilted ones only their top.
+pub(super) const POOL_TANK_NZ: f32 = 0.9;
+
+#[derive(Clone, Copy)]
+pub struct PrimWater {
+    pub object: usize,
+    pub top_te: Option<u8>,
+    pub center: Vec2,
+    pub a: Vec2,
+    pub b: Vec2,
+    pub level: f32,
+    pub normal: [f32; 3],
+    pub depth: f32,
+    pub tint: [f32; 3],
+    pub column: f32,
+    pub hole: f32,
+}
+
+impl PrimWater {
+    /// World XY inside the face, padded by `pad` metres: tested in the
+    /// prim's own frame (a, b), so a rotated pool's rect follows the prim.
+    pub(super) fn contains(&self, xy: Vec2, pad: f32) -> bool {
+        let det = self.a.x * self.b.y - self.a.y * self.b.x;
+        let (la, lb) = (self.a.length(), self.b.length());
+        if det.abs() < 1e-8 || la <= 0.0 || lb <= 0.0 {
+            return false;
+        }
+        let d = xy - self.center;
+        let along = (d.x * self.b.y - d.y * self.b.x) / det;
+        let across = (self.a.x * d.y - self.a.y * d.x) / det;
+        let open = self.hole > 0.0 && along.abs() < self.hole && across.abs() < self.hole;
+        along.abs() * la <= la + pad && across.abs() * lb <= lb + pad && !open
+    }
+
+    /// Height of the face's plane above a world `xy`.
+    pub(super) fn level_at(&self, xy: Vec2) -> Option<f32> {
+        let n = Vec3::from_array(self.normal);
+        let c = self.center.extend(self.level);
+        (n.z.abs() > 0.05).then(|| c.z - (n.x * (xy.x - c.x) + n.y * (xy.y - c.y)) / n.z)
+    }
+
+    pub(super) fn surface(&self, point: Vec3) -> f32 {
+        self.level_at(point.truncate()).unwrap_or(self.level)
+    }
+
+    fn thin(&self) -> bool {
+        self.depth < THIN
+    }
+
+    fn bed(&self, point: Vec3) -> f32 {
+        self.surface(point) - self.depth / self.normal[2]
+    }
+
+    /// An object center near enough to touch the slab.
+    fn near(&self, center: Vec3, pad: f32) -> bool {
+        self.contains(center.truncate(), pad) && (center.z - self.surface(center)).abs() < pad
+    }
+
+    fn crosses(&self, point: Vec3, z_extent: f32) -> bool {
+        let surface = self.surface(point);
+        let top = point.z + z_extent;
+        let bottom = point.z - z_extent;
+        if bottom > surface + 0.2 {
+            return false;
+        }
+        if self.thin() {
+            return top >= surface - 0.2;
+        }
+        top >= self.bed(point) - 0.2
+    }
+}
+
+fn object_z_extent(r: Quat, half: Vec3) -> f32 {
+    (r * Vec3::X).z.abs() * half.x + (r * Vec3::Y).z.abs() * half.y + (r * Vec3::Z).z.abs() * half.z
+}
+
+fn obstacle_contact(p: Vec3, r: Quat, half: Vec3, water: f32, time: f32) -> WaterEvent {
+    let axis = (r * Vec3::X).truncate().normalize_or(Vec2::X);
+    WaterEvent {
+        position: p.extend(time).to_array(),
+        motion: [axis.x, axis.y, 0.0, 0.0],
+        params: [half.x.clamp(0.1, 20.0), 2.0, water, half.y.clamp(0.1, 20.0)],
+    }
+}
+
+fn pool_obstacle_open(region_water: Option<f32>, slab_water: f32) -> bool {
+    !region_water.is_some_and(|w| (w - slab_water).abs() <= 0.2)
+}
+
+fn pool_history_slot(slab: usize) -> u8 {
+    40 + slab as u8
+}
+
+/// Which water a body joint disturbs, and the bed under it: the slab
+/// holding it (a raised pool, or one on dry land where region water is
+/// missing), else region water with the sampled ground.
+fn pick_body_water(prim: &[PrimWater], region: Option<f32>, center: Vec3, ground: Option<f32>) -> Option<(f32, f32)> {
+    if let Some(s) = prim
+        .iter()
+        .find(|s| s.contains(center.truncate(), 0.5) && (center.z - s.surface(center)).abs() <= 2.0)
+    {
+        let level = s.surface(center);
+        return Some((level, level - s.column.max(0.02)));
+    }
+    region.map(|water| (water, ground.unwrap_or(water - 20.0)))
+}
+
+/// Solid contact for an object whose box crosses a pool's face. `None` when
+/// it misses the rect or sits clear of the plane; the pool prim itself is
+/// skipped by the caller so the slab does not damp its own water.
+fn pool_object_contact(s: &PrimWater, p: Vec3, r: Quat, half: Vec3, time: f32) -> Option<WaterEvent> {
+    let z_extent = object_z_extent(r, half);
+    if !s.crosses(p, z_extent) || !s.contains(p.truncate(), half.truncate().max_element()) {
+        return None;
+    }
+    Some(obstacle_contact(p, r, half, s.surface(p), time))
+}
+
+fn ring_hole(hollow: f32, profile_begin: f32, profile_end: f32, path_curve: u8, profile_curve: u8) -> f32 {
+    use aurora_prim::params::{LL_PCODE_PATH_LINE, LL_PCODE_PROFILE_MASK, LL_PCODE_PROFILE_SQUARE};
+    let plain_box = path_curve == LL_PCODE_PATH_LINE
+        && profile_curve & LL_PCODE_PROFILE_MASK == LL_PCODE_PROFILE_SQUARE
+        && profile_begin == 0.0
+        && profile_end == 1.0;
+    if plain_box && hollow > 0.0 && hollow < 1.0 { hollow } else { 0.0 }
+}
+
+pub(super) fn pool_slab(s: &PrimWater) -> PoolSlab {
+    PoolSlab {
+        center: s.center.to_array(),
+        a: s.a.to_array(),
+        b: s.b.to_array(),
+        level: s.level,
+        normal: s.normal,
+        depth: s.depth,
+        hole: s.hole,
+        tint: s.tint,
+        column: s.column,
+        bed: None,
+    }
+}
+
+pub(super) fn prim_surface(p: Vec3, r: Quat, half: Vec3) -> Option<PrimWater> {
+    if !p.is_finite() || !half.is_finite() || half.min_element() <= 0.0 {
+        return None;
+    }
+    let axes = [Vec3::X, Vec3::Y, Vec3::Z];
+    let mut up: Option<(f32, usize, Vec3)> = None;
+    for (axis, dir) in axes.into_iter().enumerate() {
+        for sign in [1.0f32, -1.0] {
+            let n = r * (dir * sign);
+            if up.is_none_or(|(best, _, _)| n.z > best) {
+                up = Some((n.z, axis, n));
+            }
+        }
+    }
+    let (facing, axis, n) = up?;
+    if facing < 0.1 {
+        return None;
+    }
+    let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+    let face = p + n * half[axis];
+    Some(PrimWater {
+        object: 0,
+        center: face.truncate(),
+        a: (r * axes[u]).truncate() * half[u],
+        b: (r * axes[v]).truncate() * half[v],
+        level: face.z,
+        normal: n.to_array(),
+        depth: 2.0 * half[axis],
+        tint: [1.0; 3],
+        column: 0.0,
+        top_te: None,
+        hole: 0.0,
+    })
+}
+
+fn slab_tint(faces: &[super::FaceDraw]) -> [f32; 3] {
+    faces
+        .iter()
+        .filter(|f| f.render_as_water())
+        .min_by_key(|f| f.te_index)
+        .map(|f| f.te_color.map(|c| c.clamp(0.0, 1.0)))
+        .unwrap_or([1.0; 3])
+}
+
+fn refresh_prim(
+    scene: &Scene,
+    world: &World,
+    eye: Vec3,
+    time: f32,
+    prim_at: &mut Option<f32>,
+    prim: &mut Vec<PrimWater>,
+    settings: WaterEffects,
+) {
+    if !settings.upgraded_prim_water {
+        prim.clear();
+        return;
+    }
+    if !scan_due(*prim_at, time) {
+        return;
+    }
+    *prim_at = Some(time);
+    let now = std::time::Instant::now();
+    let mut pools: Vec<(f32, PrimWater)> = crate::frame_par::filter_map_indexed(&scene.gpu, SCAN_GRAIN, |i, g| {
+        if g.is_avatar || g.rigged || g.hud || g.owner_avatar.is_some() || g.faces.is_empty() {
+            return None;
+        }
+        if !g.faces.iter().any(|f| f.render_as_water()) {
+            return None;
+        }
+        let o = world.objects.get(i)?;
+        if world.derender.contains(&o.full_id) || !world.parcel_object_visible(i) {
+            return None;
+        }
+        let (p, r, _) = Scene::object_transform(world, i, now, 0)?;
+        let mut s = prim_surface(p, r, o.scale.abs() * 0.5)?;
+        if s.normal[2] < POOL_TANK_NZ {
+            return None;
+        }
+        let plain_box = o.volume.profile.curve_type & aurora_prim::params::LL_PCODE_PROFILE_MASK
+            == aurora_prim::params::LL_PCODE_PROFILE_SQUARE
+            && o.volume.path.curve_type == aurora_prim::params::LL_PCODE_PATH_LINE
+            && o.volume.profile.hollow == 0.0
+            && o.volume.profile.begin == 0.0
+            && o.volume.profile.end == 1.0;
+        s.top_te = plain_box.then_some(4);
+        s.hole = ring_hole(
+            o.volume.profile.hollow,
+            o.volume.profile.begin,
+            o.volume.profile.end,
+            o.volume.path.curve_type,
+            o.volume.profile.curve_type,
+        );
+        s.object = i;
+        s.tint = slab_tint(&g.faces);
+        let ground = world.ground_height(s.center.extend(s.level)).unwrap_or(s.level - 20.0);
+        s.column = (s.level - ground).max(0.02);
+        Some((s.center.distance_squared(eye.truncate()), s))
+    });
+    pools.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    *prim = pools.into_iter().take(MAX_POOL_SLABS).map(|(_, s)| s).collect();
 }
 
 /// The ground grid's 64 x 64 samples at their cells' centres, row by row.
@@ -594,20 +859,37 @@ impl Effects {
         if !impact.position.is_finite() || !impact.speed.is_finite() {
             return;
         }
+        // Snap hard entries to the slab level with a foam ring: pool-aware.
+        let mut position = impact.position;
+        let mut hard_ring = false;
+        for s in &self.prim {
+            if s.contains(position.truncate(), 0.5) && (position.z - s.surface(position)).abs() < 1.5 {
+                position.z = s.surface(position);
+                hard_ring = impact.speed < -3.0;
+                break;
+            }
+        }
         let big = impact.kind == Kind::Cannonball;
         let strength = (impact.speed * if big { 0.28 } else { 0.18 }).clamp(if big { 1.4 } else { 0.7 }, if big { 3.5 } else { 2.2 });
         if settings.interactions {
             self.events.push(WaterEvent {
-                position: impact.position.extend(time).to_array(),
+                position: position.extend(time).to_array(),
                 motion: [0.0, 0.0, -impact.speed, strength],
-                params: [if big { 0.85 } else { 0.38 }, 6.0, impact.position.z, 0.0],
+                params: [if big { 0.85 } else { 0.38 }, 6.0, position.z, 0.0],
             });
+            if hard_ring {
+                self.events.push(WaterEvent {
+                    position: position.extend(time).to_array(),
+                    motion: [0.0, 0.0, 0.0, 1.0],
+                    params: [0.5, 2.0, position.z, 0.5],
+                });
+            }
         }
         if settings.bubbles {
             self.events.push(WaterEvent {
-                position: (impact.position - Vec3::Z * 0.22).extend(time).to_array(),
+                position: (position - Vec3::Z * 0.22).extend(time).to_array(),
                 motion: [0.0, 0.0, 0.0, 0.18],
-                params: [0.06, 1.0, impact.position.z, 0.0],
+                params: [0.06, 1.0, position.z, 0.0],
             });
         }
         if settings.splashes {
@@ -617,9 +899,9 @@ impl Effects {
                 let angle = i as f32 * arc;
                 let direction = Vec3::new(angle.cos(), angle.sin(), 0.0);
                 self.events.push(WaterEvent {
-                    position: impact.position.extend(time).to_array(),
+                    position: position.extend(time).to_array(),
                     motion: direction.extend(strength).to_array(),
-                    params: [if big { 0.46 } else { 0.22 }, 5.0, impact.position.z, arc],
+                    params: [if big { 0.46 } else { 0.22 }, 5.0, position.z, arc],
                 });
             }
         }
@@ -670,6 +952,17 @@ impl Effects {
             });
             state.splash_at = time;
         }
+        // A hard entry into a pool slab carries the cannonball's foam
+        // ring: the region path gets it from its impact state, which a
+        // raised pool never enters. Gated to slab levels so region water
+        // only meets it beside an at-grade pool.
+        if settings.interactions && velocity.z < -3.0 && self.prim.iter().any(|s| (s.surface(pos) - water).abs() < 0.05) {
+            self.events.push(WaterEvent {
+                position: surface.extend(time).to_array(),
+                motion: [0.0, 0.0, velocity.z, (velocity.z.abs() * 0.2).clamp(0.7, 3.0)],
+                params: [radius.clamp(0.15, 3.0), 6.0, water, 0.0],
+            });
+        }
     }
 
     fn update(
@@ -701,6 +994,7 @@ impl Effects {
         if settings.flags() == 0 {
             return Default::default();
         }
+        refresh_prim(scene, world, eye, time, &mut self.prim_at, &mut self.prim, settings);
         self.geometry = (settings.waves || settings.interactions).then_some(settings.quality);
         let range = settings.range();
         let extent = range * 2.0;
@@ -1037,6 +1331,7 @@ impl Effects {
                 sea_origin: sea_origin.to_array(),
                 sea_extent: SEA_EXTENT,
                 ocean: self.sea.maps(),
+                pools: self.prim.iter().map(pool_slab).collect(),
             };
         }
         // (new ground comes in gently, and is sent as it does)
@@ -1090,7 +1385,11 @@ impl Effects {
                 let Some((p, r, _)) = Scene::object_transform(world, idx, now, 0) else {
                     return samples;
                 };
-                let Some(water) = water_at(world, p) else {
+                let region = water_at(world, p);
+                // Out of region water, an avatar may still be in a pool: a
+                // raised slab, or one on dry land. With neither, its joints
+                // throw nothing.
+                if region.is_none() && self.prim.iter().all(|s| !s.near(p, 8.0)) {
                     return samples;
                 };
                 let Some(slot) = scene.palette_slots.get(&o.full_id) else {
@@ -1116,8 +1415,15 @@ impl Effects {
                     if part != water_contacts::PARTS.len() - 1 && (center.truncate() - eye.truncate()).abs().max_element() > 18.0 {
                         continue;
                     }
-                    let water = water_at(world, center).unwrap_or(water);
-                    let ground = self.ground.sample(center.truncate()).map(|p| p[0]).unwrap_or(water - 20.0);
+                    let sampled = self.ground.sample(center.truncate()).map(|p| p[0]);
+                    // A joint inside a pool slab samples the slab: its level
+                    // and its own bed, so a swimmer in a raised pool throws
+                    // ripples, spray and bubbles at the slab's own surface
+                    // instead of the region plane far below (or instead of
+                    // nothing on dry land).
+                    let Some((water, ground)) = pick_body_water(&self.prim, region, center, sampled) else {
+                        continue;
+                    };
                     let at = self.ground.sea_point(center.truncate(), &sea, water - ground);
                     let surface = aurora_render::water_effects::surface_level(center.truncate(), time, settings, &sea, water, &at);
                     samples.push(water_contacts::Sample {
@@ -1170,28 +1476,99 @@ impl Effects {
                 // Root and linked pieces participate; attachments are excluded above.
                 let half = o.scale.abs() * 0.5;
                 let z_extent = (r * Vec3::X).z.abs() * half.x + (r * Vec3::Y).z.abs() * half.y + (r * Vec3::Z).z.abs() * half.z;
-                if p.z - z_extent > water + 0.2 || p.z + z_extent < water - 0.2 {
+                // Pool slabs at their own level: wading objects disturb pool
+                // water far above the region plane. Ported from 65f1e9896e.
+                let mut region_water = None;
+                if p.z - z_extent <= water + 0.2 && p.z + z_extent >= water - 0.2 {
+                    let emitted = self.events.len();
+                    self.emit((o.full_id, 10), p, half.truncate().min_element().max(0.2), water, time, settings);
+                    for event in &mut self.events[emitted..] {
+                        event.params[3] = half.truncate().max_element().clamp(0.3, 12.0);
+                    }
+                    if settings.contact_foam && contacts.len() < 64 {
+                        let axis = (r * Vec3::X).truncate().normalize_or(Vec2::X);
+                        contacts.push(WaterEvent {
+                            position: p.extend(time).to_array(),
+                            motion: [axis.x, axis.y, 0.0, 0.0],
+                            params: [half.x.clamp(0.1, 20.0), 2.0, water, half.y.clamp(0.1, 20.0)],
+                        });
+                        region_water = Some(water);
+                    }
+                } else {
                     // Keep the approach velocity for the first visible impact.
                     self.history.insert((o.full_id, 10), Contact::new(p, time - 0.02));
-                    continue;
                 }
-                let emitted = self.events.len();
-                self.emit((o.full_id, 10), p, half.truncate().min_element().max(0.2), water, time, settings);
-                for event in &mut self.events[emitted..] {
-                    event.params[3] = half.truncate().max_element().clamp(0.3, 12.0);
-                }
-                if settings.contact_foam && contacts.len() < 64 {
-                    let axis = (r * Vec3::X).truncate().normalize_or(Vec2::X);
-                    contacts.push(WaterEvent {
-                        position: p.extend(time).to_array(),
-                        motion: [axis.x, axis.y, 0.0, 0.0],
-                        params: [half.x.clamp(0.1, 20.0), 2.0, water, half.y.clamp(0.1, 20.0)],
-                    });
+                let pool_prim =
+                    settings.upgraded_prim_water && scene.gpu.get(idx).is_some_and(|g| g.faces.iter().any(|f| f.render_as_water()));
+                for si in 0..self.prim.len() {
+                    let s = self.prim[si];
+                    if s.object == idx {
+                        continue;
+                    }
+                    let Some(contact) = pool_object_contact(&s, p, r, half, time) else {
+                        continue;
+                    };
+                    let water = contact.params[2];
+                    self.emit(
+                        (o.full_id, pool_history_slot(si)),
+                        p,
+                        half.truncate().min_element().max(0.2),
+                        water,
+                        time,
+                        settings,
+                    );
+                    if pool_prim || !settings.contact_foam || contacts.len() >= 64 {
+                        continue;
+                    }
+                    if !pool_obstacle_open(region_water, water) {
+                        continue;
+                    }
+                    contacts.push(contact);
+                    region_water = Some(water);
                 }
             }
         }
         for impact in std::mem::take(&mut self.impacts) {
             self.emit_impact(impact, time, settings);
+        }
+        // Pool rims foam like shores: one hollow rect per slab. Ported
+        // from `feat/wip/water-prims` (834cabd484); the sim foams hollow
+        // rects at shore strength without damping the interior.
+        if settings.contact_foam {
+            for s in &self.prim {
+                if contacts.len() >= 64 {
+                    break;
+                }
+                let axis = s.a.normalize_or(Vec2::X);
+                let (mut low, mut high) = (s.level, s.level);
+                for along in [-1.0f32, 1.0] {
+                    for across in [-1.0f32, 1.0] {
+                        let xy = s.center + s.a * along + s.b * across;
+                        let n = Vec3::from_array(s.normal);
+                        let c = s.center.extend(s.level);
+                        let level = if n.z.abs() > 0.05 {
+                            c.z - (n.x * (xy.x - c.x) + n.y * (xy.y - c.y)) / n.z
+                        } else {
+                            s.level
+                        };
+                        low = low.min(level);
+                        high = high.max(level);
+                    }
+                }
+                let bands = (((high - low) / 0.39).ceil() as usize + 1).clamp(1, 8);
+                let step = if bands > 1 { (high - low) / (bands - 1) as f32 } else { 0.0 };
+                for i in 0..bands {
+                    let level = low + step * i as f32;
+                    contacts.push(WaterEvent {
+                        position: s.center.extend(level).extend(time).to_array(),
+                        motion: [axis.x, axis.y, 0.0, 1.0],
+                        params: [s.a.length().clamp(0.1, 20.0), 2.0, level, s.b.length().clamp(0.1, 20.0)],
+                    });
+                    if contacts.len() >= 64 {
+                        break;
+                    }
+                }
+            }
         }
         self.history.retain(|_, contact| time - contact.time < 1.0);
         self.bodies.retain(time);
@@ -1269,6 +1646,12 @@ impl Scene {
         tune: aurora_render::water_sea::SeaTune,
         shore_maps: Vec<aurora_render::water_shore::ShoreMap>,
     ) {
+        if settings.upgraded_prim_water != self.upgraded_prim_water {
+            self.upgraded_prim_water = settings.upgraded_prim_water;
+            self.water_prim_dirty = true;
+        }
+        let mut before: Vec<usize> = self.water_effects.prim.iter().map(|s| s.object).collect();
+        before.sort_unstable();
         let mut effects = std::mem::take(&mut self.water_effects);
         // the wind sea as a spectrum (aurora_render::water_fft) while the
         // waves show and the Sea panel draws it so; its FFTs cost nothing
@@ -1428,6 +1811,11 @@ impl Scene {
         self.lists.water_sea.shore[0] = effects.sea_grid.as_ref().map_or(1.0, |g| g.blend(time));
         // the shore map asked for this frame, drawn with it
         self.lists.water_shore = effects.shore_request.take();
+        let mut after: Vec<usize> = effects.prim.iter().map(|s| s.object).collect();
+        after.sort_unstable();
+        if before != after {
+            self.water_prim_dirty = true;
+        }
         self.water_effects = effects;
         self.lists.water_events = events;
         self.lists.water_contacts = contacts;
@@ -1695,6 +2083,120 @@ mod tests {
         cannonball.emit_impact(impact, 4.0, WaterEffects::default());
         let big = cannonball.events.iter().find(|e| e.params[1] == 5.0).unwrap();
         assert!(big.motion[3] > dive[0].motion[3] && big.params[0] > dive[0].params[0]);
+    }
+
+    fn pool_at(center: Vec2, level: f32) -> PrimWater {
+        PrimWater {
+            object: 0,
+            center,
+            a: Vec2::new(3.0, 0.0),
+            b: Vec2::new(0.0, 3.5),
+            level,
+            normal: [0.0, 0.0, 1.0],
+            depth: 1.2,
+            tint: [1.0; 3],
+            column: 10.0,
+            top_te: None,
+            hole: 0.0,
+        }
+    }
+
+    #[test]
+    fn body_joints_sample_the_pool_slab_holding_them() {
+        let slab = pool_at(Vec2::ZERO, 22.0);
+        // A joint at the slab's surface samples the slab, far above and
+        // below the region plane — and with no region water at all.
+        assert_eq!(
+            pick_body_water(&[slab], Some(20.0), Vec3::new(0.0, 0.0, 22.0), Some(15.0)),
+            Some((22.0, 12.0))
+        );
+        assert_eq!(
+            pick_body_water(&[slab], None, Vec3::new(0.0, 0.0, 21.0), None),
+            Some((22.0, 12.0)),
+            "a pool on dry land still wets"
+        );
+        // Beside the slab, region water (or nothing) applies.
+        assert_eq!(
+            pick_body_water(&[slab], Some(20.0), Vec3::new(30.0, 0.0, 20.0), Some(15.0)),
+            Some((20.0, 15.0))
+        );
+        assert_eq!(pick_body_water(&[slab], None, Vec3::new(30.0, 0.0, 20.0), None), None);
+        // Deep under the slab is region water again.
+        assert_eq!(
+            pick_body_water(&[slab], Some(20.0), Vec3::new(0.0, 0.0, 15.0), Some(15.0)),
+            Some((20.0, 15.0))
+        );
+    }
+
+    #[test]
+    fn pool_faces_answer_level_near_and_crossing() {
+        let s = pool_at(Vec2::ZERO, 20.0);
+        assert_eq!(s.surface(Vec3::new(1.0, 1.0, 99.0)), 20.0);
+        assert!(s.contains(Vec2::ZERO, 0.0));
+        assert!(s.contains(Vec2::new(3.2, 0.0), 0.5));
+        assert!(!s.contains(Vec2::new(10.0, 0.0), 0.5));
+        assert!(s.near(Vec3::new(0.0, 0.0, 21.0), 8.0));
+        assert!(!s.near(Vec3::new(0.0, 0.0, 40.0), 8.0));
+        // A thick box holds a volume: a post through the face crosses it.
+        assert!(s.crosses(Vec3::new(0.0, 0.0, 20.0), 0.6));
+        assert!(!s.crosses(Vec3::new(0.0, 0.0, 21.5), 0.1));
+        // A thin sheet only keeps its waterline band.
+        let sheet = PrimWater { depth: 0.0, ..s };
+        assert!(sheet.thin());
+        assert!(sheet.crosses(Vec3::new(0.0, 0.0, 20.1), 0.1));
+        assert!(!sheet.crosses(Vec3::new(0.0, 0.0, 19.0), 0.1));
+    }
+
+    #[test]
+    fn pool_entries_snap_the_impact_to_the_slab() {
+        use crate::movement::water_jump::{Impact, Kind};
+        let mut effects = Effects {
+            prim: vec![pool_at(Vec2::ZERO, 22.0)],
+            ..Default::default()
+        };
+        effects.emit_impact(
+            Impact {
+                position: Vec3::new(1.0, 1.0, 21.2),
+                speed: 8.0,
+                kind: Kind::Cannonball,
+            },
+            1.0,
+            WaterEffects::default(),
+        );
+        let sheet = effects.events.iter().find(|e| e.params[1] == 6.0).expect("entry sheet");
+        assert_eq!(sheet.position[2], 22.0, "the slab's own level, not the region plane");
+        // Far below the slab the region level survives.
+        let mut region = Effects::default();
+        region.emit_impact(
+            Impact {
+                position: Vec3::new(1.0, 1.0, 10.0),
+                speed: 8.0,
+                kind: Kind::Cannonball,
+            },
+            1.0,
+            WaterEffects::default(),
+        );
+        assert!(region.events.iter().all(|e| (e.position[2] - 10.0).abs() < 0.25));
+    }
+
+    #[test]
+    fn fast_pool_entries_carry_a_foam_ring() {
+        let mut effects = Effects {
+            prim: vec![pool_at(Vec2::ZERO, 22.0)],
+            ..Default::default()
+        };
+        let id = (Uuid::nil(), 10);
+        let settings = WaterEffects::default();
+        effects.emit(id, Vec3::new(0.0, 0.0, 22.5), 0.3, 22.0, 0.0, settings);
+        effects.emit(id, Vec3::new(0.0, 0.0, 21.8), 0.3, 22.0, 0.1, settings);
+        let rings: Vec<_> = effects.events.iter().filter(|e| e.params[1] == 6.0).collect();
+        assert_eq!(rings.len(), 1);
+        assert_eq!(rings[0].params[2], 22.0);
+        // The same fall beside any slab stays ringless.
+        let mut bare = Effects::default();
+        bare.emit(id, Vec3::new(30.0, 0.0, 22.5), 0.3, 22.0, 0.0, settings);
+        bare.emit(id, Vec3::new(30.0, 0.0, 21.8), 0.3, 22.0, 0.1, settings);
+        assert!(bare.events.iter().all(|e| e.params[1] != 6.0));
     }
 
     #[test]

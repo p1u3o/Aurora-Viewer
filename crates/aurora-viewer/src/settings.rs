@@ -5487,6 +5487,9 @@ impl RayTracingSettings {
 #[serde(default)]
 pub struct WaterEffectsSettings {
     pub enabled: bool,
+    /// Faces set to render as water shade as pools (the upgraded prim
+    /// water); off, they are ordinary textured prims again.
+    pub upgraded_prim_water: bool,
     pub quality: u8,
     pub waves: bool,
     pub absorption: bool,
@@ -5521,6 +5524,7 @@ impl Default for WaterEffectsSettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            upgraded_prim_water: true,
             quality: 1,
             waves: true,
             absorption: true,
@@ -5549,6 +5553,7 @@ impl WaterEffectsSettings {
     pub fn render(&self) -> aurora_render::WaterEffects {
         aurora_render::WaterEffects {
             enabled: self.enabled,
+            upgraded_prim_water: self.upgraded_prim_water,
             quality: self.quality.min(3),
             particle_budget: 4096,
             waves: self.waves,
@@ -6666,6 +6671,23 @@ mod tests {
             "Construction uses the global preference object"
         );
     }
+    #[test]
+    fn upgraded_prim_water_is_on_by_default_and_survives_a_restart() {
+        use super::WaterEffectsSettings;
+        assert!(WaterEffectsSettings::default().upgraded_prim_water);
+        // a file written before the switch has no such key: it reads on
+        let old: WaterEffectsSettings = serde_json::from_str(r#"{"enabled":true}"#).expect("older water preferences");
+        assert!(old.upgraded_prim_water);
+        let off = WaterEffectsSettings {
+            upgraded_prim_water: false,
+            ..WaterEffectsSettings::default()
+        };
+        let json = serde_json::to_string(&off).expect("water preferences JSON");
+        let back: WaterEffectsSettings = serde_json::from_str(&json).expect("restart");
+        assert!(!back.upgraded_prim_water);
+        assert!(!back.render().upgraded_prim_water);
+    }
+
     #[test]
     fn water_choices_round_trip_and_quality_does_not_reset_effects() {
         let mut settings = super::WaterEffectsSettings {

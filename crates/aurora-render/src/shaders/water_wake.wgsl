@@ -37,11 +37,11 @@ fn vs_wake(@builtin(vertex_index) vertex:u32, @builtin(instance_index) instance:
     if((e.params.y!=4.0 && e.params.y!=8.0) || (e.params.y==4.0 && e.params.w<=0.0) || age>=2.0){out.clip=vec4<f32>(2.0,2.0,0.0,1.0);}
     return out;
 }
-fn wake_bed(p:vec2<f32>)->vec2<f32> {
+fn wake_bed(p:vec2<f32>)->vec3<f32> {
     let cell=clamp((p-fx.area.xy)/fx.area.z*64.0-0.5,vec2<f32>(0.0),vec2<f32>(63.0));
     let i=vec2<i32>(floor(cell));let j=min(i+vec2<i32>(1),vec2<i32>(63));let f=fract(cell);
-    return mix(mix(textureLoad(ground,i,0).xy,textureLoad(ground,vec2<i32>(j.x,i.y),0).xy,f.x),
-        mix(textureLoad(ground,vec2<i32>(i.x,j.y),0).xy,textureLoad(ground,j,0).xy,f.x),f.y);
+    return mix(mix(textureLoad(ground,i,0).xyz,textureLoad(ground,vec2<i32>(j.x,i.y),0).xyz,f.x),
+        mix(textureLoad(ground,vec2<i32>(i.x,j.y),0).xyz,textureLoad(ground,j,0).xyz,f.x),f.y);
 }
 @fragment
 fn fs_wake(in:WakeOut)->@location(0) vec4<f32> {
@@ -56,7 +56,7 @@ fn fs_wake(in:WakeOut)->@location(0) vec4<f32> {
     // pile up a taller wall of water. Neighbouring intervals reconstruct a ribbon.
     let weight=exp(-pow(along/sigma,2.0))*e.params.w/(sigma*1.772454);
     let bed=wake_bed(in.world);
-    let wet=smoothstep(-0.02,0.25,e.params.z-bed.x)*(1.0-smoothstep(0.05,0.2,abs(bed.y-e.params.z)));
+    let wet=smoothstep(-0.02,0.25,e.params.z-bed.x)*(1.0-smoothstep(0.05,0.2,min(abs(bed.y-e.params.z),abs(bed.z-e.params.z))));
     let strength=e.motion.w*exp(-max(e.params.z-e.position.z,0.0)*1.8);
     let amplitude=strength*0.16*smoothstep(0.12,0.6,speed)*wet;
     let spread=0.4+sqrt(width*9.81)*0.15;

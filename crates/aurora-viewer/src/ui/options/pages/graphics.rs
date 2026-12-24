@@ -1543,6 +1543,14 @@ fn reflections_and_water(cx: &mut Cx) {
                 &field!(water_effects.wet_avatars),
             );
         });
+        // The prim-water upgrade is separate from the region water: with the
+        // region effects off, a face set to render as water still shades as
+        // water; this switch alone turns it back into an ordinary prim face.
+        cx.experimental().toggle(
+            tr!("water-effects-upgraded-prim-water"),
+            tr!("water-effects-upgraded-prim-water-help"),
+            &field!(water_effects.upgraded_prim_water),
+        );
     });
 }
 

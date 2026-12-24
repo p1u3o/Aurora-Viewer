@@ -504,6 +504,13 @@ pub struct FaceDraw {
     /// Pass from the alpha classification (`face_mode`), redone when a
     /// texture changes alpha class (`TextureStreamer::generation`).
     pub pass: Pass,
+    /// A "render as water" face while the prim-water upgrade is on: it
+    /// leaves the colour pools and is shaded by the water pass instead.
+    /// Ported from `feat/wip/water-prims` onto the wind-driven sea.
+    pub in_water_prim: bool,
+    /// Linear RGB tint of the face's texture entry: the pool tint of a
+    /// flagged face (white = the region water's look).
+    pub te_color: [f32; 3],
     /// Glowing face drawn in LL's alpha pool (`glow_alpha`).
     pub glow_pool: bool,
     /// `glow` was set by the rez effect alone (rez.rs), for its line.
@@ -521,6 +528,14 @@ impl FaceDraw {
     /// to PASS_INVISIBLE. They affect water only, never scene colour/depth.
     fn water_exclusion(&self) -> bool {
         self.tex_id == aurora_prim::te::WATER_EXCLUSION_TEXTURE && self.pbr_alpha.is_none() && self.te_alpha >= 0.999
+    }
+
+    /// A "render as water" face (Build: still-water diffuse, opaque, no
+    /// maps). Like the exclusion faces it leaves the colour pools and is
+    /// shaded by the water pass instead, at its own surface height. Ported
+    /// from `feat/wip/water-prims`.
+    pub(super) fn render_as_water(&self) -> bool {
+        self.tex_id == aurora_prim::te::RENDER_AS_WATER_TEXTURE && self.pbr_alpha.is_none() && self.te_alpha >= 0.999
     }
 
     /// Its zero alpha hides the whole face, as LL never draws it: a
@@ -545,6 +560,44 @@ impl FaceDraw {
     fn record_flags(&self) -> u32 {
         let test = self.pass == Pass::Blend && self.system.is_some();
         self.pass.record_flags() | if test { flags::ALPHA_MASK } else { 0 }
+    }
+}
+
+/// Whether an object may hold prim water: avatars, worn attachments,
+/// rigged meshes and HUDs are never water volumes (the water pass skips
+/// them too). Ported from `feat/wip/water-prims`.
+fn water_prim_eligible(is_avatar: bool, worn: bool, rigged: bool, hud: bool) -> bool {
+    !is_avatar && !worn && !rigged && !hud
+}
+
+/// The pass and water flag of a face of a water prim: a prim with a
+/// "render as water" face is a water volume. A flat prim holds pool water
+/// (`tank`), so its solid faces join the water pass and a slab with only
+/// its top flagged still gets its edge and its waterline. A tilted prim
+/// keeps only its flagged faces. Glass (Blend) and already-hidden faces
+/// keep their own pass. Callers mask `flagged` with the prim-water upgrade
+/// switch and only pass eligible objects.
+fn water_prim_pass(flagged: bool, exclusion: bool, pass: Pass, water_prim: bool, tank: bool) -> (Pass, bool) {
+    if flagged
+        || (tank && water_prim && !exclusion && matches!(pass, Pass::Opaque | Pass::OpaqueTwoSided | Pass::Mask | Pass::MaskTwoSided))
+    {
+        (Pass::Hidden, true)
+    } else {
+        (pass, false)
+    }
+}
+
+#[cfg(test)]
+mod prim_water_switch_tests {
+    use super::*;
+
+    #[test]
+    fn off_the_switch_leaves_a_flagged_face_an_ordinary_face() {
+        assert_eq!(water_prim_pass(true, false, Pass::Opaque, true, true), (Pass::Hidden, true));
+        assert_eq!(water_prim_pass(false, false, Pass::Opaque, false, false), (Pass::Opaque, false));
+        assert_eq!(water_prim_pass(false, false, Pass::Opaque, true, true), (Pass::Hidden, true));
+        assert_eq!(water_prim_pass(false, false, Pass::Blend, true, true), (Pass::Blend, false));
+        assert_eq!(water_prim_pass(false, true, Pass::Hidden, true, true), (Pass::Hidden, false));
     }
 }
 
@@ -971,7 +1024,9 @@ fn cull_face(f: &FaceDraw, idx: usize, first: bool) -> CullFace {
 /// Faces listed by the CPU even with the GPU lists: blended (sorted back
 /// to front) and glowing ones.
 fn is_special(faces: &[FaceDraw]) -> bool {
-    faces.iter().any(|f| f.pass == Pass::Blend || (f.glow && f.pass != Pass::Hidden))
+    faces
+        .iter()
+        .any(|f| f.pass == Pass::Blend || (f.glow && f.pass != Pass::Hidden) || f.in_water_prim)
 }
 
 struct TerrainChunk {
@@ -1135,6 +1190,16 @@ pub struct Scene {
     regions: HashMap<u64, RegionGpu>,
     water: water::WaterGpu,
     water_effects: water_effects::Effects,
+    /// Tessellated tops of "render as water" pools (their records map the
+    /// shared grid onto each slab's rect). Ported from `feat/wip/water-prims`.
+    pool_grids: water::PoolGrids,
+    /// Preferences > Graphics > Aurora water > Upgraded Prim Water: faces
+    /// set to render as water shade as water while on. Ported from
+    /// `feat/wip/water-prims`.
+    upgraded_prim_water: bool,
+    /// The switch flipped since the faces were classified: reclassify the
+    /// flagged faces before the next draw lists are built.
+    water_prim_dirty: bool,
     /// Ban lines of the parcel we may not enter.
     pub banlines: banlines::BanLines,
     /// The easter egg's cat and its circle (`crate::oiia`).
@@ -2266,6 +2331,93 @@ impl Scene {
         self.sync_slow
     }
 
+    /// Flat "render as water" pools at their own level. Ported from
+    /// `feat/wip/water-prims`; slab extraction runs in
+    /// `water_effects::refresh_prim`. Empty unless the upgrade switch is on.
+    pub fn pool_slabs(&self) -> Vec<aurora_render::PoolSlab> {
+        if !self.upgraded_prim_water {
+            return Vec::new();
+        }
+        self.water_effects.prim.iter().map(crate::scene::water_effects::pool_slab).collect()
+    }
+
+    /// Whether the object holds pool water: its flat flagged top was
+    /// scanned into a slab.
+    #[allow(dead_code)]
+    pub fn pool_tank(&self, idx: usize) -> bool {
+        self.upgraded_prim_water && self.water_effects.prim.iter().any(|s| s.object == idx)
+    }
+
+    /// Water level over `p` for swimming and immersion: the highest pool
+    /// slab holding the point, else `None` (the caller falls back to region
+    /// water).
+    pub fn pool_water_at(&self, p: Vec3) -> Option<f32> {
+        if !self.upgraded_prim_water {
+            return None;
+        }
+        self.water_effects
+            .prim
+            .iter()
+            .filter(|s| {
+                let slab = crate::scene::water_effects::pool_slab(s);
+                slab.contains(p.truncate()) && p.z >= s.level - s.depth.max(0.02) - 0.5 && p.z <= s.level + 0.9
+            })
+            .map(|s| s.level)
+            .reduce(f32::max)
+    }
+
+    /// Classify again the faces of water prims, after the upgrade switch
+    /// flipped or the slab scan found or lost a pool: flagged faces and the
+    /// solid faces of tank prims join the water pass, or go back to their
+    /// own pool.
+    fn reclassify_prim_water(&mut self, renderer: &mut Renderer) {
+        let alpha = &self.textures.alpha_by_slot;
+        let channel = &self.textures.alpha_channel_by_slot;
+        let upgraded_prim_water = self.upgraded_prim_water;
+        for idx in 0..self.gpu.len() {
+            let tanked = upgraded_prim_water && self.water_effects.prim.iter().any(|s| s.object == idx);
+            let Some(g) = self.gpu.get_mut(idx) else {
+                continue;
+            };
+            let object_auto_mask = !g.rigged && !g.hud;
+            let upgraded = upgraded_prim_water && water_prim_eligible(g.is_avatar, g.skeleton_owner.is_some(), g.rigged, g.hud);
+            let water_prim = upgraded && g.faces.iter().any(|f| f.render_as_water());
+            let tank = tanked;
+            if !water_prim && !tanked {
+                continue;
+            }
+            let mut any = false;
+            for (fi, f) in g.faces.iter_mut().enumerate() {
+                if !f.render_as_water() && !f.in_water_prim && (!tank || f.water_exclusion() || f.pass == Pass::Blend) {
+                    continue;
+                }
+                let (pass, pool) = face_mode(f, alpha, channel, object_auto_mask);
+                let (pass, in_water) = water_prim_pass(upgraded && f.render_as_water(), f.water_exclusion(), pass, water_prim, tank);
+                if pass == f.pass && pool == f.glow_pool && in_water == f.in_water_prim {
+                    continue;
+                }
+                any = true;
+                let before = f.record_flags();
+                f.pass = pass;
+                f.in_water_prim = in_water;
+                f.glow_pool = pool;
+                let mode = f.record_flags();
+                let mode_changed = before != mode;
+                let (record, face) = (f.record, cull_face(f, idx, fi == 0));
+                if mode_changed && let Some(mut r) = renderer.records.get(record).copied() {
+                    r.flags[0] = (r.flags[0] & !(flags::ALPHA_BLEND | flags::ALPHA_MASK)) | mode;
+                    renderer.records.set(record, r);
+                }
+                renderer.records.set_face(record, face);
+            }
+            if any {
+                g.special = is_special(&g.faces);
+                self.list_index.set(idx, g);
+                self.pick.changed(idx);
+            }
+        }
+    }
+
     /// Dev Toolbox O9 "Follow sculpts" (AURORA_SCULPT_WATCH) of an avatar.
     pub fn set_sculpt_watch(&mut self, target: Option<Uuid>) {
         if target != self.sculpt_watch.as_ref().map(|w| w.target()) {
@@ -2436,6 +2588,9 @@ impl Scene {
             regions: HashMap::new(),
             water: water::WaterGpu::default(),
             water_effects: Default::default(),
+            pool_grids: Default::default(),
+            upgraded_prim_water: true,
+            water_prim_dirty: false,
             banlines: banlines::BanLines::default(),
             spinning_cat: Default::default(),
             portals: portals::Portals::default(),
@@ -4275,6 +4430,11 @@ impl Scene {
         self.sync_terrain(renderer, world, view.eye);
         self.water
             .sync(renderer, world, view.eye, self.planet_radius, self.water_effects.geometry.is_some());
+        {
+            let pools = self.pool_slabs();
+            let gridable: Vec<bool> = self.water_effects.prim.iter().map(|s| s.top_te.is_some()).collect();
+            self.pool_grids.sync(renderer, &pools, &gridable, world);
+        }
         step(&mut slow, "terrain");
 
         if self.gpu.len() < world.objects.slots.len() {
@@ -4622,6 +4782,10 @@ impl Scene {
             self.reclassify_slots(renderer, &changed);
             changed.clear();
         }
+        if self.water_prim_dirty {
+            self.water_prim_dirty = false;
+            self.reclassify_prim_water(renderer);
+        }
         self.alpha_changes_tmp = changed;
         self.parts.lap(Part::SyncAlpha, t_part);
         if let Some(watch) = &mut self.sculpt_watch {
@@ -4702,22 +4866,27 @@ impl Scene {
                 };
                 let neither_rigged_nor_hud = !g.rigged && !g.hud;
                 let fading = self.lod_fade.is_fading(idx);
+                let upgraded = self.upgraded_prim_water && water_prim_eligible(g.is_avatar, g.skeleton_owner.is_some(), g.rigged, g.hud);
+                let water_prim = upgraded && g.faces.iter().any(|f| f.render_as_water());
                 let mut any = false;
                 for (fi, f) in g.faces.iter_mut().enumerate() {
                     if f.base_slot != slot {
                         continue;
                     }
+                    let tank = upgraded && self.water_effects.prim.iter().any(|s| s.object == idx);
                     let (pass, pool) = face_mode(f, alpha, channel, neither_rigged_nor_hud);
+                    let (pass, in_water) = water_prim_pass(upgraded && f.render_as_water(), f.water_exclusion(), pass, water_prim, tank);
                     // Aurora Weather's foliage, set or cleared with the slot's
                     // verdict (a reused slot's new texture may not be leaves)
                     let leafy = leafy_slot(foliage, alpha, slot);
                     let foliage_changed = renderer.records.get(f.record).is_some_and(|r| r.foliage() != leafy);
-                    if pass == f.pass && pool == f.glow_pool && !foliage_changed {
+                    if pass == f.pass && pool == f.glow_pool && in_water == f.in_water_prim && !foliage_changed {
                         continue;
                     }
-                    any |= pass != f.pass || pool != f.glow_pool;
+                    any |= pass != f.pass || pool != f.glow_pool || in_water != f.in_water_prim;
                     let before = f.record_flags();
                     f.pass = pass;
+                    f.in_water_prim = in_water;
                     f.glow_pool = pool;
                     let mode = f.record_flags();
                     let mode_changed = before != mode;
@@ -4770,6 +4939,9 @@ impl Scene {
         // a change of its level fading: these faces are the new level, drawn
         // through the masked passes until it is over (lod_fade.rs)
         let fade_in = self.lod_fade.fade_in(idx);
+        let upgraded = self.upgraded_prim_water && water_prim_eligible(g.is_avatar, g.skeleton_owner.is_some(), g.rigged, g.hud);
+        let water_prim = upgraded && g.faces.iter().any(|f| f.render_as_water());
+        let tank = upgraded && self.water_effects.prim.iter().any(|s| s.object == idx);
         for (fi, f) in g.faces.iter_mut().enumerate() {
             // (faces of an object mostly share their texture: one entry)
             if last_slot != Some(f.base_slot) {
@@ -4777,7 +4949,9 @@ impl Scene {
                 self.slot_users.insert((f.base_slot, idx as u32));
             }
             let (pass, pool) = face_mode(f, alpha, channel, neither_rigged_nor_hud);
+            let (pass, in_water) = water_prim_pass(upgraded && f.render_as_water(), f.water_exclusion(), pass, water_prim, tank);
             f.pass = pass;
+            f.in_water_prim = in_water;
             f.glow_pool = pool;
             let mode = f.record_flags();
             // (a new record has rank 0: only another one is written)
@@ -5895,6 +6069,8 @@ impl Scene {
                 repeats,
                 glow: rec.emissive[3] > 0.0,
                 pass: Pass::Hidden,
+                in_water_prim: false,
+                te_color: [rec.base_color[0], rec.base_color[1], rec.base_color[2]],
                 glow_pool: false,
                 rez_glow: false,
                 system: None,
@@ -6376,6 +6552,8 @@ impl Scene {
                     repeats: 1.0,
                     glow: false,
                     pass: Pass::Hidden,
+                    in_water_prim: false,
+                    te_color: [1.0; 3],
                     glow_pool: false,
                     rez_glow: false,
                     system: Some(SystemPart::of(part.name)),
@@ -7083,6 +7261,9 @@ impl Scene {
             .unwrap_or_else(|| view.planes[4].truncate().normalize_or_zero());
         struct Local {
             water_exclusion: Vec<DrawCmd>,
+            /// "Render as water" faces, with their depth: drawn by the
+            /// water pass, farthest first. Ported from `feat/wip/water-prims`.
+            prim_water: Vec<(f32, DrawCmd)>,
             opaque: Vec<DrawCmd>,
             opaque2: Vec<DrawCmd>,
             mask: Vec<DrawCmd>,
@@ -7121,6 +7302,7 @@ impl Scene {
         }
         let new_local = || Local {
             water_exclusion: Vec::new(),
+            prim_water: Vec::new(),
             opaque: Vec::new(),
             opaque2: Vec::new(),
             mask: Vec::new(),
@@ -7423,6 +7605,12 @@ impl Scene {
                     if full && in_view && f.water_exclusion() && avatar.is_none() && !g.rigged {
                         l.water_exclusion.push(cmd);
                     }
+                    // A tanked prim's solid faces and flagged faces join
+                    // the water pass. Ported from `feat/wip/water-prims`.
+                    if in_view && f.in_water_prim && avatar.is_none() && !g.rigged {
+                        let depth = (g.center - view.eye).dot(alpha_forward);
+                        l.prim_water.push((depth, cmd));
+                    }
                     continue;
                 }
                 if full {
@@ -7565,6 +7753,7 @@ impl Scene {
         for mut b in parts {
             let a = &mut result;
             a.water_exclusion.append(&mut b.water_exclusion);
+            a.prim_water.append(&mut b.prim_water);
             a.opaque.append(&mut b.opaque);
             a.opaque2.append(&mut b.opaque2);
             a.mask.append(&mut b.mask);
@@ -7674,6 +7863,28 @@ impl Scene {
         self.lists.reflection_blend = refl_blend.iter().map(|e| e.cmd).collect();
         self.lists.probe = result.probe;
         self.lists.glow = result.glow;
+        // Tank walls and flagged faces join the water pass, farthest
+        // first. The pool grids go with them, sorted by the same depth.
+        // Ported from `feat/wip/water-prims`.
+        {
+            let mut prim_water = result.prim_water;
+            if !self.hidden_types.water {
+                let pools = self.pool_slabs();
+                for (pi, cmd, sphere) in self.pool_grids.draws(&pools) {
+                    // Depth by the slab's centre, like the faces' depth by
+                    // their object centre.
+                    let depth = pools.get(pi).map_or(0.0, |s| {
+                        (Vec3::new(s.center[0], s.center[1], s.level) - view.eye).dot(alpha_forward)
+                    });
+                    let center = Vec3::new(sphere[0], sphere[1], sphere[2]);
+                    prim_water.push((depth, cmd.with_bounds(center, sphere[3])));
+                }
+            }
+            prim_water.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            if !self.hidden_types.water {
+                self.lists.water.extend(prim_water.into_iter().map(|(_, cmd)| cmd));
+            }
+        }
         self.lists.select_faces = result.select_faces;
         self.lists.select_pattern = result.select_pattern;
         self.lists.part_faces = result.part_faces;
@@ -11389,6 +11600,8 @@ mod tests {
             repeats: 1.0,
             glow,
             pass: p,
+            in_water_prim: false,
+            te_color: [1.0; 3],
             glow_pool: false,
             rez_glow: false,
             system: None,

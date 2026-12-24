@@ -717,6 +717,11 @@ pub(super) fn confirm_answer(ctx: &egui::Context, p: &Palette, c: &Confirm, id: 
             aurora_i18n::tr!("build-ui-floaters-checking-hide-water-overrides-texture-bumpiness-and-shininess-choices"),
             aurora_i18n::tr!("build-ui-floaters-continue"),
         ),
+        Confirm::RenderAsWater => (
+            aurora_i18n::tr!("build-ui-floaters-render-as-water"),
+            aurora_i18n::tr!("build-ui-floaters-checking-render-as-water-overrides-texture-bumpiness-and-shininess-choices"),
+            aurora_i18n::tr!("build-ui-floaters-continue"),
+        ),
         Confirm::Probe => (
             aurora_i18n::tr!("common-reflection-probe"),
             aurora_i18n::tr!("build-ui-floaters-this-prim-will-become-a-reflection-probe-it-will"),
@@ -946,6 +951,22 @@ fn confirm(ctx: &egui::Context, p: &Palette, tool: &mut BuildTool, world: &mut W
             let puts = sel.into_iter().map(|(i, f)| (i, f, None)).collect();
             tool.legacy_put(world, puts);
         }
+        Confirm::RenderAsWater => {
+            // Like FSPanelFace::onCommitHideWater, with the still-water diffuse.
+            let sel: Vec<(usize, u8)> = tool.sel_te(world);
+            tool.edit_faces(world, |f, _, _| {
+                f.texture = aurora_prim::te::RENDER_AS_WATER_TEXTURE;
+                f.bump_shiny_fullbright &= 0x20;
+                f.color[3] = 1.0;
+            });
+            // Attachments never join the water pass, so say so instead of
+            // leaving the flag looking broken on worn faces.
+            if sel.iter().any(|(i, _)| world.objects.get(*i).is_some_and(|o| o.is_attachment())) {
+                tool.status = aurora_i18n::tr!("build-ui-floaters-render-as-water-has-no-effect-on-attachments").into();
+            }
+            let puts = sel.into_iter().map(|(i, f)| (i, f, None)).collect();
+            tool.legacy_put(world, puts);
+        }
         Confirm::Probe => {
             if let Some(idx) = tool.selection.first().and_then(|k| world.objects.index_of(k)) {
                 tool.make_probe(world, idx);
@@ -1092,6 +1113,7 @@ mod media_settings_tests {
             scene: &mut scene,
             zoom_fraction: 0.0,
             property_lines: &mut false,
+            water_effects: true,
             demo: false,
         };
         let mut st = MediaSettingsState::new(Some(MediaEntry {

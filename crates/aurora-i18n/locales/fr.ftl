@@ -6491,6 +6491,8 @@ ui-options-ray-tracing-needs-ssr = Nécessite les reflets écran
 ui-perf-ambient-occlusion-reflections-water-mirrors-probes-screen-space-reflections = Occlusion ambiante, reflets (eau, miroirs, sondes), reflets écran
 build-ui-texture-occlude-water = Occulter eau
 build-ui-floaters-occlude-water = Occulter l'eau
+build-ui-texture-render-as-water = Rendre comme de l’eau
+build-ui-floaters-render-as-water = Rendre comme de l’eau
 ui-sound-friendship-offer = Offre d'amitié
 ui-sound-teleport-offer = Offre de téléportation
 common-teleport-offer-sent = { "Offre de téléportation envoyée à " }{ $name }
@@ -7632,6 +7634,8 @@ ui-land-options-when-checked-residents-can-move-their-objects-from-other = Si la
 ui-land-options-when-checked-residents-can-run-scripts-on-your-parcel = Si la case est cochée, les résidents peuvent exécuter des scripts sur votre parcelle, y compris ceux de leurs attachements.
 ui-sound-when-the-conversation-is-not-in-the-foreground = Si la conversation n'est pas au premier plan
 build-ui-floaters-checking-hide-water-overrides-texture-bumpiness-and-shininess-choices = Si vous cochez la case « cacher l'eau », les choix de texture, d'aspérités et de brillance seront écrasés.
+build-ui-floaters-checking-render-as-water-overrides-texture-bumpiness-and-shininess-choices = Si vous cochez la case « rendre comme de l’eau », les choix de texture, d’aspérités et de brillance seront écrasés.
+build-ui-floaters-render-as-water-has-no-effect-on-attachments = Rendre comme de l’eau n’a aucun effet sur les attachements.
 build-ui-floaters-if-you-deed-this-object-the-group-will-receive = { "Si vous cédez cet objet, le groupe :\u000A* recevra les L$ versés pour l'objet ;\u000A* pourra le modifier et le vendre.\u000ACéder l'objet ?" }
 cmdline-dice-to-use-a-modifier-provide-a-valid-number-and = Si vous souhaitez utiliser un modificateur, vous devez fournir un numéro de modificateur valide et le type de modificateur. Le modificateur doit être compris entre -1000 et 1000. Les types de modificateurs valides sont "+" (bonus), "-" (pénalités), ">", "<" (succès), "r>", "r<", "r" (relancer), "!p>", "!p<", "!p" (pénétrations), "!>", "!<" and "!" (explosions). Vous ne pouvez utiliser qu'un seul type de modificateur par tirage. Exemples : "{ $command }{ " 1 20 + 5\", \"" }{ $command }{ " 5 40 > 15\", \"" }{ $command }{ " 10 25 ! 25\", \"" }{ $command }{ " 15 25 !< 10\"." }
 ui-land-media-selecting-this-option-automatically-scales-the-content-of-this = Si vous sélectionnez cette option, le contenu de cette parcelle sera automatiquement mis à l'échelle. La qualité visuelle sera peut-être amoindrie mais vous n'aurez à faire aucune autre mise à l'échelle ou alignement.
@@ -14748,6 +14752,8 @@ water-effects-splashes = Éclaboussures et projections
 water-effects-bubbles = Bulles sous-marines
 water-effects-wet-avatars = Avatars mouillés
 water-effects-wet-avatars-help = Les avatars restent mouillés là où ils étaient dans l'eau : plus sombres et brillants, ils sèchent en une minute environ.
+water-effects-upgraded-prim-water = Eau des prims améliorée
+water-effects-upgraded-prim-water-help = Ombre les faces réglées en eau comme des bassins, avec vagues, caustiques, écume et brume. Désactivé, elles s’affichent comme des prims texturés ordinaires.
 
 water-effects-medium = Moyenne
 

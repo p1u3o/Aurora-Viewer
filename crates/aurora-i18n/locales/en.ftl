@@ -6482,6 +6482,8 @@ ui-options-ray-tracing-needs-ssr = Needs the screen-space reflections
 ui-perf-ambient-occlusion-reflections-water-mirrors-probes-screen-space-reflections = Ambient occlusion, reflections (water, mirrors, probes), screen-space reflections
 build-ui-texture-occlude-water = Occlude water
 build-ui-floaters-occlude-water = Occlude water
+build-ui-texture-render-as-water = Render as water
+build-ui-floaters-render-as-water = Render as water
 ui-sound-friendship-offer = Friendship offer
 ui-sound-teleport-offer = Teleport offer
 common-teleport-offer-sent = { "Teleport offer sent to " }{ $name }
@@ -7621,6 +7623,8 @@ ui-land-options-when-checked-residents-can-move-their-objects-from-other = When 
 ui-land-options-when-checked-residents-can-run-scripts-on-your-parcel = When checked, residents can run scripts on your parcel, including attachment scripts.
 ui-sound-when-the-conversation-is-not-in-the-foreground = When the conversation is not in the foreground
 build-ui-floaters-checking-hide-water-overrides-texture-bumpiness-and-shininess-choices = Checking “hide water” overrides texture, bumpiness and shininess choices.
+build-ui-floaters-checking-render-as-water-overrides-texture-bumpiness-and-shininess-choices = Checking “render as water” overrides texture, bumpiness and shininess choices.
+build-ui-floaters-render-as-water-has-no-effect-on-attachments = Render as water has no effect on attachments.
 build-ui-floaters-if-you-deed-this-object-the-group-will-receive = { "If you deed this object, the group will:\u000A* receive L$ paid to the object;\u000A* be able to edit and sell it.\u000ADeed the object?" }
 cmdline-dice-to-use-a-modifier-provide-a-valid-number-and = To use a modifier, provide a valid number and modifier type. The modifier must be between -1000 and 1000. Valid types are “+” (bonus), “-” (penalty), “>”, “<” (successes), “r>”, “r<”, “r” (reroll), “!p>”, “!p<”, “!p” (penetration), “!>”, “!<” and “!” (explosions). Only one modifier type is allowed per roll. Examples: “{ $command }{ " 1 20 + 5”, “" }{ $command }{ " 5 40 > 15”, “" }{ $command }{ " 10 25 ! 25”, “" }{ $command }{ " 15 25 !< 10”." }
 ui-land-media-selecting-this-option-automatically-scales-the-content-of-this = Selecting this option automatically scales the content of this parcel. Visual quality may be reduced, but no further scaling or alignment is required.
@@ -14734,6 +14738,8 @@ water-effects-splashes = Splashes and spray
 water-effects-bubbles = Underwater bubbles
 water-effects-wet-avatars = Wet avatars
 water-effects-wet-avatars-help = Avatars stay wet where they were in the water: darker and shiny, drying in a minute or so.
+water-effects-upgraded-prim-water = Upgraded Prim Water
+water-effects-upgraded-prim-water-help = Shade faces set to render as water as pools, with waves, caustics, foam and haze. Off draws them as ordinary textured prims.
 
 water-effects-medium = Medium
 

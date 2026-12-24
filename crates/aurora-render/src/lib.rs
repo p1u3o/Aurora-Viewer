@@ -281,7 +281,7 @@ mod xr_device;
 mod xr_device;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 mod xr_frame;
-pub use water_effects::{RAIN_GROUND_SIZE, RainGround, WaterEffects, WaterEvent, WaterGround};
+pub use water_effects::{MAX_POOL_SLABS, PoolSlab, RAIN_GROUND_SIZE, RainGround, WaterEffects, WaterEvent, WaterGround};
 
 pub use arena::MeshAlloc;
 // What a tile of a photo draws around what it keeps, for the bloom, the
@@ -1279,7 +1279,9 @@ struct VsOut {{@builtin(position) clip:vec4<f32>,@location(0) world_pos:vec3<f32
             r#"
 struct FogFrame {{camera_pos:vec4<f32>,params:vec4<f32>,water_params:vec4<f32>,water_fog:vec4<f32>,
     sun_color:vec4<f32>,sun_dir:vec4<f32>,sky_zenith:vec4<f32>,cam_up:vec4<f32>,water_air:vec4<f32>,
-    water_void:vec4<f32>}};
+    water_void:vec4<f32>,
+    pool_rect:array<vec4<f32>,16>,pool_level:array<vec4<f32>,16>,pool_plane:array<vec4<f32>,16>,
+    pool_hole:array<vec4<f32>,16>,pool_tint:array<vec4<f32>,16>}};
 var<private> enhanced:bool;
 var<private> fine_wake:f32;
 var<private> reflection:bool;
@@ -1290,6 +1292,10 @@ fn water_fx_bed(p:vec2<f32>)->vec2<f32> {{return vec2<f32>(0.0);}}
 fn water_wake_sample(p:vec2<f32>,level:f32)->vec4<f32> {{return vec4<f32>(0.0,0.0,fine_wake,0.0);}}
 fn water_fx_under_waves_noinline(p:vec3<f32>)->bool {{return false;}}
 fn water_drawn_over(p:vec3<f32>)->i32 {{return -1;}}
+// The scene depth takes no part in the fog arithmetic: `over_pool_slab` only
+// picks a pool level, and no pool covers a sample here.
+fn scene_depth_at(uv:vec2<f32>)->f32 {{return 0.0;}}
+fn world_from_depth(uv:vec2<f32>,depth:f32)->vec3<f32> {{return vec3<f32>(0.0);}}
 var<private> frame:FogFrame;
 @group(0) @binding(0) var<storage,read_write> result:array<vec4<f32>>;
 {}

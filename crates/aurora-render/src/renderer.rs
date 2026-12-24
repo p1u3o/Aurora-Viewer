@@ -250,6 +250,17 @@ struct FrameU {
     /// The connected regions' water (min x, min y, max x, max y): past it
     /// the water lies at `water_air[2]` (`FrameParams::void_water`).
     water_void: [f32; 4],
+    /// Flat "render as water" pools at their own level (no rivers): each
+    /// face's centre xy and its first half extent, then its level with the
+    /// second half extent in yz and the slab's Z thickness in w; the plane
+    /// (unit normal xy, offset, normal z); the column in hole.z, the rank
+    /// in hole.w; the tint in rgb, w marking a used slot. Ported from
+    /// `feat/wip/water-prims` onto the wind-driven sea.
+    pool_rect: [[f32; 4]; 16],
+    pool_level: [[f32; 4]; 16],
+    pool_plane: [[f32; 4]; 16],
+    pool_hole: [[f32; 4]; 16],
+    pool_tint: [[f32; 4]; 16],
     mirror_plane: [f32; 4],
     mirror_box: [[f32; 4]; 4],
     mirror_view_proj: [[f32; 4]; 4],
@@ -14199,6 +14210,13 @@ impl Backend {
             .normal_scale
             .extend(if kd_under.is_finite() { kd_under.max(0.0) } else { 1.0 })
             .to_array();
+        // Flat "render as water" pools at their own level (no rivers).
+        let pool_slots = crate::water_effects::pack_pool_slabs(&f.water_pools, f.camera_pos);
+        u.pool_rect = pool_slots.rect;
+        u.pool_level = pool_slots.level;
+        u.pool_plane = pool_slots.plane;
+        u.pool_hole = pool_slots.hole;
+        u.pool_tint = pool_slots.tint;
         // sky
         let s = &f.sky;
         u.sky_light = s.light_norm.extend(s.sun_moon_glow_factor).to_array();

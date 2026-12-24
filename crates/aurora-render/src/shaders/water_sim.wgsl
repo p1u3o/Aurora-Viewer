@@ -11,13 +11,13 @@ fn previous(p: vec2<i32>, size: i32) -> vec4<f32> {
     if (fx.previous.z == 1.0 || any(p < vec2<i32>(0)) || any(p >= vec2<i32>(size))) { return vec4<f32>(0.0); }
     return textureLoad(old, p, 0);
 }
-fn bed(uv: vec2<f32>) -> vec2<f32> {
+fn bed(uv: vec2<f32>) -> vec3<f32> {
     let p = clamp(uv * 64.0 - 0.5, vec2<f32>(0.0), vec2<f32>(63.0));
     let i = vec2<i32>(floor(p));
     let j = min(i + vec2<i32>(1), vec2<i32>(63));
     let f = fract(p);
-    return mix(mix(textureLoad(ground, i, 0).xy, textureLoad(ground, vec2<i32>(j.x, i.y), 0).xy, f.x),
-        mix(textureLoad(ground, vec2<i32>(i.x, j.y), 0).xy, textureLoad(ground, j, 0).xy, f.x), f.y);
+    return mix(mix(textureLoad(ground, i, 0).xyz, textureLoad(ground, vec2<i32>(j.x, i.y), 0).xyz, f.x),
+        mix(textureLoad(ground, vec2<i32>(i.x, j.y), 0).xyz, textureLoad(ground, j, 0).xyz, f.x), f.y);
 }
 @compute @workgroup_size(8, 8)
 fn simulate(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -48,7 +48,9 @@ fn simulate(@builtin(global_invocation_id) id: vec3<u32>) {
     if ((fx.counts.z & 16u) != 0u) {
         for (var i = 0u; i < fx.counts.x; i++) {
             let e = events[i];
-            if (abs(e.params.z - b.y) > 0.2) { continue; }
+            // a slab's own level rides the bed's unused half: an event
+            // matches the cell's own water or a pool standing over it
+            if (abs(e.params.z - b.y) > 0.2 && abs(e.params.z - b.z) > 0.2) { continue; }
             if(e.params.y==6.0 && (fx.counts.z &4u)!=0u) {
                 // The entry's frothy rim expands as the crown collapses. Its
                 // wave impulse below is still injected only once, not per frame.
@@ -99,15 +101,19 @@ fn simulate(@builtin(global_invocation_id) id: vec3<u32>) {
     if ((fx.counts.z & 4u) != 0u) {
         for (var i = fx.counts.x; i < fx.counts.x + fx.counts.y; i++) {
             let e = events[i];
-            if(abs(e.params.z-b.y)>0.2){continue;}
+            if(abs(e.params.z-b.y)>0.2 && abs(e.params.z-b.z)>0.2){continue;}
             let d = world - e.position.xy;
             let axis = normalize(e.motion.xy + vec2<f32>(0.00001,0.0));
             let q = abs(vec2<f32>(dot(d,axis), dot(d,vec2<f32>(-axis.y,axis.x)))) - e.params.xw;
             let edge = length(max(q,vec2<f32>(0.0))) + min(max(q.x,q.y),0.0);
             let near_edge = exp(-edge * edge * 5.0);
             contact_mask=max(contact_mask,exp(-edge*edge*2.0));
-            foam += near_edge * (0.16 + 0.08 * sin(fx.clock.x * 1.6 + dot(world,vec2<f32>(1.4,1.7)))) * dt;
-            if (edge < -0.2) { velocity *= 0.5; foam *= 0.5; }
+            // A hollow pool rim (motion.w == 1.0) foams at shore strength
+            // without damping the interior; solid obstacles keep a faint
+            // trace. Ported from `feat/wip/water-prims` (834cabd484).
+            let trace = 0.16 + 0.08 * sin(fx.clock.x * 1.6 + dot(world,vec2<f32>(1.4,1.7)));
+            foam += near_edge * select(trace, 0.62 + 0.26 * sin(fx.clock.x * 1.6 + dot(world,vec2<f32>(1.4,1.7))), e.motion.w == 1.0) * dt;
+            if (edge < -0.2 && e.motion.w == 0.0) { velocity *= 0.5; foam *= 0.5; }
         }
     }
     // (timed wash at the shore, without the wind's waves only: with them,

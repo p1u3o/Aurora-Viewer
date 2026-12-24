@@ -973,7 +973,11 @@ fn terrain_color(in: TerrainOut) -> vec3<f32> {
     var sheet=0.0;
     var rim=0.0;
     if(water_fx_on(1024u)) {
-        let level=water_fx_bed(in.world_pos.xy).y;
+        // The covering slab's own level, not the blended stamp: the stamp's
+        // rim blend would draw a dark band inside every raised pool (as for
+        // the caustics in water_caustic_light).
+        let cover=pool_cover(in.world_pos.xy);
+        let level=select(water_fx_bed(in.world_pos.xy).y,cover.level,cover.found>0.5);
         let e=in.world_pos.z-level;
         wet=(1.0-smoothstep(0.05,0.45,e))*smoothstep(-2.0,-0.1,e);
         // with the wind's waves the sand is wet as far up as the swash
@@ -1261,6 +1265,15 @@ struct WaterOut {
     // where this point of the surface lies before the waves move it
     // (water_pixel reads the surface's detail there)
     @location(2) rest: vec2<f32>,
+    // The face's own diffuse tint (white on region tiles): a dyed prim
+    // dyes the light that passed through it, never the reflected sky.
+    @location(3) tint: vec3<f32>,
+    // The face's declared normal in world space: which water face this
+    // fragment is (an up face is a surface, a sideways one a wall).
+    @location(4) surface_normal: vec3<f32>,
+    // Pool tops only (1e3 and 1.0 elsewhere): metres to the nearest walled
+    // rim, joins kept open, and the basin swell scale.
+    @location(5) pool_fx: vec2<f32>,
 };
 
 // The waves' grids (scene/water.rs `lod_params`, the same table): the
@@ -1302,8 +1315,76 @@ fn water_lod_morph(p: vec2<f32>, cell: f32, z: f32) -> vec3<f32> {
 fn water_vertex(in: VsIn) -> WaterOut {
     let rec = records[in.instance];
     var wp = rec.model * vec4<f32>(in.pos, 1.0);
+    var level = (rec.model * vec4<f32>(in.pos, 1.0)).z;
+    // Which water this surface is: walls, tilted faces and raised quads
+    // stay flat (their waves live in the fragment normals), so a wall never
+    // bobs off its waterline. Ported from 3d5fc55f29.
+    let surface_n_init = normalize((rec.model * vec4<f32>(in.normal.xyz, 0.0)).xyz);
+    let is_pool_top = (rec.flags.z & 1u) != 0u;
+    let is_wall_draw = !is_pool_top && surface_n_init.z < 0.9;
     // a waves' grid (scene/water.rs `lod_mesh`): its u.y marks it, past 999,
     // with its cells across its patch
+    var pool_rim = 1.0;
+    var pool_fx = vec2<f32>(1e3, 1.0);
+    // a pool top's own chop, from its basin: a small slab keeps waves of
+    // its own size instead of the ocean heave (or its absence in the
+    // shallows the slab stands over)
+    var pool_wave = vec3<f32>(0.0);
+    if (is_pool_top) {
+        // A pool's top arrives as its own tessellated grid whose record
+        // carries the slab's frame: sampled in the world's horizontal axes
+        // at the slab's plane. Flat pools only. The slab's own centre, not
+        // the model's: pieces map the grid onto their window.
+        var pcenter = vec2<f32>(rec.params.z, rec.params.w);
+        // (older records without pieces carry no centre: fall back to the model)
+        if (rec.params.z == 0.0 && rec.params.w == 0.0) {
+            pcenter = (rec.model * vec4<f32>(0.0, 0.0, 0.0, 1.0)).xy;
+        }
+        let a = rec.uv_st.xy;
+        let b = rec.uv_st.zw;
+        let det = a.x * b.y - a.y * b.x;
+        var along = 0.0;
+        var across = 0.0;
+        if (abs(det) > 1e-8) {
+            let d = wp.xy - pcenter;
+            along = (d.x * b.y - d.y * b.x) / det;
+            across = (a.x * d.y - a.y * d.x) / det;
+        }
+        level = (rec.model * vec4<f32>(0.0, 0.0, 0.0, 1.0)).z;
+        // Rim fade over ~1.5 m so crests stop at the walls. Stations the
+        // water continues across (params.y, bit side*3+station) stay open
+        // station by station. Ported from 397d0cce16.
+        let du_pos = (1.0 - along) * length(a);
+        let du_neg = (1.0 + along) * length(a);
+        let dv_pos = (1.0 - across) * length(b);
+        let dv_neg = (1.0 + across) * length(b);
+        let jm = u32(rec.params.y + 0.5);
+        let seg_u = u32(clamp(floor((along + 1.0) * 1.5), 0.0, 2.0));
+        let seg_v = u32(clamp(floor((across + 1.0) * 1.5), 0.0, 2.0));
+        var rim = 1.0;
+        if (((jm >> seg_v) & 1u) == 0u) { rim = min(rim, smoothstep(0.0, 1.5, du_pos)); }
+        if (((jm >> (3u + seg_v)) & 1u) == 0u) { rim = min(rim, smoothstep(0.0, 1.5, du_neg)); }
+        if (((jm >> (6u + seg_u)) & 1u) == 0u) { rim = min(rim, smoothstep(0.0, 1.5, dv_pos)); }
+        if (((jm >> (9u + seg_u)) & 1u) == 0u) { rim = min(rim, smoothstep(0.0, 1.5, dv_neg)); }
+        pool_rim = rim;
+        // Metres to the nearest walled rim for the waterline; joined sides
+        // stay open. The fragment scales its swell gradients by the basin
+        // below, so the ripples match the chop the vertices carry.
+        let skew = abs(det) / max(length(a) * length(b), 1e-6);
+        var edge_m = 1e3;
+        if (((jm >> seg_v) & 1u) == 0u) { edge_m = min(edge_m, du_pos * skew); }
+        if (((jm >> (3u + seg_v)) & 1u) == 0u) { edge_m = min(edge_m, du_neg * skew); }
+        if (((jm >> (6u + seg_u)) & 1u) == 0u) { edge_m = min(edge_m, dv_pos * skew); }
+        if (((jm >> (9u + seg_u)) & 1u) == 0u) { edge_m = min(edge_m, dv_neg * skew); }
+        // a small basin shortens and lowers the swell to the slab's own
+        // fetch and water column (water_spectrum.wgsl): a lake keeps real
+        // waves, a small pool its ripple, a thin sheet almost none
+        let fetch = 2.0 * min(length(a), length(b));
+        let column = max(rec.params.x, 0.02);
+        let basin = water_basin_scale(fetch, column);
+        pool_wave = water_swell_depth(wp.xy, frame.camera_pos.w, water_fx.counts.w, 9.81, basin, column, column, 4.0, frame.water_waves.xy).offset;
+        pool_fx = vec2<f32>(edge_m, clamp(basin.y, 0.0, 1.0));
+    }
     var cells = 0.0;
     if (in.uv.y > 999.0) {
         let cell = length(rec.model[0].xyz) / max(in.uv.y - 1000.0, 1.0);
@@ -1321,7 +1402,13 @@ fn water_vertex(in: VsIn) -> WaterOut {
     wp = vec4<f32>(round(wp.xy * 256.0) / 256.0, wp.z, 1.0);
     let still = wp.xyz;
     var wave = vec3<f32>(0.0);
-    if (water_fx_on(1u) || water_fx_on(16u)) { wave = water_fx_wave_mesh(wp.xy, wp.z, cells); }
+    if (!is_wall_draw && (water_fx_on(1u) || water_fx_on(16u))) {
+        wave = water_fx_wave_mesh(wp.xy, wp.z, cells);
+        // a pool top takes its basin's chop instead of the sea's
+        if (is_pool_top) { wave = pool_wave; }
+    }
+    // Pool rims calm the swell unless joined: seamless lakes share one field.
+    wave *= pool_rim;
     // Huge void tiles cannot resolve waves. Fade their geometry to avoid aliasing.
     let tile = max(length(rec.model[0].xyz), length(rec.model[1].xyz));
     let geometry = 1.0 - smoothstep(70.0, 140.0, tile);
@@ -1329,8 +1416,11 @@ fn water_vertex(in: VsIn) -> WaterOut {
     var out: WaterOut;
     out.clip = world_clip(wp.xyz);
     out.world_pos = wp.xyz;
-    out.level = still.z;
+    out.level = level;
     out.rest = still.xy;
+    out.tint = rec.base_color.rgb;
+    out.surface_normal = normalize((rec.model * vec4<f32>(in.normal.xyz, 0.0)).xyz);
+    out.pool_fx = pool_fx;
     return out;
 }
 
@@ -1627,6 +1717,41 @@ fn water_meniscus(color:vec3<f32>,surface:vec3<f32>,uv:vec2<f32>,d0:f32)->vec3<f
 // 1 / 255 / 1000 of the white the surface is capped at.
 const WATER_GLINT_FLOOR: f32 = 0.0000039;
 
+// The surface's foam and a pool wall's lip foam share this light, so the two
+// meet at the waterline. Ported from `feat/wip/water-prims` (ca944c1d9a).
+fn water_foam_light(shadow: f32) -> vec3<f32> {
+    let nl = max(frame.sun_dir.z, 0.0);
+    let lit = (frame.sky_horizon.rgb * 0.3 + frame.sun_color.rgb * nl * shadow / PI) * 0.75;
+    if (is_classic_sky()) {
+        let c = (frame.sky_horizon.rgb * 0.38 + frame.sun_color.rgb * nl * shadow * 0.7) * 0.85;
+        let peak = max(c.r, max(c.g, c.b));
+        return c / max(1.0, peak / 1.15);
+    }
+    return lit;
+}
+
+// The scene seen through a pool's glass: the opaque background behind the
+// tank, dyed by absorption over the water the ray crosses inside the slab.
+// Ported from `feat/wip/water-prims` (ca944c1d9a).
+fn pool_tank_body(frag: vec3<f32>, view: vec3<f32>, cover: PoolCover, uv: vec2<f32>, light: vec3<f32>, from_outside: bool) -> vec3<f32> {
+    let bg = textureSampleLevel(scene_tex, lin_clamp, uv, 0.0).rgb;
+    var path = pool_water_column(frag, view, cover, from_outside);
+    let t_frag = distance(frag, frame.camera_pos.xyz);
+    let entry = select(max(t_frag - path, 0.0), t_frag, from_outside);
+    let d0 = scene_depth_at(uv);
+    if (d0 > 0.0) {
+        let behind = world_from_depth(uv, d0);
+        path = min(path, max(distance(behind, frame.camera_pos.xyz) - entry, 0.0));
+    }
+    let kd = frame.water_normal.w;
+    let sigma = (vec3<f32>(0.14, 0.055, 0.032) + (vec3<f32>(1.0) - cover.tint) * 1.0) * kd;
+    let trans = exp(-sigma * path);
+    let glow = light * (vec3<f32>(1.0) - trans);
+    let deep = clamp((cover.level - frag.z) / max(cover.level - cover.bed, 0.2), 0.0, 1.0);
+    let body = light * mix(1.0, 0.55, deep);
+    let turbid = 1.0 - exp(-path * 0.5);
+    return mix(bg * trans + glow, body, turbid * 0.7);
+}
 // The planar reflection as a wave's facet sees it, along its own reflected
 // ray. The picture is the world turned over the still water, seen by the
 // main camera: the same ray turned over goes through it as a ray goes
@@ -1730,6 +1855,84 @@ fn water_pixel(in: WaterOut) -> vec4<f32> {
     let dist = length(rel);
     let view_vec = rel / max(dist, 1e-4);
 
+    // A "render as water" face that looks up is a surface; one that looks
+    // sideways is a wall. Ported from `feat/wip/water-prims` (ca944c1d9a).
+    let n_ax = in.surface_normal;
+    let wall_n = cross(dpdx(in.world_pos), dpdy(in.world_pos));
+    let geom = water_unit(wall_n);
+    let along_h = water_unit(vec3<f32>(geom.xy, 0.0)).xy;
+    var wall_cover = pool_cover(in.world_pos.xy);
+    let wall_center_hit = wall_cover.found > 0.5;
+    if (!wall_center_hit && abs(n_ax.z) < 0.5) {
+        wall_cover = pool_cover(in.world_pos.xy - along_h * 0.18);
+        if (wall_cover.found < 0.5) { wall_cover = pool_cover(in.world_pos.xy + along_h * 0.18); }
+    }
+    let below_line = wall_cover.found > 0.5 && (wall_cover.level - in.world_pos.z) > 0.06;
+    let facing_down = geom.z < -0.35 || n_ax.z < -0.35;
+    let is_wall = !facing_down && wall_cover.found > 0.5 && (abs(n_ax.z) < 0.5 || below_line);
+    let is_bed = n_ax.z < -0.35 && below_line;
+    // A wall on a side another pool continues at the same level is interior
+    // to the joined lake: dropped. Ported from 834cabd484.
+    if (is_wall && !is_bed) {
+        let in_cover = pool_cover(in.world_pos.xy - along_h * 0.18);
+        let out_cover = pool_cover(in.world_pos.xy + along_h * 0.18);
+        if (in_cover.found > 0.5 && out_cover.found > 0.5
+            && abs(in_cover.level - out_cover.level) <= 0.05
+            && in.world_pos.z <= max(in_cover.level, out_cover.level) + 0.02) { discard; }
+    }
+    let cam_xy = frame.camera_pos.xy - in.world_pos.xy;
+    var faces_camera = dot(n_ax.xy, cam_xy) > 0.0;
+    if (length(n_ax.xy) < 0.45 && wall_cover.found > 0.5) {
+        faces_camera = dot(in.world_pos.xy - wall_cover.center, cam_xy) > 0.0;
+    }
+    let wet = camera_in_pool_water();
+    if (is_wall && faces_camera == wet) { discard; }
+    if (is_wall || is_bed) {
+        let flat_n = vec3<f32>(wall_n.xy, 0.0);
+        let n = select(water_unit(wall_n), water_unit(flat_n), dot(flat_n, flat_n) > 0.25);
+        let from_outside = !wet && !is_bed;
+        let sh = shadow_factor(in.world_pos, n, dist);
+        let wall_air = ll_atmos_eye(rel);
+        var face = vec3<f32>(0.0);
+        if (camera_underwater()) {
+            let fog = water_fog_view(rel, frame.water_normal.w);
+            face = ll_classic_sun_ambient(frame.water_fog.rgb * wall_cover.tint, n, sh, in.clip.xy, wall_air) * fog.transmission
+                 + fog.color;
+        } else {
+            let cos_i = abs(dot(n, view_vec));
+            let fres = 0.05 * pow(1.0 - clamp(cos_i, 0.0, 1.0), 4.0);
+            let sheen_sky = frame.sky_horizon.rgb * wall_cover.tint;
+            if (wall_cover.found > 0.5) {
+                let body_n = select(n, vec3<f32>(0.0, 0.0, 1.0), is_bed);
+                let body_light = ll_classic_sun_ambient(frame.water_fog.rgb * wall_cover.tint, body_n, sh, in.clip.xy, wall_air);
+                let body = pool_tank_body(in.world_pos, view_vec, wall_cover, uv, body_light, from_outside);
+                face = mix(body, sheen_sky, select(fres, 0.0, is_bed));
+            } else {
+                let albedo = mix(frame.water_fog.rgb, frame.sky_horizon.rgb, 0.45);
+                let lit = ll_classic_sun_ambient(albedo, n, sh, in.clip.xy, wall_air);
+                face = mix(lit, sheen_sky, fres);
+            }
+            let lip_on = (!is_bed && water_fx_on(4u));
+            if (lip_on) {
+                let face_out = water_unit(vec3<f32>(n_ax.xy, 0.0));
+                let along = select(n, face_out, dot(face_out.xy, face_out.xy) > 0.25);
+                let inside = in.world_pos.xy - along.xy * 0.12;
+                let level = max(water_level_at(inside), water_fx_bed(inside).y);
+                let dz = level - in.world_pos.z;
+                if (dz > -0.02 && dz < 0.35) {
+                    let lip = 1.0 - smoothstep(0.0, 0.3, max(dz, 0.0));
+                    var foam = smoothstep(0.2, 0.75, water_fx_foam(inside)) * lip;
+                    foam = max(foam, (1.0 - smoothstep(0.0, 0.03, max(dz, 0.0))) * 0.22);
+                    if (foam > 0.0) {
+                        face = mix(face, water_foam_light(sh), min(foam, 0.75));
+                    }
+                }
+            }
+            face = ll_haze(face, ll_atmos_eye(rel));
+        }
+        return vec4<f32>(face, 1.0);
+    }
+
     // Enhanced water's waves move the surface: its detail (the region's
     // normal maps, the ripples, the spectrum's slopes and folds, the foam)
     // is read where this point of it lies before they move it (`in.rest`,
@@ -1774,7 +1977,7 @@ fn water_pixel(in: WaterOut) -> vec4<f32> {
     let detail_footprint=sqrt(max(length(fine_dx)*length(fine_dy),1e-10));
     // The terrain and the water's own level under this point, and the swell
     // at it: read once, for the wake, the normal and the foam below.
-    var bed=vec2<f32>(0.0);
+    var bed=vec3<f32>(0.0);
     if((water_fx.counts.z&31u)!=0u){bed=water_fx_bed(in.world_pos.xy);}
     var swell=WaterSwell(vec3<f32>(0.0),vec2<f32>(0.0),0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0);
     // the swash read here, for its foam
@@ -1796,8 +1999,13 @@ fn water_pixel(in: WaterOut) -> vec4<f32> {
         swash_theta=water_main_theta(water_fx.sea,at,frame.camera_pos.w)+water_swash_shift(at);
         swell=water_sea(flow,frame.camera_pos.w,water_fx.counts.w,water_fx.sea,at,water_fx_ocean(flow,footprint,true,at),footprint);
     }
+    // a pool's fragment keeps to its basin's chop, as its vertices do: the
+    // ocean swell's slopes would tower over the small waves the slab
+    // actually carries (and the region reads 1.0)
+    swell.gradient*=in.pool_fx.y;
+    swell.compression*=in.pool_fx.y;
     let rest=flow;
-    let wake=water_wake_at(in.world_pos.xy,in.level,bed.y);
+    let wake=water_wake_at(in.world_pos.xy,in.level,bed);
     let furrow=1.0-smoothstep(0.003,0.035,-wake.z)*0.7;
     // the GPU's finer maps of the wind sea, when on (water_fx_fine)
     var fine=WaterFine(vec2<f32>(0.0),0.0,0.0);
@@ -1839,6 +2047,10 @@ fn water_pixel(in: WaterOut) -> vec4<f32> {
         // (x 0.18), a downpour hardly showed on enhanced water)
         n=normalize(vec3<f32>((n.xy*0.18*(1.0-0.8*spectral)-micro.xy*detail*ripple*(1.0-0.8*spectral))*furrow+rain.xy*0.3,1.0)+water_fx_normal(in.world_pos.xy,in.level,wake.xy*stir,swell.gradient+fine.slope*furrow,bed.x));
     } else { n=water_unit(n+water_fx_normal(in.world_pos.xy,in.level,wake.xy,swell.gradient,bed.x)); }
+    // A pool's waterline: flatten the detailed normals against the walls so
+    // no ripple climbs them. Ported from 15ca8294a3.
+    let meniscus = 1.0 - smoothstep(0.0, 0.28, in.pool_fx.x);
+    n = normalize(mix(n, vec3<f32>(0.0, 0.0, 1.0), meniscus * 0.9));
     // waterF.glsl: the reflection follows the waves scaled by the EEP normal
     // scale (wave_ibl), the sun glint the unscaled waves flattened with
     // distance (enhanced water off). With a normal scale of 0, wave_ibl is
@@ -1890,6 +2102,12 @@ fn water_pixel(in: WaterOut) -> vec4<f32> {
     var old_foam = 0.0;
     var foam_thick = 0.6;
     if((water_fx.counts.z &14u)!=0u) {
+        // One slab scan serves the flag and the bed below; pools skip the
+        // beach-breaker band (flat depth would whiten the whole pool in step).
+        // Ported from 421b4571d9 and 536cc9f265.
+        let pool_hit = pool_cover(in.world_pos.xy);
+        let on_pool_foam = pool_hit.found > 0.5;
+        let pool_bed_foam = pool_hit.bed;
         let p=in.world_pos.xy;let depth=max(in.level-bed.x,0.0);
         // Shore depth always comes from terrain, never an avatar or submerged
         // mesh in the opaque depth. Contact refinement is masked below.
@@ -1898,7 +2116,8 @@ fn water_pixel(in: WaterOut) -> vec4<f32> {
         // Without the wind's waves, timed bands of foam lap the shore. With
         // them, the waves' own breakers and swash whiten it (below): the
         // timed bands, unrelated to the sea, drew thin lines on a calm lake.
-        if(water_fx_on(2u) && !water_fx_on(1u) && depth<2.0) {
+        // Pool-covered fragments skip the breaker/runup terms and keep sim rim foam.
+        if(water_fx_on(2u) && !water_fx_on(1u) && depth<2.0 && !on_pool_foam) {
             // Travel along the depth gradient: the front approaches every coast orientation.
             let phase=depth*3.4+frame.camera_pos.w*1.25+water_fx_noise(p*0.32)*1.1;
             let breaker=pow(max(sin(phase),0.0),4.0);
@@ -2191,6 +2410,17 @@ fn water_pixel(in: WaterOut) -> vec4<f32> {
         distort2=clamp(uv+n.xy*min(water_path*0.018,0.16)/max(dmod*0.5,1.0),vec2<f32>(0.0),vec2<f32>(0.999));
     }
     distort2 = mix(uv, distort2, min(1.0, fade * 10.0));
+    // A pool's surface keeps to what the slab covers. One slab scan serves
+    // the flag and the caustics bed; the vertex edge distance skips the
+    // depth read when the lookup cannot reach the rim. Ported from 536cc9f265.
+    // Pools reflect screen-space rays, not the sea's mirror (22d31d313a):
+    // the planar texture is mirrored about the region level.
+    let pool_hit_refr = pool_cover(in.world_pos.xy);
+    let on_pool = pool_hit_refr.found > 0.5;
+    let rim_reach = length(distort2 - uv) * water_fx.area.z;
+    if (on_pool && rim_reach >= in.pool_fx.x && !over_pool_slab(distort2)) {
+        distort2 = uv;
+    }
     var d1 = scene_depth_at(distort2);
     var ref_pos = frame.camera_pos.xyz + view_vec * 1e5;
     if (d1 > 0.0) {
@@ -2207,6 +2437,10 @@ fn water_pixel(in: WaterOut) -> vec4<f32> {
         ref_pos = frame.camera_pos.xyz + view_vec * refr_dist;
     }
     var fb = textureSampleLevel(scene_tex, lin_clamp, distort2, 0.0).rgb;
+    // A tinted face dyes the light that passed through it. Waterline
+    // darkening at the walls. Ported from 15ca8294a3.
+    let meniscus_fb = 1.0 - smoothstep(0.0, 0.28, in.pool_fx.x);
+    fb *= in.tint * (1.0 - meniscus_fb * 0.15);
     // Fog of the water volume between the surface and the refracted point.
     if (water_fx_on(256u)) {
         let source_fog=water_source_fog(ref_pos);
@@ -2230,6 +2464,25 @@ fn water_pixel(in: WaterOut) -> vec4<f32> {
         let wf = water_fog_view(ref_pos - frame.camera_pos.xyz, frame.water_fog.w);
         fb = fb * wf.transmission + wf.color;
     }
+    // Caustics on the bed seen through the sheet. Ported from 834cabd484:
+    // the slab's own bed takes the pattern where nothing draws it. Reuses
+    // the refraction scan above (536cc9f265).
+    var sheet_caustics = vec3<f32>(0.0);
+    if (on_pool) {
+        let cover = pool_hit_refr;
+        if (cover.found > 0.5) {
+            let in_volume = d1 > 0.0 && ref_pos.z < in.level - 0.01 && ref_pos.z > cover.bed - 0.05;
+            let lit_bed = d1 > 0.0 && ref_pos.z < in.level - 0.01 && in.level - ref_pos.z < 18.0;
+            if (!in_volume && !lit_bed) {
+                let thick = max(in.level - cover.bed, 0.02);
+                let bed_z = in.level - max(thick, 0.75);
+                let lens = smoothstep(0.55, 0.95, thick);
+                sheet_caustics = water_caustic_light(vec3<f32>(in.world_pos.xy, bed_z), vec3<f32>(0.0, 0.0, 1.0)) * lens;
+            }
+        }
+    }
+    sheet_caustics *= in.tint;
+    fb += sheet_caustics;
 
     // reflection: planar texture, screen-space rays, or the sky
     var r = reflect(view_vec, normalize(mix(vec3<f32>(0.0, 0.0, 1.0), n, 0.6)));
@@ -2244,7 +2497,10 @@ fn water_pixel(in: WaterOut) -> vec4<f32> {
         sky_dir = r;
     }
     var radiance = vec3<f32>(0.0);
-    if (frame_misc().z > 0.5) {
+    // Pools reflect screen-space rays, not the sea's mirror: the planar
+    // texture is mirrored about the region level, so at a pool's height its
+    // parallax is wrong. Ported from 22d31d313a.
+    if (frame_misc().z > 0.5 && !on_pool) {
         // (not at Low water quality: the trace adds a third to the water's
         // time there, 0.65 ms on an RTX 2070 at 1600 x 900, and Low is for
         // the weakest GPUs)

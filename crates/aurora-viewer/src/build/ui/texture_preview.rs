@@ -684,6 +684,7 @@ mod tests {
             scene: &mut scene,
             zoom_fraction: 0.0,
             property_lines: &mut false,
+            water_effects: true,
             demo: true,
         };
         test(&mut world, &mut tool, &mut env, &prims);

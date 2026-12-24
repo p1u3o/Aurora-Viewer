@@ -100,6 +100,9 @@ pub struct Env<'a> {
     pub zoom_fraction: f32,
     /// The saved ShowPropertyLines switch, shared with both world menus.
     pub property_lines: &'a mut bool,
+    /// Preferences > Graphics > Aurora water: the Texture panel offers
+    /// "Render as water" only while the water effects are on.
+    pub water_effects: bool,
     pub demo: bool,
 }
 
@@ -202,6 +205,8 @@ pub enum Confirm {
     DeleteMedia,
     /// WaterExclusionSurfacesWarning.
     HideWater,
+    /// Aurora addition: still-water faces join the water pass.
+    RenderAsWater,
     /// ReflectionProbeApplied.
     Probe,
 }

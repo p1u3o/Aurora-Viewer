@@ -381,6 +381,7 @@ pub(super) fn options(settings: &crate::settings::Settings, gpu_cull: bool) -> S
     let crate::settings::WaterEffectsSettings {
         enabled: water,
         quality: water_quality,
+        upgraded_prim_water: _,
         waves,
         absorption,
         fresnel,
@@ -1056,6 +1057,7 @@ mod tests {
         s.water_effects = crate::settings::WaterEffectsSettings {
             enabled: true,
             quality: 3,
+            upgraded_prim_water: true,
             waves: true,
             absorption: true,
             fresnel: true,

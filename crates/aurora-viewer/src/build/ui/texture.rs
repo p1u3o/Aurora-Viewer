@@ -1758,6 +1758,13 @@ fn is_hide_water(te: &TextureFace, m: Option<&LegacyMaterial>) -> bool {
     te.texture == IMG_ALPHA_GRAD && te.color[3] >= 1.0 && m.is_none_or(|m| m.normal_map.is_nil() && m.specular_map.is_nil())
 }
 
+// A "render as water" face (still-water diffuse, opaque, no maps).
+fn is_render_as_water(te: &TextureFace, m: Option<&LegacyMaterial>) -> bool {
+    te.texture == aurora_prim::te::RENDER_AS_WATER_TEXTURE
+        && te.color[3] >= 1.0
+        && m.is_none_or(|m| m.normal_map.is_nil() && m.specular_map.is_nil())
+}
+
 #[cfg(test)]
 mod empty_map_tests {
     use super::*;
@@ -1781,6 +1788,7 @@ mod empty_map_tests {
             scene: &mut scene,
             zoom_fraction: 0.0,
             property_lines: &mut false,
+            water_effects: true,
             demo: false,
         };
         tool.out.clear();
@@ -1967,6 +1975,18 @@ fn face_options(
                 tool.ui.confirm = Some(Confirm::HideWater);
             } else {
                 tool.edit_faces(world, |f, _, _| f.texture = DEFAULT_TEXTURE);
+            }
+        }
+        // Aurora's water effects are what turns such a face into water:
+        // with them off the option would set a texture nothing draws with.
+        if env.water_effects {
+            let surface = sel.iter().all(|x| is_render_as_water(&x.te, legacy0.as_ref()));
+            if let Some(v) = check(ui, p, surface, false, aurora_i18n::tr!("build-ui-texture-render-as-water"), true) {
+                if v {
+                    tool.ui.confirm = Some(Confirm::RenderAsWater);
+                } else {
+                    tool.edit_faces(world, |f, _, _| f.texture = DEFAULT_TEXTURE);
+                }
             }
         }
     });
@@ -2561,6 +2581,7 @@ mod tests {
             scene: &mut scene,
             zoom_fraction: 0.0,
             property_lines: &mut false,
+            water_effects: true,
             demo: false,
         };
         set_planar_align(&mut tool, &mut world, &env, &selection, true);
@@ -2632,6 +2653,7 @@ mod tests {
             scene: &mut scene,
             zoom_fraction: 0.0,
             property_lines: &mut false,
+            water_effects: true,
             demo: false,
         };
         let mut cache = Vec::new();
@@ -2718,6 +2740,7 @@ mod local_alpha_tests {
             scene: &mut scene,
             zoom_fraction: 0.0,
             property_lines: &mut lines,
+            water_effects: true,
             demo: true,
         };
         let selected = [Sel { idx: index, face: 0, te }];

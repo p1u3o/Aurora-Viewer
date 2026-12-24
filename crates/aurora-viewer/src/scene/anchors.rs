@@ -1020,6 +1020,17 @@ impl Scene {
                 eye,
                 sea.wind[3],
                 |q| {
+                    // A swimmer in a pool wets at the slab, not the region
+                    // plane far below (or dry land): the bed it stands over
+                    // is the slab's own column.
+                    if let Some(s) = self.water_effects.prim.iter().find(|s| s.contains(q, 0.5)) {
+                        let level = s.level_at(q).unwrap_or(s.level);
+                        let at = ground.sea_point(q, sea, s.column.max(0.02));
+                        return Some((
+                            aurora_render::water_effects::surface_level(q, clock, settings, sea, level, &at),
+                            level,
+                        ));
+                    }
                     let [bed, level] = ground.sample(q)?;
                     let at = ground.sea_point(q, sea, level - bed);
                     Some((

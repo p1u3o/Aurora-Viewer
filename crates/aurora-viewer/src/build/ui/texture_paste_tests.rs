@@ -98,6 +98,7 @@ impl Fixture {
             scene: &mut self.scene,
             zoom_fraction: 0.0,
             property_lines: &mut false,
+            water_effects: true,
             demo: false,
         };
         let clip = copy_faces(&mut self.tool, &env, &self.world, &sel);
@@ -115,6 +116,7 @@ impl Fixture {
             scene: &mut self.scene,
             zoom_fraction: 0.0,
             property_lines: &mut false,
+            water_effects: true,
             demo: false,
         };
         paste_faces(&mut self.tool, &mut self.world, &env, &sel);

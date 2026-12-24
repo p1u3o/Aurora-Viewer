@@ -21056,6 +21056,7 @@ rendered Gerstner spectrum at all qualities and several depths.
 |---|---|
 | `AURORA_DEMO_WATER=medium` | Offline coast, moving hull, pillars, wading and submerged avatars |
 | `AURORA_DEMO_WATER=off:exclusion` | Invisible water exclusion above/below the surface; use `medium` for enhanced water |
+| `AURORA_DEMO_WATER=prim-pool` | Flagged prim slabs as pools: two at the region level sharing an edge as one joined lake (one dyed), a narrow stem T-joining the dyed pool, a 40 m lake in pieces, a raised pool, a hollow ring, a control slab and a post (`:prim-pool-land` dry-ground variant, `:no-prim-water` ordinary prims) |
 | `AURORA_DEMO_WATER_ACTIONS=dive` | Local native water animation and jump/entry preview |
 | `AURORA_DEMO_WATER_ANIMS=<folder>` | Read-only folder containing the twelve native water clips |
 | `AURORA_DEMO_WATER_SHADERS=1` | Load water shader sources for offline material iteration |

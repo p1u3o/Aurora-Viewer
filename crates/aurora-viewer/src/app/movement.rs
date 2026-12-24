@@ -254,7 +254,12 @@ impl App {
         let height = self.movement_height();
         let position = self.world.agent.position;
         let direction = crate::movement::horizontal_heading(self.camera.forward(), self.world.agent.forward());
-        let water = self.world.main().and_then(|r| r.info.as_ref()).map(|i| i.water_height);
+        // A pool's surface swims like the region's plane: the highest slab
+        // holding the avatar, else the region's height.
+        let water = self
+            .scene
+            .pool_water_at(position)
+            .or_else(|| self.world.main().and_then(|r| r.info.as_ref()).map(|i| i.water_height));
         let near_water = water.is_some_and(|w| (w - position.z).abs() < height * 0.5 + 0.9);
         if prefs.swimming
             && near_water
