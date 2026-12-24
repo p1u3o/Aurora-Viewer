@@ -2842,17 +2842,11 @@ fn source(ui: &mut egui::Ui, p: &Palette, e: &mut Editor, id: Id, settings: &Scr
                 let color_editable = e.loaded && e.can_edit && e.saving.is_none() && e.loading.is_none() && !e.tools.processed;
                 let editable = color_editable && !e.colors.active();
                 ui.horizontal_top(|ui| {
+                    // The map shows whenever it is on, short script
+                    // or long: its column is the user's to resize
+                    // or switch off, not the layout's to reclaim.
                     let map_width = if settings.minimap && ui.available_width() > 180.0 {
-                        let want = f32::from(settings.minimap_width.clamp(40, 100));
-                        // A script that fits the viewport needs no map:
-                        // its column stays with the text.
-                        let text = if e.tools.processed { &e.tools.processed_source } else { &e.source };
-                        let avail = ui.available_width() - want - ui.spacing().item_spacing.x;
-                        if text_fits_height(text, avail, settings.font_size, settings.word_wrap, height) {
-                            0.0
-                        } else {
-                            want
-                        }
+                        f32::from(settings.minimap_width.clamp(40, 100))
                     } else {
                         0.0
                     };
@@ -4113,21 +4107,6 @@ fn completion_popup(
     }
     tools.popup_scroll = false;
     clicked.and_then(|index| tools.popup.as_ref().and_then(|popup| popup.items.get(index)).cloned())
-}
-
-/// Whether `text` laid out `width` wide fits `height` tall, so the
-/// minimap yields its column: display rows counted per logical line,
-/// wrapped at the monospace advance the editor font lays out with.
-fn text_fits_height(text: &str, width: f32, font_size: f32, wrap: bool, height: f32) -> bool {
-    let rows = if wrap {
-        let per_row = (width / (font_size * 0.6)).max(1.0);
-        text.split('\n')
-            .map(|line| ((line.chars().count() as f32 / per_row).ceil() as usize).max(1))
-            .sum::<usize>()
-    } else {
-        text.split('\n').count()
-    };
-    rows as f32 * font_size * 1.4 <= height
 }
 
 fn minimap<R>(

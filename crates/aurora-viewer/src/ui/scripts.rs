@@ -4027,7 +4027,7 @@ print(\"bye\")"
     }
 
     #[test]
-    fn minimap_yields_its_column_when_the_script_fits() {
+    fn minimap_shows_even_when_the_script_fits() {
         let ctx = egui::Context::default();
         let mut editors = Editors::default();
         let mut settings = settings::ScriptSettings::default();
@@ -4036,14 +4036,14 @@ print(\"bye\")"
         open_loaded(&mut editors, short, "Short", "default {}\n");
         settle_settings(&ctx, &mut editors, &mut settings);
         assert!(
-            doc(&editors, short).tools.overview_rect.is_none(),
-            "a fitting script needs no minimap"
+            doc(&editors, short).tools.overview_rect.is_some(),
+            "a fitting script still shows its minimap"
         );
         let long = target(132);
         let source = (0..200).map(|n| format!("    llSay(0, \"line {n}\");\n")).collect::<String>();
         open_loaded(&mut editors, long, "Long", &source);
         settle_settings(&ctx, &mut editors, &mut settings);
-        assert!(doc(&editors, long).tools.overview_rect.is_some(), "a long script keeps its minimap");
+        assert!(doc(&editors, long).tools.overview_rect.is_some(), "a long script shows its minimap");
     }
 
     #[test]
