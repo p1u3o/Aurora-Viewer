@@ -1302,7 +1302,7 @@ pub(super) struct ConsolePanelState {
 impl Default for ConsolePanelState {
     fn default() -> Self {
         Self {
-            open: false,
+            open: true,
             all: true,
             filter: String::new(),
             filter_open: false,

@@ -4565,6 +4565,9 @@ print(\"bye\")"
             let target = target(41);
             let source = (0..80).map(|n| format!("    llSay(0, \"line {n}\");\n")).collect::<String>();
             open_loaded(&mut editors, target, "Console window", &source);
+            // The console opens by default now; start closed so
+            // opening it below is the move under test.
+            editors.console_panel.open = false;
             super::super::widgets::place_floater(&ctx, WINDOW_ID, egui::pos2(100.0, 100.0), size);
             settle_settings(&ctx, &mut editors, &mut settings);
             let win0 = ctx.memory(|m| m.area_rect(egui::Id::unique(WINDOW_ID))).expect("window closed");
@@ -4591,6 +4594,9 @@ print(\"bye\")"
         let target = target(41);
         let source = (0..80).map(|n| format!("    llSay(0, \"line {n}\");\n")).collect::<String>();
         open_loaded(&mut editors, target, "Console window", &source);
+        // The console opens by default now; close it here so the
+        // toggle click below is the opening under test.
+        editors.console_panel.open = false;
         super::super::widgets::place_floater(&ctx, WINDOW_ID, egui::pos2(100.0, 100.0), Vec2::new(660.0, 520.0));
         settle_settings(&ctx, &mut editors, &mut settings);
         let win0 = ctx.memory(|m| m.area_rect(egui::Id::unique(WINDOW_ID))).expect("window closed");
@@ -4806,6 +4812,9 @@ print(\"bye\")"
         let ctx = egui::Context::default();
         let _icons = crate::ui::icons::Icons::load(&ctx, None);
         let mut editors = Editors::default();
+        // Closed, so the failed edit's word is counted on the strip
+        // alone, not also as a console line.
+        editors.console_panel.open = false;
         let target = target(41);
         let request = editors.open(target, "Strip".into(), true, true, 0).expect("load");
         editors.loaded(request, target, Ok("default {}\n".into()));
