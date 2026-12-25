@@ -1557,6 +1557,13 @@ pub struct Settings {
     /// width of the system and bell islands, or 360 under the Legacy
     /// bars), dragged on its left edge (`ui::notification_center`).
     pub notification_width: f32,
+    /// A script dialog (`llDialog` / `llTextBox`) from an object whose
+    /// linkset was touched recently stands over the sending prim
+    /// instead of in the usual stack (Preferences › Chat › Script
+    /// dialogs; an Aurora addition, off: the Legacy Viewer and
+    /// Firestorm stack every dialog). `AURORA_DIALOG_ANCHOR` overrides
+    /// it for one run (tests, the demo scenario).
+    pub dialog_anchor: bool,
     /// Write instant messages, group chats and conferences to text files in
     /// the account's folder (Firestorm KeepConversationLogTranscripts = 2).
     pub log_im: bool,
@@ -3275,6 +3282,7 @@ impl Default for Settings {
             tip_toast_seconds: 10.0,
             toast_gap: TOAST_GAP,
             notification_width: 0.0,
+            dialog_anchor: false,
             log_im: true,
             log_nearby: false,
             log_conversations: true,

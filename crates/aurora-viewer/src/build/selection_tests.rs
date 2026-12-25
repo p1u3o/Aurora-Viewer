@@ -3679,3 +3679,64 @@ fn a_create_beside_a_given_up_preview_takes_no_look_of_its_own() {
     let last = tool.new_asked.back().unwrap();
     assert!(!last.no_defaults && last.pose.is_some(), "another size: its look and place");
 }
+
+/// The anchored dialog glow's wire entries: only the prim that sent the
+/// dialog (root-coloured), a child prim's dialog no less than the root's,
+/// nothing for an unknown prim, a HUD prim included (the scene's HUD pass
+/// outlines it like a Build selection of a HUD prim), and nothing for a
+/// prim already in contours (a Build selection keeps its entry there).
+#[test]
+fn dialog_wire_glows_the_sending_prim_and_skips_unknown() {
+    let (mut world, _, _) = seated_fixture(false);
+    let handle = world.objects.get(object(&world, 99610)).unwrap().key.region;
+    let mut updates = Vec::new();
+    for (local_id, parent_id) in [(99870, 0), (99871, 99870)] {
+        let mut update = crate::demo::action_avatar(false);
+        update.pcode = aurora_prim::params::LL_PCODE_VOLUME;
+        update.local_id = local_id;
+        update.full_id = crate::demo::action_id(local_id);
+        update.parent_id = parent_id;
+        update.owner_id = world.agent_id;
+        updates.push(update);
+    }
+    world.apply(NetEvent::ObjectUpdates { handle, objects: updates });
+    let root = object(&world, 99870);
+    let child = object(&world, 99871);
+    assert_eq!(family(&world, root), vec![root, child], "the child links under the root");
+
+    let no_contours: HashMap<usize, bool> = HashMap::new();
+
+    // a dialog of the child prim glows the child prim alone
+    let mut wire: HashMap<usize, bool> = HashMap::new();
+    add_dialog_wire(&world, &[crate::demo::action_id(99871)], &mut wire, &no_contours);
+    assert_eq!(wire.len(), 1);
+    assert_eq!(wire.get(&child), Some(&true));
+
+    // a dialog of the root prim glows the root prim alone
+    let mut wire: HashMap<usize, bool> = HashMap::new();
+    add_dialog_wire(&world, &[crate::demo::action_id(99870)], &mut wire, &no_contours);
+    assert_eq!(wire.len(), 1);
+    assert_eq!(wire.get(&root), Some(&true));
+
+    // an unknown UUID (derezzed, never streamed) adds nothing
+    let mut wire: HashMap<usize, bool> = HashMap::new();
+    add_dialog_wire(&world, &[uuid::Uuid::from_u128(0xDEAD_BEEF)], &mut wire, &no_contours);
+    assert!(wire.is_empty());
+
+    // a HUD prim glows too (its wire entries route to the HUD outlines)
+    let hud_id = crate::demo::hud::object(31, false).full_id;
+    let hud = world.objects.index_of_uuid(&hud_id).expect("the fixture's HUD");
+    assert!(world.objects.worn_on_hud(hud), "the fixture HUD is worn on a HUD point");
+    let mut wire: HashMap<usize, bool> = HashMap::new();
+    add_dialog_wire(&world, &[hud_id], &mut wire, &no_contours);
+    assert_eq!(wire.get(&hud), Some(&true));
+
+    // a prim already in contours (a Build selection) keeps that entry
+    let contours: HashMap<usize, bool> = [(root, true)].into_iter().collect();
+    let mut wire: HashMap<usize, bool> = HashMap::new();
+    add_dialog_wire(&world, &[crate::demo::action_id(99870)], &mut wire, &contours);
+    assert!(wire.is_empty(), "the contour entry stands");
+    add_dialog_wire(&world, &[crate::demo::action_id(99871)], &mut wire, &contours);
+    assert_eq!(wire.len(), 1);
+    assert_eq!(wire.get(&child), Some(&true));
+}

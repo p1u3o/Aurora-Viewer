@@ -1078,6 +1078,11 @@ pub struct World {
     pub profiles: profiles::Profiles,
     /// Notification center (bell).
     pub notifications: notifications::Notifications,
+    /// Linkset roots the user has touched recently (clicked to
+    /// touch/grab), with when: their dialogs may anchor over the prim,
+    /// unsolicited ones stack (the anchored test's gate,
+    /// `hud::dialog_anchor`). Cleared with the session (`reset`).
+    pub touched_roots: std::collections::HashMap<Uuid, std::time::Instant>,
     /// Teleport offers and requests from other residents, and their answers.
     pub teleport_invites: teleport_invites::TeleportInvites,
     /// Residents' inventory offers, as cards in their conversations.
@@ -1546,6 +1551,7 @@ impl World {
             region_titles: Default::default(),
             group_money: Default::default(),
             notifications: notifications::Notifications::default(),
+            touched_roots: std::collections::HashMap::new(),
             teleport_invites: teleport_invites::TeleportInvites::default(),
             inventory_offers: inventory_offers::InventoryOffers::default(),
             payments: payments::Payments::default(),
@@ -1607,6 +1613,33 @@ impl World {
         self.quiet_automated_chat = quiet;
         self.blocked_chat = blocked_chat;
         self.fly_override = fly_override;
+    }
+
+    /// Remember a prim the user touched (clicked to touch/grab): its
+    /// linkset's root and when, so that prim's dialogs may anchor over
+    /// it (and over any prim linked with it) while the touch is recent.
+    pub fn record_touched_prim(&mut self, idx: usize) {
+        let root = crate::build::root_of(self, idx);
+        if let Some(o) = self.objects.get(root) {
+            let id = o.full_id;
+            self.touched_roots.insert(id, std::time::Instant::now());
+        }
+    }
+
+    /// Whether `object`'s linkset is one the user touched recently
+    /// (`record_touched_prim`): the gate for an anchored dialog. A linkset
+    /// touched longer ago than the recent window (two minutes: a touch's
+    /// own menu and its refreshes anchor, a much later unsolicited one
+    /// stacks) stacks like an untouched one.
+    pub fn touched_anchor(&self, object: Uuid) -> bool {
+        const RECENT: std::time::Duration = std::time::Duration::from_secs(120);
+        let Some(idx) = self.objects.index_of_uuid(&object) else {
+            return false;
+        };
+        let root = crate::build::root_of(self, idx);
+        self.objects
+            .get(root)
+            .is_some_and(|o| self.touched_roots.get(&o.full_id).is_some_and(|at| at.elapsed() < RECENT))
     }
 
     /// LLTeleportHistory::onTeleportFinished → LLTeleportHistoryStorage:

@@ -2400,6 +2400,7 @@ when unfocused") is ignored during a screenshot.
 | `AURORA_DEMO_HOVER_TIPS=<form>[:all][:noland][:avatars]` | Hover tips over objects, avatars and land (`avatars`: avatars alone) |
 | `AURORA_DEMO_WORLD_CLICKS=<mode>` | Camera transparency, name-plate clicks, scripted attachments and the left button's script clicks |
 | `AURORA_DEMO_DIALOG=<mode>` | llDialog menu, every scripted object's window |
+| `AURORA_DIALOG_ANCHOR=1` | Script dialogs over their object when in view (overrides the setting, which is off by default; `=0` forces it off) |
 | `AURORA_DEMO_BUILD="<script>"` | Script of the build tools |
 | `AURORA_DEMO_TORTURED_PRIMS=1` | Hollow reversed sphere and ordinary prim controls |
 | `AURORA_DEMO_BEACONS=1` | Object beacons and World overlays |
@@ -3681,7 +3682,7 @@ Transaction windows, with the same variable:
   the next owner.
 - `buy-empty`: offers contents that cannot be sold and disables the purchase.
 
-**`AURORA_DEMO_DIALOG=12|4|long|links|scripted|repeat|emoji|symbols`** — llDialog menu of twelve answers in
+**`AURORA_DEMO_DIALOG=12|4|long|links|scripted|repeat|emoji|symbols|anchored`** — llDialog menu of twelve answers in
 three columns, arranged from the bottom to the top like Firestorm; `4`: four
 answers, to check the incomplete last row; `long`: long label truncated,
 with the full text on hover. Block and Ignore buttons under the menu.
@@ -3715,7 +3716,26 @@ clicked several times. With Preferences › Chat › Notifications › "Script
 dialogs per object" on its default (one per channel) three stay: the
 fountain's "(3)" and "(4)" and the table's "(5)"; "One per object" keeps the
 fountain's last and the table's; "Unlimited" keeps all five (choose it, then
-relaunch: a change closes the dialogs open).
+relaunch: a change closes the dialogs open). `anchored`: no menu at
+startup — click (touch) any prim and its menu comes, over it with
+Preferences › Chat › Script dialogs › "Anchor script dialogs to
+their object" on (off by default), or with `AURORA_DIALOG_ANCHOR=1`
+for this run only (`=0` forces it off against the setting), following
+it as the camera moves, in both notification styles
+(`AURORA_DEMO_NOTIFS=legacy` for the toasts); with the setting off, or
+when the prim leaves the view, the same card stands in its stack. Buttons answer as stacked. While the card stands
+over its prim, the prim takes the selection wireframe (over the scene
+depth, so a wall hides it); the glow goes with the card when it falls
+back to the stack. The card keeps the prim's position from when its
+menu came: a prim that moves afterwards does not drag the card (the
+wireframe is on the prim that sent it, wherever it goes). Only a prim you have
+clicked to touch recently (or any prim linked with it) anchors: a menu that
+arrives on its own stacks until you touch its prim. A HUD's menu stands
+over the HUD prim it came from, at its place on screen (with
+`AURORA_DEMO_HUDS=1` the demo HUD buttons are there to click), and a
+body attachment's menu anchors over the attachment itself, keeping
+the point it posed at when the menu came (no wiggle from the wearer's
+idle sway, nor a drag from a walk).
 
 **`AURORA_DEMO_BUILD="mode,x,y[,part,dx,dy]"`** — script of the build
 tools. Modes: `move`, `rotate`, `stretch`, `face`, `align`, `grab`,

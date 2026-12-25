@@ -14093,6 +14093,26 @@ impl App {
                         highlights.wire.entry(idx).or_insert(current);
                     }
                 }
+                // the anchored dialogs' sources take the same
+                // geometry wireframe Build selects with (no screen-space
+                // mask, so nothing crawls while the camera moves),
+                // exactly while their cards stand over them
+                // (`hud::anchored_objects` resolves as the anchored
+                // cards do)
+                if self.dialog_anchor_on() {
+                    let ppp = self.egui_ctx.pixels_per_point();
+                    let projector = ui::hud::Projector {
+                        view_proj: vp,
+                        width: w as f32,
+                        height: h as f32,
+                        ppp,
+                    };
+                    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(w as f32 / ppp, h as f32 / ppp));
+                    let sources = ui::hud::anchored_objects(&self.world, &projector, render_eye, self.scene.lists.hud_view, screen);
+                    if !sources.is_empty() {
+                        crate::build::add_dialog_wire(&self.world, &sources, &mut highlights.wire, &highlights.contours);
+                    }
+                }
             }
             if !self.build.wireframe_supported {
                 highlights.contours.extend(highlights.wire.drain());
@@ -21307,6 +21327,19 @@ impl App {
         }
     }
 
+    /// Whether anchored script dialogs are on: the Preferences setting
+    /// (`settings::Settings::dialog_anchor`, off by default), with
+    /// `AURORA_DIALOG_ANCHOR` overriding it for one run (anything but
+    /// "0" on, "0" off; tests and the demo scenario). The same gate
+    /// for the anchored cards (`ToastEnv::dialog_anchor`) and their
+    /// source glow.
+    fn dialog_anchor_on(&self) -> bool {
+        if let Some(v) = std::env::var_os("AURORA_DIALOG_ANCHOR") {
+            return v != "0";
+        }
+        self.settings.dialog_anchor
+    }
+
     fn draw_ui(&mut self, ui: &mut egui::Ui, projector: &ui::hud::Projector, renderer: &Renderer) -> UiActions {
         ui.ctx()
             .data_mut(|data| data.insert_temp(egui::Id::unique("vr-active"), renderer.vr_engaged()));
@@ -24245,6 +24278,7 @@ impl App {
                     .flatten()
                     .filter(|w| w.is_finite());
                 self.notif_ui.width = demo_notif_width.unwrap_or(self.settings.notification_width);
+                let dialog_anchor = self.dialog_anchor_on();
                 let mut toast_env = ui::notifications::ToastEnv {
                     pics: &self.avatar_pics,
                     images: &self.ui_images,
@@ -24257,6 +24291,13 @@ impl App {
                     presence_at,
                     classic_bars,
                     toast_gap: crate::settings::toast_gap(self.settings.toast_gap),
+                    // level-1 anchored script dialogs (`hud::dialog_anchor`):
+                    // the Preferences setting, the env var overriding it
+                    dialog_anchor: dialog_anchor.then_some(ui::notifications::DialogAnchor {
+                        proj: projector,
+                        eye: self.camera.position,
+                        hud_view: self.scene.lists.hud_view,
+                    }),
                 };
                 // the cards read the world for their links' names (#898): the
                 // lists leave it while they are drawn, then come back

@@ -269,11 +269,18 @@ impl App {
                 self.world.social.avatar_names.want(&id);
                 self.key_to_name.push((id, Instant::now()));
             }
-            Command::Touch(id) => match self.world.objects.index_of_uuid(&id).and_then(|i| self.world.objects.get(i)) {
+            Command::Touch(id) => match self
+                .world
+                .objects
+                .index_of_uuid(&id)
+                .and_then(|i| self.world.objects.get(i).map(|o| (i, o.key)))
+            {
                 // RlvActions::canTouch refused: nothing is sent nor reported
-                Some(o) if !self.world.rlva_can_touch(o.key.region, o.key.local_id) => {}
-                Some(o) => {
-                    let local_id = o.key.local_id;
+                Some((_, o)) if !self.world.rlva_can_touch(o.region, o.local_id) => {}
+                Some((idx, o)) => {
+                    // touched: this prim's dialogs may anchor over it
+                    self.world.record_touched_prim(idx);
+                    let local_id = o.local_id;
                     self.send(NetCommand::Touch { local_id });
                     self.report_command(aurora_i18n::tr!(
                         "app-chat-commands-touched-object-with-key",

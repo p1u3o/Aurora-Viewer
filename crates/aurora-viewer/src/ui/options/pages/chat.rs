@@ -1123,7 +1123,8 @@ fn notifications(cx: &mut Cx) {
         cx.slider(tr!("ui-options-toast-duration"), "", &field!(im_toast_seconds), 3.0..=60.0, " s");
     });
     // ScriptDialogLimitations, the Legacy Viewer's User Interface › 2D
-    // Overlay › "Script Dialogs per Object" (panel_preferences_UI.xml)
+    // Overlay › "Script Dialogs per Object" (panel_preferences_UI.xml);
+    // below it, anchored script dialogs (an Aurora addition, off)
     cx.group(tr!("ui-options-script-dialogs"), |cx| {
         use crate::world::script_dialog_limit::Limit;
         let choices = Limit::ALL.map(|limit| (limit, limit.label()));
@@ -1132,6 +1133,11 @@ fn notifications(cx: &mut Cx) {
             tr!("ui-options-script-dialog-limit-hint"),
             &field!(script_dialog_limit),
             &choices,
+        );
+        cx.toggle(
+            tr!("ui-options-dialog-anchor"),
+            tr!("ui-options-dialog-anchor-hint"),
+            &field!(dialog_anchor),
         );
     });
     cx.group(tr!("ui-options-attention"), |cx| {

@@ -817,6 +817,11 @@ fn foot_traces_top(sx: f32, sy: f32) -> f32 {
     base_floor(sx, sy).max(20.0) + 0.9
 }
 
+/// The full UUID of the demo prim of local id `id` (`prim` builds it).
+fn prim_full_id(id: u32) -> Uuid {
+    Uuid::from_u128(0xA0E0_0000_0000_0000_0000_0000_0000_0000 | id as u128)
+}
+
 fn prim(
     id: u32,
     pos: Vec3,
@@ -827,9 +832,9 @@ fn prim(
     extra: ExtraParams,
     text: &str,
 ) -> ObjectUpdate {
-    ObjectUpdate {
+    let mut update = ObjectUpdate {
         local_id: id,
-        full_id: Uuid::from_u128(0xA0E0_0000_0000_0000_0000_0000_0000_0000 | id as u128),
+        full_id: prim_full_id(id),
         parent_id: 0,
         pcode: LL_PCODE_VOLUME,
         state: 0,
@@ -862,7 +867,13 @@ fn prim(
         foot_plane: None,
         particles: Default::default(),
         sound: Default::default(),
+    };
+    // the anchored test touches prims (`touch_dialog`): a click is a touch
+    // only on what carries HANDLE_TOUCH (`interaction::target`)
+    if std::env::var("AURORA_DEMO_DIALOG").is_ok_and(|m| m == "anchored") {
+        update.update_flags |= crate::ui::context::flags::HANDLE_TOUCH;
     }
+    update
 }
 
 /// Dynamic objects share one sequence above the demo fixtures' local IDs.
@@ -4148,6 +4159,39 @@ fn demo_folder(f: Uuid, owner: Uuid) -> aurora_net::inventory::FolderContents {
     }
 }
 
+/// The menu a touched prim answers with in the anchored test
+/// (`AURORA_DEMO_DIALOG=anchored`, `demo_reply`): its own dialog, which
+/// `AURORA_DIALOG_ANCHOR=1` then stands over the prim. The demo prims have
+/// no names of their own here, so the title carries the sending prim's
+/// local id. The demo HUD card answers across its linkset — touching its
+/// root (8231) brings its child's (8240) menu and touching the child
+/// brings the root's — so the anchored card can be seen standing over
+/// the prim that sent it, not the one touched.
+fn touch_dialog(local_id: u32) -> NetEvent {
+    let (source_local, object_id) = match local_id {
+        8231 => (8240, u(8240)),
+        8240 => (8231, prim_full_id(8231)),
+        // the other avatar's HUD prim carries a `u()` UUID (`demo_hud`),
+        // every other demo prim its `prim_full_id`
+        _ if local_id == 8241 => (8241, u(8241)),
+        _ => (local_id, prim_full_id(local_id)),
+    };
+    NetEvent::ScriptDialog {
+        sender: ([127, 0, 0, 1], 13000).into(),
+        object_id,
+        object_name: aurora_i18n::tr!("demo-demo-object", value0 = format!("{source_local}")),
+        owner_name: aurora_i18n::tr!("demo-violet-wolf").into(),
+        owner_id: Uuid::nil(),
+        message: aurora_i18n::tr!("demo-choose-a-color-for-the-water").into(),
+        channel: -4242,
+        buttons: vec![
+            aurora_i18n::tr!("demo-purple").into(),
+            aurora_i18n::tr!("demo-turquoise").into(),
+            aurora_i18n::tr!("demo-amber").into(),
+        ],
+    }
+}
+
 pub fn demo_reply(cmd: &aurora_net::NetCommand) -> Vec<NetEvent> {
     // AURORA_DEMO_CHATLOG=service:recvim: the service keeps what we send Nova
     chatlog::keep_sent(cmd);
@@ -5047,6 +5091,14 @@ pub fn demo_reply(cmd: &aurora_net::NetCommand) -> Vec<NetEvent> {
                 position: Vec3::new(168.4, 149.7, 118.2),
                 flags: aurora_net::beacon::SHOW_MAP | aurora_net::beacon::FOCUS_MAP,
             }]
+        }
+        // AURORA_DEMO_DIALOG=anchored: touching any prim brings its menu
+        // (a grab is a touch carrying its surface; Touch alone is the
+        // pie menu's), to stand over it with AURORA_DIALOG_ANCHOR=1
+        aurora_net::NetCommand::ObjectGrab { local_id, .. } | aurora_net::NetCommand::Touch { local_id }
+            if std::env::var("AURORA_DEMO_DIALOG").is_ok_and(|m| m == "anchored") =>
+        {
+            vec![touch_dialog(*local_id)]
         }
         _ => Vec::new(),
     }
@@ -8374,6 +8426,11 @@ fn notification_samples(notifications: bool, inventory_offer: bool, menu: Option
         }
         return ev;
     }
+    // `anchored` (`AURORA_DIALOG_ANCHOR=1` test): no menu at startup; a
+    // touched prim brings its own (`touch_dialog` in `demo_reply`)
+    if menu == "anchored" {
+        return ev;
+    }
     let (object_name, message, buttons) = if !menu.is_empty() {
         let mut buttons = [
             aurora_i18n::tr!("status-close"),
@@ -8488,6 +8545,14 @@ mod notification_tests {
             ] if buttons[0] == "!!llTextBox!!" && gift.dialog == crate::world::notifications::im::TASK_INVENTORY_OFFERED
         ));
         assert_eq!(events.len(), 9);
+        // `anchored`: no menu at startup; a touched prim brings its own
+        let events = notification_samples(false, false, Some("anchored"));
+        assert!(events.is_empty());
+        assert!(matches!(touch_dialog(118), NetEvent::ScriptDialog { object_id, .. } if object_id == prim_full_id(118)));
+        // the HUD card answers across its linkset: root touched, child's
+        // menu; child touched, root's
+        assert!(matches!(touch_dialog(8231), NetEvent::ScriptDialog { object_id, .. } if object_id == u(8240)));
+        assert!(matches!(touch_dialog(8240), NetEvent::ScriptDialog { object_id, .. } if object_id == prim_full_id(8231)));
     }
 
     /// `repeat`: through the world, one per channel keeps the fountain's

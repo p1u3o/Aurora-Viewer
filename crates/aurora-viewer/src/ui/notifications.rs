@@ -93,6 +93,17 @@ impl NotifUi {
     }
 }
 
+/// What an anchored script dialog needs besides the world: the frame's
+/// projector and camera eye (`AURORA_DIALOG_ANCHOR=1` test, level 1: the
+/// card is a projected egui area over the source object, `hud::dialog_anchor`).
+pub struct DialogAnchor<'a> {
+    pub proj: &'a super::hud::Projector,
+    pub eye: glam::Vec3,
+    /// The HUD view, for a dialog whose source is a HUD prim (its anchor
+    /// is its screen place); `None` keeps such a dialog stacked.
+    pub hud_view: Option<aurora_render::HudView>,
+}
+
 /// What the cards of friends and messages draw with, and when toasts stay
 /// away (mouselook, the photo's full frame: nothing over the view).
 pub struct ToastEnv<'a> {
@@ -122,6 +133,10 @@ pub struct ToastEnv<'a> {
     /// full-width bars are shown (their room has no margin of its own).
     pub presence_at: crate::settings::PresencePosition,
     pub classic_bars: bool,
+    /// Draw a script dialog over its object when the object is in view
+    /// (`dialog_anchor`), instead of in the stack; `None` (the env var
+    /// unset) keeps every card stacked, as before.
+    pub dialog_anchor: Option<DialogAnchor<'a>>,
 }
 
 /// Show the Conversations window for a clicked card: opened if closed,
@@ -1010,6 +1025,206 @@ pub(super) fn script_prompt_drawn(ui: &egui::Ui, n: &Notification, rect: egui::R
     }
 }
 
+/// Where the script dialog `n` stands over its object (`hud::dialog_anchor`:
+/// the anchor point and its distance from the camera), when the test is on
+/// and the object is in view; `None` keeps the card in its stack. Only a
+/// dialog or text box has a source object to stand over.
+pub(crate) fn anchored_pos(env: &ToastEnv<'_>, world: &World, n: &Notification, screen: egui::Rect) -> Option<(egui::Pos2, f32)> {
+    let anchor = env.dialog_anchor.as_ref()?;
+    let object = match n.data {
+        Data::Dialog { object, .. } | Data::TextBox { object, .. } => object,
+        _ => return None,
+    };
+    super::hud::dialog_anchor(world, anchor.proj, anchor.eye, anchor.hud_view, n.id, object, screen)
+}
+
+/// Between an anchored card's edge (the side its tail hangs from) and the
+/// anchor point: the short tail ends well short of the anchor, pointing
+/// at the top of the object's glowing silhouette without touching it;
+/// the anchor point itself carries the ring (`anchored_dialog` paints
+/// it on the card's layer, outside the area).
+const ANCHOR_GAP: f32 = 30.0;
+const ANCHOR_STRIP: f32 = ANCHOR_GAP + 6.0;
+
+// Smoothed anchor per anchored dialog (notification id → (point, time)):
+// the card follows its object with a small lag instead of swimming under
+// the pointer, and holds still while the camera is being dragged.
+thread_local! {
+    static ANCHOR_SMOOTH: std::cell::RefCell<std::collections::HashMap<u64, (egui::Pos2, f64)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// The anchor `pos` as drawn this frame: lerped toward `pos` from the
+/// dialog's last drawn anchor, frozen while a pointer button is held and
+/// moving (a camera drag), snapped on first sight, staleness or a jump.
+fn anchored_smooth(ctx: &egui::Context, id: u64, pos: egui::Pos2) -> egui::Pos2 {
+    let now = ctx.input(|i| i.time);
+    let dragging = ctx.input(|i| (i.pointer.primary_down() || i.pointer.secondary_down()) && i.pointer.delta().length_sq() > 0.0);
+    ANCHOR_SMOOTH.with(|cell| {
+        let mut smooth = cell.borrow_mut();
+        if smooth.len() > 256 {
+            smooth.retain(|_, (_, at)| now - *at < 10.0);
+        }
+        let prev = smooth.get(&id).filter(|(_, at)| now - *at < 10.0).map(|(p, _)| *p);
+        let drawn = match prev {
+            None => pos,
+            Some(prev) if dragging => prev,
+            Some(prev) if prev.distance(pos) > 160.0 => pos,
+            Some(prev) => prev.lerp(pos, 0.35),
+        };
+        smooth.insert(id, (drawn, now));
+        drawn
+    })
+}
+
+fn with_alpha(c: Color32, alpha: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (f32::from(c.a()) * alpha) as u8)
+}
+
+/// Draw the script dialog `n` in its own area over its object, as the same
+/// card the stacks draw (`card`, toast face and glass included): buttons,
+/// links, the text box field and Ctrl+W behave as stacked. Returns its
+/// answer. Placement, around the anchor `pos` (`anchored_pos` gave it,
+/// smoothed by `anchored_smooth`): the card stands off the anchor by
+/// `ANCHOR_GAP`, flipped under the anchor when the card would be clamped
+/// below it at the top, clamped into the safe area (below the top bar,
+/// inside the screen margins) either way. Its tail slides to the anchor's
+/// x within the card's inset (hidden when that offset is large or the tip
+/// would pass the anchor), ends 8 pt short of it with the card's stroke
+/// and a soft shadow, and fades with the object's distance; a small ring
+/// marks the anchor point itself.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn anchored_dialog(
+    ctx: &egui::Context,
+    p: &Palette,
+    icons: &Icons,
+    world: &World,
+    env: &mut ToastEnv<'_>,
+    wanted_images: &mut HashSet<Uuid>,
+    n: &mut Notification,
+    aurora: bool,
+    pos: egui::Pos2,
+    distance: f32,
+    screen: egui::Rect,
+) -> Option<Response> {
+    if close_script_prompt(ctx, n, true) {
+        return Some(Response::Dismiss);
+    }
+    let anchor = anchored_smooth(ctx, n.id, pos);
+    let area_id = egui::Id::NULL.with(("script_dialog_anchor", n.id));
+    // the card's height last frame (its area less the tail strip); a first
+    // frame guesses, the area measures itself and the next frame settles
+    let card_w = if aurora { 360.0 } else { 320.0 };
+    let card_h = ctx
+        .memory(|m| m.area_rect(area_id))
+        .map_or(240.0, |r| (r.height() - ANCHOR_STRIP).max(80.0));
+    // the safe area: below the top bar, inside the screen margins
+    let safe = egui::Rect::from_min_max(
+        egui::pos2(screen.left() + 8.0, screen.top() + 56.0),
+        egui::pos2(screen.right() - 8.0, screen.bottom() - 8.0),
+    );
+    let flipped = anchor.y - ANCHOR_GAP - card_h < safe.top();
+    let want_top = if flipped {
+        anchor.y + ANCHOR_GAP
+    } else {
+        anchor.y - ANCHOR_GAP - card_h
+    };
+    let cx = if card_w <= safe.width() {
+        anchor.x.clamp(safe.left() + card_w / 2.0, safe.right() - card_w / 2.0)
+    } else {
+        safe.center().x
+    };
+    let top = want_top.clamp(safe.top(), (safe.bottom() - card_h).max(safe.top()));
+    let (pivot, fixed) = if flipped {
+        (egui::Align2::CENTER_TOP, egui::pos2(cx, top - ANCHOR_STRIP))
+    } else {
+        (egui::Align2::CENTER_BOTTOM, egui::pos2(cx, top + card_h + ANCHOR_STRIP))
+    };
+    // the tail and the ring fade as the object gets far: at 40 m full,
+    // by 100 m a quarter, never quite gone (no occlusion answer to use)
+    let fade = if distance <= 40.0 {
+        1.0
+    } else {
+        ((100.0 - distance) / 60.0).clamp(0.25, 1.0)
+    };
+    let mut out = None;
+    egui::Area::new(area_id)
+        .fade_in(false)
+        .order(egui::Order::Foreground)
+        .pivot(pivot)
+        .fixed_pos(fixed)
+        .constrain(true)
+        .show(ctx, |ui| {
+            if aurora {
+                ui.set_width(360.0);
+            }
+            if flipped {
+                ui.allocate_space(egui::vec2(1.0, ANCHOR_STRIP));
+            }
+            let drawn = ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = CARD_ROW_SPACING;
+                card(ui, p, icons, world, env.images, env.emoji, wanted_images, n, true, aurora)
+            });
+            if !flipped {
+                ui.allocate_space(egui::vec2(1.0, ANCHOR_STRIP));
+            }
+            script_prompt_drawn(ui, n, drawn.response.rect);
+            let rect = drawn.response.rect;
+            let frame = super::widgets::overlay_frame(ui.ctx(), p);
+            // the tail: slid to the anchor's x within an inset of the
+            // card's edge, tipped toward the anchor but ending short of
+            // it; hidden when the slide would have to be large, or the
+            // clamping put the tip past the anchor
+            let base_x = anchor.x.clamp(rect.left() + 16.0, rect.right() - 16.0);
+            let tip_x = anchor.x.clamp(rect.left() + 2.0, rect.right() - 2.0);
+            let (edge_y, tip_y, outward) = if flipped {
+                (rect.top() + 1.0, rect.top() - 8.0, -1.0_f32)
+            } else {
+                (rect.bottom() - 1.0, rect.bottom() + 8.0, 1.0_f32)
+            };
+            let tip_ok = if flipped {
+                tip_y >= anchor.y + 2.0
+            } else {
+                tip_y <= anchor.y - 2.0
+            };
+            if (anchor.x - base_x).abs() <= 48.0 && tip_ok {
+                let tail = |half: f32, lift: f32| {
+                    vec![
+                        egui::pos2(base_x - half, edge_y + outward * lift),
+                        egui::pos2(base_x + half, edge_y + outward * lift),
+                        egui::pos2(tip_x, tip_y + outward * lift),
+                    ]
+                };
+                let painter = ui.painter();
+                // the soft shadow: the same triangle, wider and pushed out
+                painter.add(egui::Shape::convex_polygon(
+                    tail(13.0, 2.0),
+                    with_alpha(p.panel, 0.18 * fade),
+                    egui::Stroke::NONE,
+                ));
+                painter.add(egui::Shape::convex_polygon(
+                    tail(9.0, 0.0),
+                    with_alpha(frame.fill, fade),
+                    egui::Stroke::new(frame.stroke.width, with_alpha(frame.stroke.color, fade)),
+                ));
+            }
+            out = drawn.inner;
+        });
+    // the ring at the anchor point itself, on the card's own layer but
+    // outside its area: drawn every frame at the same smoothed anchor
+    // the card hangs from, so it stands still (testing it against the
+    // area's rect put the anchor exactly on the rect's edge, where the
+    // test flipped frame to frame and the ring flickered)
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, area_id));
+    // a dark underlay first, so the ring survives bright glows
+    painter.circle_stroke(anchor, 4.0, egui::Stroke::new(2.5, with_alpha(p.panel, 0.45 * fade)));
+    painter.circle_stroke(anchor, 4.0, egui::Stroke::new(1.5, with_alpha(p.on_accent, fade)));
+    painter.circle_filled(anchor, 1.8, with_alpha(p.violet, fade));
+    // the card follows its object: keep the frames coming while it shows
+    ctx.request_repaint();
+    out
+}
+
 /// Lines of an llTextBox reply shown before it scrolls: the 50 pixels of the
 /// "message" editor of panel_notify_textbox.xml.
 const TEXT_BOX_ROWS: usize = 3;
@@ -1341,6 +1556,16 @@ pub fn show(
         }
     } else if !nui.toasts.is_empty() && (!env.hidden || env.scripts_in_view) {
         let screen = ctx.content_rect();
+        let (ids, behind) = shown_toasts(list, nui, dnd, env.hidden);
+        // the anchored test: a dialog whose object is in view stands over
+        // it, out of the stack (`anchored_dialog` after the stack)
+        let anchored: Vec<(u64, egui::Pos2, f32)> = ids
+            .iter()
+            .filter_map(|id| {
+                let n = list.list.iter().find(|n| n.id == *id)?;
+                anchored_pos(env, world, n, screen).map(|(pos, distance)| (*id, pos, distance))
+            })
+            .collect();
         egui::Area::new(egui::Id::unique("notification_toasts"))
             .fade_in(false)
             .order(egui::Order::Foreground)
@@ -1349,8 +1574,10 @@ pub fn show(
                 // ToastGap between the toasts of the channel
                 // (LLScreenChannel::redrawToasts)
                 ui.spacing_mut().item_spacing.y = env.toast_gap;
-                let (ids, behind) = shown_toasts(list, nui, dnd, env.hidden);
                 for id in ids.into_iter().rev() {
+                    if anchored.iter().any(|(aid, _, _)| aid == &id) {
+                        continue;
+                    }
                     if let Some(n) = list.list.iter_mut().find(|n| n.id == id) {
                         let r = if close_script_prompt(ctx, n, true) {
                             Some(Response::Dismiss)
@@ -1397,6 +1624,13 @@ pub fn show(
                     }
                 }
             });
+        for (id, pos, distance) in anchored {
+            if let Some(n) = list.list.iter_mut().find(|n| n.id == id)
+                && let Some(r) = anchored_dialog(ctx, p, icons, world, env, &mut nui.wanted_images, n, false, pos, distance, screen)
+            {
+                answers.push((id, r));
+            }
+        }
         // keep toasts expiring without input
         ctx.request_repaint_after(std::time::Duration::from_millis(500));
     }
@@ -1535,6 +1769,7 @@ mod tests {
                             presence_at: Default::default(),
                             classic_bars: true,
                             toast_gap: crate::settings::TOAST_GAP,
+                            dialog_anchor: None,
                         };
                         let draw = if legacy { show } else { super::super::notification_center::show };
                         result.extend(draw(ui.ctx(), &p, &icons, &world, list, &mut hist, nui, &mut env, false).0);
@@ -1875,6 +2110,7 @@ mod tests {
                             presence_at: Default::default(),
                             classic_bars: true,
                             toast_gap: gap,
+                            dialog_anchor: None,
                         };
                         show(ui.ctx(), &p, &icons, &world, &mut list, &mut hist, &mut nui, &mut env, false);
                     },

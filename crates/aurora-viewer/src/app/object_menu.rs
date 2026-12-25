@@ -376,6 +376,22 @@ impl App {
     /// Object.Touch: ObjectGrab then ObjectDeGrab with the surface the
     /// right click picked (handle_object_touch).
     pub(super) fn menu_touch(&mut self, local_id: u32) {
+        // touched: this prim's dialogs may anchor over it
+        let idx = self
+            .object_menu
+            .touch
+            .filter(|(k, _)| k.local_id == local_id)
+            .and_then(|(k, _)| self.world.objects.index_of(&k))
+            .or_else(|| {
+                self.world
+                    .objects
+                    .iter()
+                    .find(|(_, o)| o.key.local_id == local_id && self.world.main_region.is_none_or(|r| o.key.region == r))
+                    .map(|(i, _)| i)
+            });
+        if let Some(idx) = idx {
+            self.world.record_touched_prim(idx);
+        }
         let Some((key, surface)) = self.object_menu.touch.filter(|(k, _)| k.local_id == local_id) else {
             self.send(NetCommand::Touch { local_id });
             return;

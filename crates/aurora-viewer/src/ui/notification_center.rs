@@ -474,39 +474,77 @@ pub fn show(
     let height = Some(nui.center.unrolled_height)
         .filter(|h| *h > 1.0)
         .unwrap_or(screen.height() * 0.5);
-    let area = egui::Area::new(egui::Id::unique("notification_center"))
-        .fade_in(false)
-        .order(egui::Order::Foreground)
-        .pivot(if above { egui::Align2::LEFT_BOTTOM } else { egui::Align2::LEFT_TOP })
-        .fixed_pos(pos)
-        .constrain(false)
-        .show(ctx, |ui| {
-            // unroll from the bell: the panel is revealed from its top
-            if unroll < 1.0 {
-                let shown = (height * unroll).max(1.0);
-                let top = if above { pos - Vec2::new(0.0, shown) } else { pos };
-                let clip = Rect::from_min_size(top, Vec2::new(inner + PANEL_FRAME, shown));
-                ui.set_clip_rect(clip.intersect(ui.clip_rect()));
-                ui.multiply_opacity(unroll);
-            }
-            let panel = super::widgets::overlay(ui, p, egui::Margin::same(6), |ui| {
-                ui.set_width(inner);
-                ui.set_max_height((available - PANEL_FRAME).max(1.0));
-                if nui.open {
-                    full_list(ui, p, icons, world, list, hist, nui, env, dnd, &mut answers, &mut asks);
-                } else {
-                    rolled_out(ui, p, icons, world, list, nui, env, now, &mut answers);
+    // the anchored test: a dialog whose object is in view stands over it,
+    // out of the rolled-out stack (`anchored_dialog` below)
+    let anchored: Vec<(u64, egui::Pos2, f32)> = if nui.open {
+        Vec::new()
+    } else {
+        visible(&nui.center)
+            .0
+            .iter()
+            .filter_map(|peek| {
+                let n = list.list.iter().find(|n| n.id == peek.id)?;
+                super::notifications::anchored_pos(env, world, n, screen).map(|(pos, distance)| (peek.id, pos, distance))
+            })
+            .collect()
+    };
+    let skip_ids: std::collections::HashSet<u64> = anchored.iter().map(|(id, _, _)| *id).collect();
+    // a peek whose card has left (an answered script dialog folding away)
+    // draws nothing in the stack: the panel over it would be an empty
+    // line under the bell for the fold's length
+    let stack_shown = visible(&nui.center)
+        .0
+        .iter()
+        .any(|peek| !skip_ids.contains(&peek.id) && list.list.iter().any(|n| n.id == peek.id));
+    let skip_panel = !nui.open && !stack_shown;
+    let area = (!skip_panel).then(|| {
+        egui::Area::new(egui::Id::unique("notification_center"))
+            .fade_in(false)
+            .order(egui::Order::Foreground)
+            .pivot(if above { egui::Align2::LEFT_BOTTOM } else { egui::Align2::LEFT_TOP })
+            .fixed_pos(pos)
+            .constrain(false)
+            .show(ctx, |ui| {
+                // unroll from the bell: the panel is revealed from its top
+                if unroll < 1.0 {
+                    let shown = (height * unroll).max(1.0);
+                    let top = if above { pos - Vec2::new(0.0, shown) } else { pos };
+                    let clip = Rect::from_min_size(top, Vec2::new(inner + PANEL_FRAME, shown));
+                    ui.set_clip_rect(clip.intersect(ui.clip_rect()));
+                    ui.multiply_opacity(unroll);
+                }
+                let panel = super::widgets::overlay(ui, p, egui::Margin::same(6), |ui| {
+                    ui.set_width(inner);
+                    ui.set_max_height((available - PANEL_FRAME).max(1.0));
+                    if nui.open {
+                        full_list(ui, p, icons, world, list, hist, nui, env, dnd, &mut answers, &mut asks);
+                    } else {
+                        rolled_out(ui, p, icons, world, list, nui, env, now, &mut answers, &skip_ids);
+                    }
+                })
+                .response
+                .rect;
+                if unroll >= 1.0 {
+                    width_grip(ui, panel, base.span(), nui);
                 }
             })
-            .response
-            .rect;
+    });
+    match &area {
+        Some(area) => {
+            nui.center.panel = Some(area.response.rect);
             if unroll >= 1.0 {
-                width_grip(ui, panel, base.span(), nui);
+                nui.center.unrolled_height = area.response.rect.height();
             }
-        });
-    nui.center.panel = Some(area.response.rect);
-    if unroll >= 1.0 {
-        nui.center.unrolled_height = area.response.rect.height();
+        }
+        None => nui.center.panel = None,
+    }
+    for (id, pos, distance) in &anchored {
+        if let Some(n) = list.list.iter_mut().find(|n| n.id == *id)
+            && let Some(r) =
+                super::notifications::anchored_dialog(ctx, p, icons, world, env, &mut nui.wanted_images, n, true, *pos, *distance, screen)
+        {
+            answers.push((*id, r));
+        }
     }
     // the rolled-out cards wait while the pointer is on them: say so beside
     if hovered && !nui.open && !nui.center.peek.is_empty() {
@@ -535,7 +573,7 @@ pub fn show(
         let out = ctx.input(|i| i.pointer.any_pressed())
             && ctx
                 .pointer_interact_pos()
-                .is_some_and(|q| !area.response.rect.contains(q) && !bell.contains(q));
+                .is_some_and(|q| !area.as_ref().is_some_and(|a| a.response.rect.contains(q)) && !bell.contains(q));
         if out {
             nui.open = false;
         }
@@ -608,12 +646,17 @@ fn rolled_out(
     env: &mut ToastEnv<'_>,
     now: f64,
     answers: &mut Vec<(u64, Response)>,
+    // cards drawn over their object instead (`anchored_dialog`)
+    skip: &std::collections::HashSet<u64>,
 ) {
     // ToastGap, as between the Legacy toasts
     ui.spacing_mut().item_spacing.y = env.toast_gap;
     let (shown, behind) = visible(&nui.center);
     // newest on top
     for peek in shown.iter().rev() {
+        if skip.contains(&peek.id) {
+            continue;
+        }
         let Some(n) = list.list.iter_mut().find(|n| n.id == peek.id) else {
             continue;
         };

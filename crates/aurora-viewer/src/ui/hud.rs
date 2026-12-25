@@ -500,6 +500,186 @@ fn text_anchor(pos: Vec3, scale: Vec3, eye: Vec3) -> Vec3 {
     }
 }
 
+/// The live anchor point of `object` in the world: above the prim, as
+/// its floating text stands (`text_anchor`), when the prim is known,
+/// labelled and not worn (a worn object's anchor is `worn_anchor_point`'s,
+/// a HUD's is screen space).
+fn live_anchor_point(world: &World, eye: Vec3, object: uuid::Uuid) -> Option<Vec3> {
+    let idx = world.objects.index_of_uuid(&object)?;
+    if !label_visible(world, idx, &object) || worn(world, idx) {
+        return None;
+    }
+    let o = world.objects.get(idx)?;
+    let (pos, _, hud) = Scene::object_transform(world, idx, Instant::now(), 0)?;
+    if hud {
+        return None;
+    }
+    Some(text_anchor(pos, o.scale, eye))
+}
+
+/// The live anchor point of a worn body attachment (ours or another
+/// avatar's, never a HUD point): above the attachment prim, as its
+/// floating text stands. Its wearer poses it every frame, so resolving
+/// it live would sway the card with the idle animation; the dialog
+/// keeps the point `snapshot_worn_anchor` took instead.
+fn worn_anchor_point(world: &World, eye: Vec3, object: uuid::Uuid) -> Option<Vec3> {
+    let idx = world.objects.index_of_uuid(&object)?;
+    if !worn(world, idx) || world.objects.worn_on_hud(idx) || !label_visible(world, idx, &object) {
+        return None;
+    }
+    let o = world.objects.get(idx)?;
+    let (pos, _, hud) = Scene::object_transform(world, idx, Instant::now(), 0)?;
+    if hud {
+        return None;
+    }
+    Some(text_anchor(pos, o.scale, eye))
+}
+
+// Fixed anchor points per anchored dialog (notification id → (point,
+// taken)): a dialog keeps the prim's position from when it anchored, so
+// a prim moving on the grid cannot drag its card (and the pointer can
+// always reach the buttons), and a worn attachment's posed sway cannot
+// wiggle it; the camera still moves the card on screen by projecting
+// the kept point. Pruned to the listed dialogs by `anchored_objects`,
+// with an age backstop here.
+thread_local! {
+    static ANCHOR_SNAPS: std::cell::RefCell<std::collections::HashMap<u64, (Vec3, Instant)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn snapshot_anchor_with(
+    world: &World,
+    eye: Vec3,
+    id: u64,
+    object: uuid::Uuid,
+    live: fn(&World, Vec3, uuid::Uuid) -> Option<Vec3>,
+) -> Option<Vec3> {
+    ANCHOR_SNAPS.with(|cell| {
+        let mut snaps = cell.borrow_mut();
+        snaps.retain(|_, (_, at)| at.elapsed() < std::time::Duration::from_secs(600));
+        if let Some((point, _)) = snaps.get(&id) {
+            return Some(*point);
+        }
+        let at = live(world, eye, object)?;
+        snaps.insert(id, (at, Instant::now()));
+        Some(at)
+    })
+}
+
+fn snapshot_anchor(world: &World, eye: Vec3, id: u64, object: uuid::Uuid) -> Option<Vec3> {
+    snapshot_anchor_with(world, eye, id, object, live_anchor_point)
+}
+
+fn snapshot_worn_anchor(world: &World, eye: Vec3, id: u64, object: uuid::Uuid) -> Option<Vec3> {
+    snapshot_anchor_with(world, eye, id, object, worn_anchor_point)
+}
+
+/// Where the anchored card of dialog `id` (from `object`) stands on
+/// screen: its kept anchor point (`snapshot_anchor`) projected, in view;
+/// `None` keeps the card where the notification stacks draw it. The
+/// tuple carries the point's distance from the camera (metres): the
+/// card's tail fades with it, there being no cheap occlusion answer to
+/// fade by. Test path of `AURORA_DIALOG_ANCHOR=1` (level 1: a projected
+/// egui card, always over the scene, no occlusion test; the depth-tested
+/// labels of `label_depth` are painter shapes, not interactive widgets).
+/// `screen` is egui points, as `Projector` gives; the card's own clamping
+/// into the safe area is `anchored_dialog`'s.
+fn anchor_in_view(sp: Pos2, screen: egui::Rect) -> bool {
+    sp.x > screen.left() + 24.0 && sp.x < screen.right() - 24.0 && sp.y > screen.top() + 8.0 && sp.y < screen.bottom() - 24.0
+}
+
+pub(crate) fn dialog_anchor(
+    world: &World,
+    proj: &Projector,
+    eye: Vec3,
+    hud_view: Option<aurora_render::HudView>,
+    id: u64,
+    object: uuid::Uuid,
+    screen: egui::Rect,
+) -> Option<(Pos2, f32)> {
+    // only a prim (or linkset) the user touched gets an anchored card;
+    // an unsolicited dialog stacks where it always did
+    if !world.touched_anchor(object) {
+        return None;
+    }
+    // our own HUD prims (spawned or inventoried alike) have no world
+    // place: their anchor is their place on screen (`HudView::pixel`),
+    // resolved live (screen-locked, it only moves with the HUD layout).
+    // Another avatar's prim on a HUD point is a world attachment, not a
+    // HUD: it falls through to the worn/stacked path. Distance 0: the
+    // tail never fades for a HUD.
+    if let Some(idx) = world.objects.index_of_uuid(&object)
+        && world.hud_root(idx).is_some()
+    {
+        let view = hud_view?;
+        if !label_visible(world, idx, &object) {
+            return None;
+        }
+        let o = world.objects.get(idx)?;
+        let (pos, rot, hud) = Scene::object_transform(world, idx, Instant::now(), 0)?;
+        if !hud {
+            return None;
+        }
+        let center = view.pixel(pos);
+        let top = view.pixel(pos + rot * (Vec3::Z * (o.scale.z * 0.5)));
+        let sp = Pos2::new(center[0] / proj.ppp, top[1] / proj.ppp);
+        return anchor_in_view(sp, screen).then_some((sp, 0.0));
+    }
+    // a body attachment (ours or another avatar's) is posed by its
+    // wearer every frame: snapshot its anchor point once, as a world
+    // prim's, so the wearer's idle sway (or walk) cannot drag or wiggle
+    // the card; the camera still moves it by projecting the kept point
+    if let Some(idx) = world.objects.index_of_uuid(&object)
+        && worn(world, idx)
+        && !world.objects.worn_on_hud(idx)
+    {
+        let at = snapshot_worn_anchor(world, eye, id, object)?;
+        let distance = at.distance(eye);
+        let (sp, _) = proj.project(at)?;
+        return anchor_in_view(sp, screen).then_some((sp, distance));
+    }
+    let at = snapshot_anchor(world, eye, id, object)?;
+    let distance = at.distance(eye);
+    let (sp, _) = proj.project(at)?;
+    anchor_in_view(sp, screen).then_some((sp, distance))
+}
+
+/// The source objects of the script dialogs standing anchored this frame
+/// (`dialog_anchor` resolves for them, each once): the same answer the
+/// notification stacks draw by, so a glow fitted to it appears and
+/// disappears with the anchored cards.
+pub(crate) fn anchored_objects(
+    world: &World,
+    proj: &Projector,
+    eye: Vec3,
+    hud_view: Option<aurora_render::HudView>,
+    screen: egui::Rect,
+) -> Vec<uuid::Uuid> {
+    // kept anchor points belong to their dialogs: drop those whose
+    // dialog has left the list (answered, ignored, expired)
+    let live: Vec<u64> = world
+        .notifications
+        .list
+        .iter()
+        .filter_map(|n| match n.data {
+            crate::world::notifications::Data::Dialog { .. } | crate::world::notifications::Data::TextBox { .. } => Some(n.id),
+            _ => None,
+        })
+        .collect();
+    ANCHOR_SNAPS.with(|cell| cell.borrow_mut().retain(|id, _| live.contains(id)));
+    let mut out = Vec::new();
+    for n in &world.notifications.list {
+        let object = match n.data {
+            crate::world::notifications::Data::Dialog { object, .. } | crate::world::notifications::Data::TextBox { object, .. } => object,
+            _ => continue,
+        };
+        if !out.contains(&object) && dialog_anchor(world, proj, eye, hud_view, n.id, object, screen).is_some() {
+            out.push(object);
+        }
+    }
+    out
+}
+
 /// Whether the object `idx` (`id`) has a label in the world at all: shown
 /// by its parcel (`parcel_object_visible`), by the snapshot's isolation, and
 /// not the animation editor's local copy. The name tags, the floating texts
@@ -1201,6 +1381,270 @@ mod tests {
         assert_eq!(avatar_tags(false, true, false), AvatarTags::Bubbles);
         assert_eq!(avatar_tags(true, false, true), AvatarTags::Hidden);
         assert_eq!(avatar_tags(true, true, false), AvatarTags::Shown);
+    }
+
+    /// An anchored dialog keeps the anchor point it first resolved: the
+    /// prim moving on the grid afterwards does not move it (a new dialog
+    /// of the same prim resolves live again).
+    #[test]
+    fn anchored_snapshot_keeps_its_first_position() {
+        use aurora_net::NetEvent;
+        let mut world = World::new(std::sync::Arc::new(crate::scene::avatar::AvatarLibrary::load()));
+        for event in crate::demo::events() {
+            world.apply(event);
+        }
+        let id = 0xA11C_E001_u64;
+        let object = crate::demo::action_id(999_001);
+        let eye = Vec3::ZERO;
+        let prim_at = |x: f32| {
+            let mut update = crate::demo::action_avatar(false);
+            update.pcode = aurora_prim::params::LL_PCODE_VOLUME;
+            update.local_id = 999_001;
+            update.full_id = object;
+            update.parent_id = 0;
+            update.position = Vec3::new(x, 0.0, 10.0);
+            vec![update]
+        };
+        world.apply(NetEvent::ObjectUpdates {
+            handle: crate::demo::HANDLE,
+            objects: prim_at(10.0),
+        });
+        let first = snapshot_anchor(&world, eye, id, object).expect("the prim anchors");
+        // move the prim in the store (a fresh report would be damped by
+        // motion prediction for a while, as a drawn prim is)
+        let idx = world.objects.index_of_uuid(&object).unwrap();
+        world.objects.get_mut(idx).unwrap().position = Vec3::new(20.0, 0.0, 10.0);
+        let live = live_anchor_point(&world, eye, object).expect("the prim is still there");
+        assert_ne!(live, first, "the prim really moved");
+        assert_eq!(
+            snapshot_anchor(&world, eye, id, object),
+            Some(first),
+            "the dialog keeps its first anchor point"
+        );
+        assert_eq!(
+            snapshot_anchor(&world, eye, id + 1, object),
+            Some(live),
+            "a new dialog resolves live again"
+        );
+    }
+
+    /// Only a touched linkset's dialogs anchor: recording a touch on any
+    /// prim of the linkset admits the whole linkset; an unknown prim
+    /// never anchors.
+    #[test]
+    fn touched_anchor_follows_the_linkset() {
+        use aurora_net::NetEvent;
+        let mut world = World::new(std::sync::Arc::new(crate::scene::avatar::AvatarLibrary::load()));
+        for event in crate::demo::events() {
+            world.apply(event);
+        }
+        let mut updates = Vec::new();
+        for (local_id, parent_id) in [(999_010, 0), (999_011, 999_010)] {
+            let mut update = crate::demo::action_avatar(false);
+            update.pcode = aurora_prim::params::LL_PCODE_VOLUME;
+            update.local_id = local_id;
+            update.full_id = crate::demo::action_id(local_id);
+            update.parent_id = parent_id;
+            updates.push(update);
+        }
+        world.apply(NetEvent::ObjectUpdates {
+            handle: crate::demo::HANDLE,
+            objects: updates,
+        });
+        let root_id = crate::demo::action_id(999_010);
+        let child_id = crate::demo::action_id(999_011);
+        let child = world.objects.index_of_uuid(&child_id).unwrap();
+        assert!(!world.touched_anchor(root_id), "nothing touched yet");
+        assert!(!world.touched_anchor(child_id));
+        world.record_touched_prim(child);
+        assert!(world.touched_anchor(child_id), "the touched prim anchors");
+        assert!(world.touched_anchor(root_id), "and its whole linkset with it");
+        assert!(!world.touched_anchor(uuid::Uuid::from_u128(0xDEAD_BEEF)), "unknown never anchors");
+        // a touch older than the recent window stacks again
+        world
+            .touched_roots
+            .insert(root_id, std::time::Instant::now() - std::time::Duration::from_secs(300));
+        assert!(!world.touched_anchor(child_id), "stale touch, stack again");
+    }
+
+    /// Touching the HUD card's root admits its child's dialog (and the
+    /// reverse): the gate follows the linkset, the anchor follows the
+    /// sending prim.
+    #[test]
+    fn hud_child_dialog_anchors_over_the_child() {
+        let mut world = World::new(std::sync::Arc::new(crate::scene::avatar::AvatarLibrary::load()));
+        for event in crate::demo::events().into_iter().chain(crate::demo::hud::events()) {
+            world.apply(event);
+        }
+        let root_id = crate::demo::action_id(8231);
+        let child_id = crate::demo::u(8240);
+        let root_idx = world.objects.index_of_uuid(&root_id).expect("the HUD root");
+        let child_idx = world.objects.index_of_uuid(&child_id).expect("the HUD child");
+        assert!(world.objects.worn_on_hud(child_idx), "the child is worn on the HUD point too");
+        let proj = Projector {
+            view_proj: Mat4::IDENTITY,
+            width: 1528.0,
+            height: 994.0,
+            ppp: 1.0,
+        };
+        let screen = egui::Rect::from_min_size(Pos2::ZERO, egui::Vec2::new(1528.0, 994.0));
+        let view = world.hud_view([1528, 994], -0.5, 0.5);
+        assert!(
+            dialog_anchor(&world, &proj, Vec3::ZERO, Some(view), 424_242, child_id, screen).is_none(),
+            "untouched, the child's dialog stacks"
+        );
+        world.record_touched_prim(root_idx);
+        assert!(
+            dialog_anchor(&world, &proj, Vec3::ZERO, Some(view), 424_242, child_id, screen).is_some(),
+            "the root touched, the child's dialog anchors"
+        );
+        assert!(
+            dialog_anchor(&world, &proj, Vec3::ZERO, Some(view), 424_243, root_id, screen).is_some(),
+            "and the root's own dialog anchors over the root"
+        );
+    }
+
+    /// A body attachment's dialog anchors over the attachment once
+    /// touched; untouched it stacks. The anchor point is taken once:
+    /// the wearer moving afterwards does not drag the card (nor does
+    /// its idle sway wiggle it).
+    #[test]
+    fn body_attachment_dialogs_anchor_over_the_attachment() {
+        let mut world = World::new(std::sync::Arc::new(crate::scene::avatar::AvatarLibrary::load()));
+        for event in crate::demo::events() {
+            world.apply(event);
+        }
+        fn wearer_of(world: &World, idx: usize) -> Option<uuid::Uuid> {
+            let root = world.objects.linkset_root(idx);
+            let o = world.objects.get(root)?;
+            let p = world.objects.parent_of(o)?;
+            world.objects.get(p).map(|a| a.full_id)
+        }
+        // our own body attachment (the demo world's worn prims are the
+        // other avatar's): one prim on point 2 of our own avatar
+        let mut own = crate::demo::action_avatar(false);
+        own.pcode = aurora_prim::params::LL_PCODE_VOLUME;
+        own.local_id = 999_020;
+        own.full_id = crate::demo::action_id(999_020);
+        own.parent_id = 9000;
+        own.state = 2u8.rotate_left(4);
+        own.position = Vec3::new(0.3, 0.0, 0.1);
+        let oid = own.full_id;
+        world.apply(aurora_net::NetEvent::ObjectUpdates {
+            handle: crate::demo::HANDLE,
+            objects: vec![own],
+        });
+        let idx = world.objects.index_of_uuid(&oid).expect("our own body attachment");
+        assert!(worn(&world, idx) && wearer_of(&world, idx) == Some(world.agent_id));
+        let avatar_idx = world.objects.index_of_uuid(&world.agent_id).expect("own avatar");
+        let (apos, _, _) = Scene::object_transform(&world, avatar_idx, Instant::now(), 0).expect("avatar placed");
+        let eye = apos + Vec3::new(-3.0, 0.0, 0.8);
+        let view = glam::camera::rh::view::look_to_mat4(eye, Vec3::X, Vec3::Z);
+        let projection = glam::camera::rh::proj::directx::perspective_infinite_reverse(1.0, 1.6, 0.1);
+        let proj = Projector {
+            view_proj: projection * view,
+            width: 1280.0,
+            height: 800.0,
+            ppp: 1.0,
+        };
+        let screen = egui::Rect::from_min_size(Pos2::ZERO, egui::Vec2::new(1280.0, 800.0));
+        assert!(
+            dialog_anchor(&world, &proj, eye, None, 424_242, oid, screen).is_none(),
+            "untouched, the attachment's dialog stacks"
+        );
+        world.record_touched_prim(idx);
+        assert!(
+            dialog_anchor(&world, &proj, eye, None, 424_242, oid, screen).is_some(),
+            "touched, it anchors over the attachment"
+        );
+
+        // another avatar's body attachment anchors the same way, over
+        // that attachment (its wearer in view)
+        let (other_idx, other_id) = world
+            .objects
+            .iter()
+            .find(|(i, _)| worn(&world, *i) && !world.objects.worn_on_hud(*i) && wearer_of(&world, *i).is_some_and(|w| w != world.agent_id))
+            .map(|(i, o)| (i, o.full_id))
+            .expect("another avatar's body attachment");
+        let wearer = world
+            .objects
+            .parent_of(world.objects.get(world.objects.linkset_root(other_idx)).unwrap())
+            .unwrap();
+        let (opos, _, _) = Scene::object_transform(&world, wearer, Instant::now(), 0).expect("wearer placed");
+        let eye2 = opos + Vec3::new(-3.0, 0.0, 0.8);
+        let view2 = glam::camera::rh::view::look_to_mat4(eye2, Vec3::X, Vec3::Z);
+        let proj2 = Projector {
+            view_proj: projection * view2,
+            ..proj
+        };
+        assert!(
+            dialog_anchor(&world, &proj2, eye2, None, 424_243, other_id, screen).is_none(),
+            "the other avatar's attachment stacks untouched"
+        );
+        world.record_touched_prim(other_idx);
+        let first_point = worn_anchor_point(&world, eye2, other_id).expect("the attachment resolves");
+        let first_spot = dialog_anchor(&world, &proj2, eye2, None, 424_243, other_id, screen);
+        assert!(first_spot.is_some(), "touched, it anchors over that avatar's attachment");
+        // the wearer walks off (in the store, as a drawn move is damped
+        // for a while): the live point follows him, the card's does not
+        world.objects.get_mut(wearer).unwrap().position += Vec3::new(10.0, 0.0, 0.0);
+        let live = worn_anchor_point(&world, eye2, other_id).expect("the attachment is still there");
+        assert_ne!(live, first_point, "the wearer really moved");
+        assert_eq!(
+            dialog_anchor(&world, &proj2, eye2, None, 424_243, other_id, screen),
+            first_spot,
+            "the dialog keeps the attachment's first anchor point"
+        );
+    }
+
+    /// A HUD prim's dialog anchors on its screen place (the HUD view),
+    /// with no HUD view it keeps the stacked card.
+    #[test]
+    fn hud_dialogs_anchor_on_the_hud_view() {
+        let mut world = World::new(std::sync::Arc::new(crate::scene::avatar::AvatarLibrary::load()));
+        for event in crate::demo::events().into_iter().chain(crate::demo::hud::events()) {
+            world.apply(event);
+        }
+        let (idx, hud_id) = world
+            .objects
+            .iter()
+            .find(|(idx, _)| world.objects.worn_on_hud(*idx))
+            .map(|(idx, o)| (idx, o.full_id))
+            .expect("a demo HUD prim");
+        let proj = Projector {
+            view_proj: Mat4::IDENTITY,
+            width: 1528.0,
+            height: 994.0,
+            ppp: 1.0,
+        };
+        let screen = egui::Rect::from_min_size(Pos2::ZERO, egui::Vec2::new(1528.0, 994.0));
+        let view = world.hud_view([1528, 994], -0.5, 0.5);
+        assert!(
+            dialog_anchor(&world, &proj, Vec3::ZERO, Some(view), 424_242, hud_id, screen).is_none(),
+            "untouched, the dialog stacks even with the HUD view"
+        );
+        world.record_touched_prim(idx);
+        assert!(
+            dialog_anchor(&world, &proj, Vec3::ZERO, Some(view), 424_242, hud_id, screen).is_some(),
+            "touched, with the HUD view the dialog anchors"
+        );
+        assert!(
+            dialog_anchor(&world, &proj, Vec3::ZERO, None, 424_243, hud_id, screen).is_none(),
+            "without it (no HUDs laid out) the dialog stacks"
+        );
+        // another avatar's prim on a HUD point is a world attachment, not
+        // a HUD: touched, it still stacks instead of anchoring on screen
+        let (other_idx, other_id) = world
+            .objects
+            .iter()
+            .find(|(i, _)| world.objects.worn_on_hud(*i) && world.hud_root(*i).is_none())
+            .map(|(i, o)| (i, o.full_id))
+            .expect("the other avatar's HUD-point prim");
+        world.record_touched_prim(other_idx);
+        assert!(
+            dialog_anchor(&world, &proj, Vec3::ZERO, Some(view), 424_244, other_id, screen).is_none(),
+            "another avatar's HUD-point prim does not anchor on screen"
+        );
     }
 
     #[test]

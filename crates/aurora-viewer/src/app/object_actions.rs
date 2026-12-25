@@ -182,6 +182,9 @@ impl App {
         match target.action {
             Action::Disabled => {}
             Action::Sit => {
+                // sat on: this prim's dialogs may anchor over it (a
+                // vehicle's menu on sitting, for instance)
+                self.world.record_touched_prim(idx);
                 if let Some(offset) = sit_offset {
                     self.send(NetCommand::RequestSit {
                         handle: target.key.region,
@@ -239,6 +242,8 @@ impl App {
                 }
             }
             Action::Touch | Action::Grab => {
+                // touched: this prim's dialogs may anchor over it
+                self.world.record_touched_prim(idx);
                 let Some(root) = self.world.objects.index_of_uuid(&target.root) else {
                     return;
                 };

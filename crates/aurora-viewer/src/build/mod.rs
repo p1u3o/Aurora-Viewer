@@ -1762,6 +1762,29 @@ pub fn highlighted_of(world: &World, selection: &[ObjKey], linked: bool) -> Vec<
     out
 }
 
+/// Wire entries for `sources` themselves (the prims whose anchored
+/// dialogs stand in the world: the prim that sent the dialog, root or
+/// child of its linkset alike), merged into `wire` in the root colour:
+/// the geometry wireframe Build selects with, which tracks the prim
+/// exactly under camera motion where the screen-space mask outlines
+/// crawl. A prim already in `contours` (a Build selection) keeps that
+/// entry. Unknown prims contribute nothing; HUD prims are included (the
+/// scene's HUD pass routes their wire entries to the HUD outlines, as a
+/// Build selection of a HUD prim does).
+pub fn add_dialog_wire(world: &World, sources: &[Uuid], wire: &mut HashMap<usize, bool>, contours: &HashMap<usize, bool>) {
+    for &source in sources {
+        let Some(idx) = world.objects.index_of_uuid(&source) else {
+            continue;
+        };
+        if world.objects.get(idx).is_some_and(|o| o.is_avatar()) {
+            continue;
+        }
+        if !contours.contains_key(&idx) {
+            wire.entry(idx).or_insert(true);
+        }
+    }
+}
+
 /// Bounds of a selection in the primary object's frame (LLBBox::addBBoxAgent).
 /// Rotating region coordinates loses the small corner offsets of an
 /// attachment high above the ground (#2137).

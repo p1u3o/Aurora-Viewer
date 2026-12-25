@@ -589,6 +589,10 @@ impl App {
             else {
                 continue;
             };
+            // touched: this prim's dialogs may anchor over it
+            if let Some(idx) = self.world.objects.index_of_uuid(&id) {
+                self.world.record_touched_prim(idx);
+            }
             let surface = aurora_net::TouchSurface::default();
             self.send(NetCommand::ObjectGrab {
                 handle: key.region,
